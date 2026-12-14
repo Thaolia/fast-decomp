@@ -153,6 +153,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-m68k"
+version = "0.1.0"
+
+[[package]]
 name = "fd-names"
 version = "0.1.0"
 dependencies = [

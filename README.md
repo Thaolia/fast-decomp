@@ -7,6 +7,8 @@ read, search and annotate the program.
 
 **Status:** experimental. Input: x86-64 code from MSVC, gcc, clang and mingw.
 
+French version: [README.fr.md](README.fr.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-speed-dark.svg">
   <img src="docs/assets/benchmark-speed-light.svg" width="860" alt="Whole-program decompile time on a logarithmic axis, fast-decomp against Ghidra 12.2. Lua: 0.18 s against 36 s. SQLite (ELF): 0.41 s against 94 s. SQLite (PE): 0.47 s against 4.2 min. OpenTTD: 6.4 s against 27 min. Godot editor: 28 s; Ghidra produced no text after 6 h 28 min.">

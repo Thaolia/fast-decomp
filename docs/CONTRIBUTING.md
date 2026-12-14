@@ -38,6 +38,7 @@ the tests with the host `cc` into `target/fd-testkit/`.
 | deep sweeps | the same property tests with 10 to 100 times more inputs | `cargo test --release -p CRATE --test NAME -- --ignored` (each test file says how; several minutes to an hour on all cores) |
 | routine check | `selfcheck` on every function of every corpus binary | `scripts/selfcheck_all.sh` (below) |
 | determinism check | whole exports of the MSVC inputs and Godot at `--jobs 6` and `--jobs 2`, every file | `scripts/determinism.sh` (below) |
+| 68000 decoder | every operation word of the 68000 family decoded by `fd-m68k` and by capstone, with random and structured extension words ([M68K.md](internals/M68K.md#how-it-is-checked)) | `python3 scripts/m68k_oracle.py` and `--structured` (needs the Python module `capstone` 5; about 2 and 10 minutes) |
 
 Run the memory-hungry tiers with a memory cap if the machine is shared: a bug that allocates
 without bound should fail alone, not take the machine down. On Linux with systemd:
@@ -208,6 +209,7 @@ The two exports of one input are on disk at the same time (Godot: about 1.8 GB).
 | `scripts/check_links.py` | every relative link of the Markdown files and every `docs/` path cited in code resolves |
 | `scripts/check_docs.py` | runs the shell blocks of the README and the guide, checks the outputs they show and parses their JSON |
 | `scripts/determinism.sh [INPUT...]` | exports at two thread counts compared file by file ([above](#the-determinism-check)) |
+| `scripts/m68k_oracle.py [--structured]` | the `fd-m68k` decoder against capstone ([M68K.md](internals/M68K.md#how-it-is-checked)) |
 | `scripts/export_diff.sh OLD NEW WORKDIR FILE...` | exports with two builds and compares them file by file (for changes that must not change the output) |
 | `scripts/serve_bench.py`, `scripts/serve_identity.py` | the session's latencies, and its texts against an export |
 | `scripts/noise.py`, `scripts/sig.py`, `scripts/types_check.py`, `scripts/project_truth.py`, `scripts/class_layouts.py`, `scripts/class_params.py` | quality measurements against the sources or debug information of the corpus (each script's header says what it measures) |
