@@ -993,7 +993,8 @@ impl Session {
         };
         let mut caller_lines: Vec<(usize, String)> = Vec::new();
         let rest = |stats: &mut RunStats| {
-            stats.set_unlifted(&unlifted);
+            let cpu = crate::cpu::Cpu::of(self.abi());
+            stats.set_unlifted(&unlifted, |code| cpu.op_name(code));
             stats.fixpoint = rounds.stats();
             stats.recursion = crate::fixpoint::recursive_calls(self, &schedule, &summaries);
             // Members of a unit run in parallel: a unit costs its slowest member.

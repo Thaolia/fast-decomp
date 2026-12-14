@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use fd_analysis::interface::{CalleeKind, Evidence, ResultKind};
 use fd_analysis::{AnalysisStats, Facts};
+use fd_ir::LiftStats;
 use fd_ir::{AbiDesc, Function, Op};
 use fd_structure::Metrics;
-use fd_x86::{LiftStats, Mnemonic};
 
 use crate::json::JsonWriter;
 
@@ -679,19 +679,19 @@ impl RunStats {
         }
     }
 
-    /// Merges per-worker unlifted counts (`(mnemonic, count)` lists, any order).
-    pub fn set_unlifted(&mut self, counts: &[(Mnemonic, u32)]) {
-        let mut merged: Vec<(Mnemonic, u64)> = Vec::new();
-        let mut sorted: Vec<(Mnemonic, u32)> = counts.to_vec();
-        sorted.sort_unstable_by_key(|&(m, _)| m as u32);
+    /// Merges per-worker unlifted counts (`(instruction code, count)` lists, any order);
+    /// `name` names a code.
+    pub fn set_unlifted(&mut self, counts: &[(u32, u32)], name: impl Fn(u32) -> String) {
+        let mut merged: Vec<(u32, u64)> = Vec::new();
+        let mut sorted: Vec<(u32, u32)> = counts.to_vec();
+        sorted.sort_unstable_by_key(|&(m, _)| m);
         for (mnemonic, count) in sorted {
             match merged.last_mut() {
                 Some((last, total)) if *last == mnemonic => *total += u64::from(count),
                 _ => merged.push((mnemonic, u64::from(count))),
             }
         }
-        let mut named: Vec<(String, u64)> =
-            merged.into_iter().map(|(m, n)| (format!("{m:?}").to_lowercase(), n)).collect();
+        let mut named: Vec<(String, u64)> = merged.into_iter().map(|(m, n)| (name(m), n)).collect();
         named.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.unlifted = named;
     }

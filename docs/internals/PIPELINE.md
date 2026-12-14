@@ -11,7 +11,9 @@ ready queue, `worker.rs` the per-function pipeline, `run.rs` the whole run, `sin
 validation of `annotate`,
 `strnames.rs` names and source files from reporter calls and registration tables ([NAMES.md](NAMES.md)
 sections 5 and 6),
-`debuginfo.rs` finding the PDB or DWARF, `context.rs` the analysis context, `stats.rs`, `text.rs`
+`debuginfo.rs` finding the PDB or DWARF, `context.rs` the analysis context, `cpu.rs` the instruction
+sets: the only module that names an ISA crate (its `IsaDesc`, conventions, lifter and scratch state,
+the runtime helpers of its imports, the registers some conventions give a role), `stats.rs`, `text.rs`
 headers / disassembly / image summary, `json.rs`, `sys.rs`).
 
 ```rust
@@ -27,7 +29,7 @@ println!("{}", stats.table());
 ## Opening
 
 `open(path, &Options)` maps the file (`fd_image::Image::open`), builds a `rayon` pool of
-`Options::jobs` threads (0: one per CPU), picks the ABI from the image (PE → `fd_x86::WIN64`, ELF →
+`Options::jobs` threads (0: one per CPU), picks the ABI from the image through `cpu::Cpu::abi` (PE → `fd_x86::WIN64`, ELF →
 `fd_x86::SYSV`) and the matching `fd_libdata::Library`, and runs `fd_discover::discover` on the
 pool with the library's `is_noreturn` as the import predicate. `noreturn_symbol` is not passed:
 it is name evidence for functions defined in the image, which discovery's own inference covers
@@ -87,7 +89,7 @@ what a long-lived process needs (PROJECT.md section 13).
 ## The per-function pipeline (`worker.rs`)
 
 ```
-FuncGraph (Function::graph) → fd_x86::lift (ABI of the image, bytes by Va, the call resolver)
+FuncGraph (Function::graph) → cpu::lift, the ISA's lifter (ABI of the image, bytes by Va, the call resolver)
   → fd_opt::optimize_with (the image's read-only bytes as ConstMemory, premise P5)
   → fd_analysis::analyze (dead cycles, stack frame, interface, re-simplifications)
   → fd_analysis::analyze_types_stage (TYPES.md; `Options::no_types` skips it)
@@ -142,7 +144,7 @@ analysis the worker scans the final IR for the addresses it uses (stage `data`);
 from the view, the statics and those uses. `FuncOutput::data_uses` carries the uses to the run.
 
 **The call resolver** (`resolver.rs`, INTERFACE.md section 4) answers the lifter
-(`fd_x86::CallResolver`) and the interface stage (`fd_analysis::interface::CalleeFacts`) from one
+(`fd_ir::CallResolver`) and the interface stage (`fd_analysis::interface::CalleeFacts`) from one
 table: the session's `ImportSpecs` (every import's prototype placed on the ABI, built at open: a
 call of an import with an identity-bound prototype reads its parameters' registers, writes its
 result register, clobbers the rest; runtime helpers by name) and, per function, the read lists of

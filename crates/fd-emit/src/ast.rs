@@ -53,7 +53,7 @@ pub enum Expr {
         aux: u32,
         args: [ExprId; 3],
     },
-    /// Little-endian read of the node's type at an address.
+    /// Read of the node's type at an address, in the ISA's byte order.
     Load(ExprId),
     /// Some value: architecturally undefined or unmodelled. `site` indexes [`Ast::undefs`].
     Undef(u32),
@@ -91,7 +91,7 @@ pub enum Stmt {
         var: VarId,
         value: ExprId,
     },
-    /// Little-endian write of `value` (its type gives the width) at `addr`.
+    /// Write of `value` (its type gives the width) at `addr`, in the ISA's byte order.
     Store {
         addr: ExprId,
         value: ExprId,

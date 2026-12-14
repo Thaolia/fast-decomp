@@ -2,7 +2,7 @@
 //! forms, switch cases, the transfer of every edge and its parallel copy.
 
 use fd_core::{ListRef, Va};
-use fd_ir::{Block, Edge, Inst, IntCC, Op, SYNTHETIC, Sub, Ty, UndefReason};
+use fd_ir::{Block, Edge, Endian, Inst, IntCC, Op, SYNTHETIC, Sub, Ty, UndefReason};
 use fd_structure::{Cond, CondExit, CondId, LoopForm, LoopInfo, Node, NodeId, Transfer};
 
 use super::{CALL, Class, FrameUse, LowArg, Lower, Move, ONCE};
@@ -118,7 +118,10 @@ impl Lower<'_, '_> {
             let whole_ty = Ty::bits_of(slot.size * 8);
             self.note_frame_access(whole, whole_ty);
             let mut part = self.ast.push_expr(whole_ty, Expr::Load(whole));
-            let shift = (at - slot.offset) * 8;
+            // The part's bits in the slot's value, and its place in the result: the bytes at the
+            // lower address are the low bits in little-endian memory, the high bits in big-endian.
+            let big = self.func.isa().endian == Endian::Big;
+            let shift = if big { (slot_end - part_end) * 8 } else { (at - slot.offset) * 8 };
             if shift != 0 {
                 let count = self.ast.push_expr(whole_ty, Expr::Const(shift as u64));
                 let args = [part, count, ExprId::NONE];
@@ -127,9 +130,9 @@ impl Lower<'_, '_> {
             part = self.resize(part, ((part_end - at) * 8) as u32);
             result = Some(match result {
                 None => part,
-                Some(low) => {
-                    let bits = self.ast.ty(low).bits() + self.ast.ty(part).bits();
-                    let args = [part, low, ExprId::NONE];
+                Some(before) => {
+                    let bits = self.ast.ty(before).bits() + self.ast.ty(part).bits();
+                    let args = if big { [before, part, ExprId::NONE] } else { [part, before, ExprId::NONE] };
                     self.ast.push_expr(
                         Ty::bits_of(bits),
                         Expr::Op { op: Op::Concat, sub: Sub::NONE, aux: 0, args },

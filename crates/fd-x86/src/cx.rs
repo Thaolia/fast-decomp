@@ -88,7 +88,7 @@ pub(crate) struct Lifter<'a, 'f> {
     pub class_of_last: Class,
     /// The selector of the block's jump table, captured at the table load.
     pub selector: Option<Inst>,
-    pub resolver: Option<&'a dyn crate::lift::CallResolver>,
+    pub resolver: Option<&'a dyn fd_ir::CallResolver>,
     /// `LiftOptions::through_rax`.
     pub through_rax: &'a [Va],
 }

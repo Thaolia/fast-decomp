@@ -171,7 +171,8 @@ contents).
 
 So `S` behaves like a variable written by its stores and read by its loads, and the renaming is the
 classic SSA construction for such a variable, so each replaced load gets the value in memory. A narrower
-load reads bytes `[k, k + w)` of the last stored value: `extract` at bit `8k` (little-endian memory).
+load reads bytes `[k, k + w)` of the last stored value of `s` bytes: `extract` at bit `8k` in little-endian
+memory, at bit `8(s - k - w)` in big-endian memory.
 
 **Initial contents.** A load of `S` reached by no store reads what was there at entry: below `entry_sp`
 that is stale data of earlier calls, `undef.uninit` (the IR's "some value"); at or above

@@ -115,9 +115,11 @@ clobbers; `.with_clobbers(set)` adds them (and takes them out of `writes`).
 `RegId` indexes `isa.regs`, a table of `RegDesc { name, bits, class }` supplied by the ISA crate. Registers
 are *roots*: disjoint pieces of machine state. Sub-registers do not exist in the IR; the lifter writes
 `extract`/`insert`/`zext` on the root. `RegSet` is a 256-bit `Copy` bitset over `RegId` (so an ISA has at most
-256 roots). `IsaDesc` also lists the ISA's intrinsics (`IntrinsicDesc { name, params, results, pure }`).
+256 roots). `IsaDesc` also lists the ISA's intrinsics (`IntrinsicDesc { name, params, results, pure }`),
+the width of an address (`ptr_bits`) and the byte order of memory (`endian`: `Endian::Little` or
+`Endian::Big`), which fixes how `load` and `store` map a value to bytes.
 
-`AbiDesc` is plain data over the same register ids: `int_args`, `vec_args` (in argument order),
+`AbiDesc` is plain data over the same register ids, with a reference to the `IsaDesc` they index (`isa`): `int_args`, `vec_args` (in argument order),
 `args_share_positions` (Win64), `int_results`, `vec_results`, `callee_saved`, `sp`, `shadow_space`,
 `red_zone`, `call_clobbers`, `stack_align`, `return_address_bytes`, `link`, and `entry_values`: the
 registers the convention fixes at entry and at every call, with their value (x86-64: `df` = 0, premise
@@ -299,8 +301,8 @@ These read or change state; their order within a block is their effect order.
 | --- | --- | --- |
 | `GetReg` | `v1:64 = getreg rax` | register form: read a register |
 | `SetReg` | `setreg rax, v1` | register form: write a register; the value has the register's width |
-| `Load` | `v2:32 = load v1` | little-endian read of `w/8` bytes at address `a` (`ta` = address type; `w` a multiple of 8) |
-| `Store` | `store v1, v2` | little-endian write of `b` (`tb` a multiple of 8) at address `a` |
+| `Load` | `v2:32 = load v1` | read of `w/8` bytes at address `a` in the ISA's byte order (`ta` = address type; `w` a multiple of 8) |
+| `Store` | `store v1, v2` | write of `b` (`tb` a multiple of 8) at address `a` in the ISA's byte order |
 | `Call` | `v3 = call v1 direct=0x401000 noreturn mem=read [rdi, rsp] -> {rax} clobbers {rcx}` | section 4 |
 | `CallDef` | `v4:64 = calldef v3, rax` | SSA form: the value of a register after the call |
 | `Unknown` | `v5 = unknown unlifted mem=rw [rax] -> {rax, zf}` | an effect that is not modelled; section 4 |
@@ -481,7 +483,8 @@ so two runs with the same seed see the same unknown memory whatever they touch. 
 created by writes only, and only the 8-byte words written are filled with their background; a read of a
 page nothing wrote computes it (checks on random states read and write through random pointers: one
 fresh page per access, which made page filling most of the AST check's time). `read`/`write` bytes,
-`load`/`store` values (little-endian), `reset`. `record_accesses(true)` makes the memory log every access
+`load`/`store` values (little-endian; `load_in`/`store_in` in a given byte order, which the interpreter
+takes from the function's ISA), `reset`. `record_accesses(true)` makes the memory log every access
 (`Access { addr, len, write }`, in order): a harness comparing with a real CPU preloads its mapped bytes
 with `write`, starts recording, runs, and decides from `accesses()` whether the machine would have faulted
 (the IR itself has no notion of an unmapped address).

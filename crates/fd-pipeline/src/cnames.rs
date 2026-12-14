@@ -199,7 +199,7 @@ pub(crate) fn is_reserved(name: &str) -> bool {
     static EXACT: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     let exact = EXACT.get_or_init(|| {
         let mut all: Vec<&'static str> = WORDS.to_vec();
-        all.extend(fd_x86::ISA.regs.iter().map(|reg| reg.name));
+        all.extend(crate::cpu::Cpu::ALL.iter().flat_map(|cpu| cpu.isa().regs.iter().map(|reg| reg.name)));
         all.sort_unstable();
         all
     });

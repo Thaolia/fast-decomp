@@ -1,4 +1,4 @@
-//! What a call site is known to call: the facts the lifter gets through `fd_x86::CallResolver`
+//! What a call site is known to call: the facts the lifter gets through `fd_ir::CallResolver`
 //! and the interface stage through `fd_analysis::interface::CalleeFacts`, from one source so that
 //! the two agree (INTERFACE.md section 4).
 //!
@@ -23,9 +23,10 @@ use fd_core::{BlockEnd, FuncGraph, Va};
 use fd_discover::{FuncId, Program};
 use fd_image::Image;
 use fd_ir::{AbiDesc, RegId, RegSet};
+use fd_ir::{CallResolver, CallSpec};
 use fd_libdata::{ArgRuleKind, Library, Prototype, Scalar, Type, TypeId, TypeTable};
-use fd_x86::regs::{R10, R11, RAX, RCX, STATUS_FLAG_SET};
-use fd_x86::{CallResolver, CallSpec};
+
+use crate::cpu::{Cpu, Helper};
 use rustc_hash::FxHashMap;
 
 use crate::fixpoint::Assume;
@@ -75,27 +76,14 @@ pub struct ImportSpecs {
     records: Records,
 }
 
-/// Runtime helpers with their own register conventions, by import name: (name, reads, clobbers
-/// besides the status flags, noreturn). Everything else is preserved and nothing is written.
-const HELPERS: &[(&str, &[RegId], &[RegId], bool)] = &[
-    // Stack probes: the size in `rax`; MSVC's uses `r10` and `r11`, mingw's saves what it uses.
-    ("__chkstk", &[RAX], &[R10, R11], false),
-    ("___chkstk_ms", &[RAX], &[R10, R11], false),
-    ("__chkstk_ms", &[RAX], &[R10, R11], false),
-    ("_alloca_probe", &[RAX], &[R10, R11], false),
-    ("__alloca_probe", &[RAX], &[R10, R11], false),
-    // MSVC's cookie check: the cookie in `rcx`, which it rotates; it fails into a noreturn report.
-    ("__security_check_cookie", &[RCX], &[RCX], false),
-    ("__stack_chk_fail", &[], &[], true),
-];
-
 impl ImportSpecs {
     pub fn build(image: &Image, library: Option<&'static Library>, abi: &AbiDesc) -> ImportSpecs {
         let mut out = ImportSpecs::default();
-        let (dflt_writes, dflt_clobbers) = fd_x86::call_sets(abi);
+        let cpu = Cpu::of(abi);
+        let (dflt_writes, dflt_clobbers) = cpu.call_sets(abi);
         for import in image.imports() {
             let name = import.name.strip_prefix("__imp_").unwrap_or(import.name);
-            let helper = HELPERS.iter().find(|h| h.0 == name);
+            let helper = cpu.helpers().iter().find(|h| h.0 == name);
             let spec = if let Some(helper) = helper {
                 Some(out.helper_spec(helper, abi))
             } else {
@@ -118,12 +106,8 @@ impl ImportSpecs {
         out
     }
 
-    /// The call spec of a runtime helper of [`HELPERS`].
-    fn helper_spec(
-        &mut self,
-        helper: &(&'static str, &[RegId], &[RegId], bool),
-        abi: &AbiDesc,
-    ) -> ImportSpec {
+    /// The call spec of a runtime helper of [`Cpu::helpers`].
+    fn helper_spec(&mut self, helper: &Helper, abi: &AbiDesc) -> ImportSpec {
         let &(name, reads, clobbers, noreturn) = helper;
         let start = self.reads.len() as u32;
         self.reads.extend_from_slice(reads);
@@ -134,7 +118,7 @@ impl ImportSpecs {
             self.params.push(ProtoParam { loc: Loc::Reg(reg), bits: 64, class: ValueClass::Int, name: "" });
         }
         let params = (params_start, self.params.len() as u32 - params_start);
-        let mut clobbers = RegSet::from_regs(clobbers).union(STATUS_FLAG_SET);
+        let mut clobbers = RegSet::from_regs(clobbers).union(Cpu::of(abi).status_flags());
         if noreturn {
             clobbers = abi.call_clobbers;
         }
@@ -164,7 +148,9 @@ impl ImportSpecs {
     /// touches nothing but `rcx` and the flags (the failing one ends in `__report_gsfailure`,
     /// whose `TerminateProcess` of the current process the summary cannot know does not return).
     pub fn recognise_helpers(&mut self, program: &Program, cookie_checks: &[Va], abi: &AbiDesc) {
-        let Some(helper) = HELPERS.iter().find(|h| h.0 == "__security_check_cookie") else { return };
+        let Some(helper) = Cpu::of(abi).helpers().iter().find(|h| h.0 == "__security_check_cookie") else {
+            return;
+        };
         for &va in cookie_checks {
             if let Some(id) = program.function_at(va)
                 && program.function(id).thunk_import().is_none()
@@ -244,8 +230,10 @@ impl ImportSpecs {
             let vec_from = vecs.min(abi.vec_args.len());
             self.reads.extend_from_slice(&abi.int_args[int_from..]);
             self.reads.extend_from_slice(&abi.vec_args[vec_from..]);
-            if !abi.args_share_positions {
-                self.reads.push(RAX);
+            if !abi.args_share_positions
+                && let Some(count) = Cpu::of(abi).variadic_count()
+            {
+                self.reads.push(count);
             }
         }
         let result = match types.get(proto.ret) {
@@ -393,7 +381,7 @@ impl ImportSpecs {
     ) -> Vec<(FuncId, u32)> {
         let Some(library) = library else { return Vec::new() };
         let mut out = Vec::new();
-        let dflt = fd_x86::call_sets(abi);
+        let dflt = Cpu::of(abi).call_sets(abi);
         let mut exports: Vec<u64> = image.exports().filter_map(|e| e.va).collect();
         exports.sort_unstable();
         for f in program.functions() {
@@ -474,7 +462,7 @@ impl ImportSpecs {
             (0..16)
                 .filter(|k| mask & (1 << k) != 0)
                 .filter_map(|k| ParamShape::slot_reg(abi, k))
-                .map(|r| fd_x86::ISA.reg_name(r).to_string())
+                .map(|r| abi.isa.reg_name(r).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -580,7 +568,7 @@ impl ResolverBuffers {
         let schedule = callees.schedule;
         let component = schedule.component_of(id);
         let unit = schedule.unit_of(id);
-        let opaque = opaque_summary(&fd_x86::ISA, abi);
+        let opaque = opaque_summary(abi.isa, abi);
         let assume = callees.rounds.map_or(Assume::Opaque, |r| r.assume(schedule, id, callees.pass));
         let published = |g: FuncId| callees.summaries[g.index()].get().filter(|s| s.known);
         let add_direct = |g: FuncId, this: &mut ResolverBuffers| {
@@ -788,7 +776,7 @@ impl CalleeFacts for Resolver<'_> {
                 let mut proto = self.imports.proto(spec);
                 if !spec.lift {
                     // The call was lifted with the defaults.
-                    let (writes, clobbers) = fd_x86::call_sets(self.abi);
+                    let (writes, clobbers) = Cpu::of(self.abi).call_sets(self.abi);
                     proto.writes = writes;
                     proto.clobbers = clobbers;
                     proto.reads =

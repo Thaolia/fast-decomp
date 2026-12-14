@@ -8,13 +8,23 @@ pub mod structure_generate;
 
 use fd_emit::{AstChecker, EmitInput, EmitOptions, EmitScratch, Facts, Names, NoNames};
 use fd_ir::test_isa::{ABI, ISA};
-use fd_ir::{AbiDesc, Cfg, DomTree, Function};
+use fd_ir::{AbiDesc, Cfg, DomTree, Endian, Function, IsaDesc};
 use fd_structure::{Regions, StructureScratch, structure, verify_regions};
 
 pub const SEEDS: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
+/// The test ISA with big-endian memory.
+pub static ISA_BE: IsaDesc = IsaDesc { name: "test-be", endian: Endian::Big, ..ISA };
+
+/// The test ABI over [`ISA_BE`].
+pub static ABI_BE: AbiDesc = AbiDesc { isa: &ISA_BE, ..ABI };
+
 pub fn parse(text: &str) -> Function {
-    let func = fd_ir::parse(text, &ISA).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    parse_in(text, &ISA)
+}
+
+pub fn parse_in(text: &str, isa: &'static IsaDesc) -> Function {
+    let func = fd_ir::parse(text, isa).unwrap_or_else(|e| panic!("{e}\n{text}"));
     if let Err(violations) = fd_ir::verify(&func) {
         panic!("{violations:?}\n{text}");
     }
@@ -71,8 +81,19 @@ impl Prepared {
 /// Emits `text` (text IR for the test ISA) with the given facts, names and options, after
 /// checking the lowering against the IR interpreter.
 pub fn emit_with(text: &str, facts: &Facts<'_>, names: &dyn Names, options: EmitOptions) -> String {
-    let prepared = prepare(parse(text));
-    let input = prepared.input(&ABI, facts, names, options);
+    emit_in(text, &ABI, facts, names, options)
+}
+
+/// [`emit_with`] for a function of `abi`'s instruction set.
+pub fn emit_in(
+    text: &str,
+    abi: &AbiDesc,
+    facts: &Facts<'_>,
+    names: &dyn Names,
+    options: EmitOptions,
+) -> String {
+    let prepared = prepare(parse_in(text, abi.isa));
+    let input = prepared.input(abi, facts, names, options);
     let mut scratch = EmitScratch::new();
     if let Err(error) = AstChecker::new().check(&input, &mut scratch, SEEDS) {
         let mut out = String::new();

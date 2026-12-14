@@ -253,11 +253,12 @@ impl Session {
             Some(compiler) => fd_image::Toolchain { compiler, evidence: "stated on the command line" },
             None => image.toolchain(),
         };
-        let (abi, library): (&'static AbiDesc, _) = match image.abi() {
-            Abi::Win64 => (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
-            Abi::SysV => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
-            // Discovery refuses the architecture below; no x86 ABI applies.
-            Abi::Darwin => (&fd_x86::SYSV, None),
+        let abi: &'static AbiDesc = crate::cpu::Cpu::abi(image.abi());
+        let library = match image.abi() {
+            Abi::Win64 => Some(Library::for_abi(fd_libdata::Abi::Win64)),
+            Abi::SysV => Some(Library::for_abi(fd_libdata::Abi::SysV)),
+            // Discovery refuses the architecture below; no library of it is known.
+            Abi::Darwin => None,
         };
         let clock = Instant::now();
         let cpu_before = if fd_core::prof::enabled() { crate::sys::process_cpu_nanos() } else { None };

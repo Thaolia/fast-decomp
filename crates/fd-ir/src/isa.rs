@@ -73,6 +73,13 @@ pub struct IntrinsicDesc {
     pub pure: bool,
 }
 
+/// Byte order of memory: how `load` and `store` map a value to bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Endian {
+    Little,
+    Big,
+}
+
 /// An instruction set as the IR sees it. ISA crates define one `static` instance; functions,
 /// the printer, the parser and the interpreter refer to it.
 #[derive(Debug)]
@@ -80,6 +87,8 @@ pub struct IsaDesc {
     pub name: &'static str,
     /// Width of an address (the type `load`/`store` addresses and jump targets must have).
     pub ptr_bits: u16,
+    /// Byte order of `load` and `store`.
+    pub endian: Endian,
     pub regs: &'static [RegDesc],
     pub intrinsics: &'static [IntrinsicDesc],
 }
@@ -205,6 +214,8 @@ impl FromIterator<RegId> for RegSet {
 #[derive(Clone, Copy, Debug)]
 pub struct AbiDesc {
     pub name: &'static str,
+    /// The instruction set whose registers the convention names.
+    pub isa: &'static IsaDesc,
     /// Integer/pointer argument registers, in argument order.
     pub int_args: &'static [RegId],
     /// Floating-point/vector argument registers, in argument order.
@@ -317,11 +328,13 @@ pub mod test_isa {
         IntrinsicDesc { name: "crc32", params: &[Ty::I32, Ty::I8], results: &[Ty::I32], pure: true },
     ];
 
-    pub static ISA: IsaDesc = IsaDesc { name: "test", ptr_bits: 64, regs: REGS, intrinsics: INTRINSICS };
+    pub static ISA: IsaDesc =
+        IsaDesc { name: "test", ptr_bits: 64, endian: Endian::Little, regs: REGS, intrinsics: INTRINSICS };
 
     /// Arguments in `r1 r2 r3` / `v0 v1`, results in `r0` / `v0`, `r4`..`r7` callee-saved.
     pub static ABI: AbiDesc = AbiDesc {
         name: "test",
+        isa: &ISA,
         int_args: &[R1, R2, R3],
         vec_args: &[V0, V1],
         args_share_positions: false,

@@ -13,9 +13,8 @@ mod sem_str;
 mod sem_vec;
 
 pub use abi::{SYSV, WIN64, call_sets};
+pub use fd_ir::lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
 /// The mnemonics [`LiftScratch::unlifted`] counts by.
 pub use iced_x86::Mnemonic;
-pub use lift::{
-    CallResolver, CallSpec, CodeSlice, CodeSource, LiftOptions, LiftScratch, LiftStats, lift, lift_with,
-};
+pub use lift::{LiftOptions, LiftScratch, lift, lift_with};
 pub use regs::ISA;

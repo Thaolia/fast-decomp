@@ -249,7 +249,7 @@ impl Exec<'_> {
             Stmt::Store { addr, value } => {
                 let addr = value!(self.eval(addr)).low_u64();
                 let value = value!(self.eval(value));
-                self.memory.store(addr, &value);
+                self.memory.store_in(addr, &value, self.isa.endian);
                 self.trace.events.push(Event { va: node.va, kind: EventKind::Store { addr, value } });
             }
             Stmt::Effect(effect) | Stmt::Exit(effect) => {
@@ -426,7 +426,7 @@ impl Exec<'_> {
             }
             Expr::Load(addr) => {
                 let addr = self.eval(addr)?.low_u64();
-                self.memory.load(addr, ty)
+                self.memory.load_in(addr, ty, self.isa.endian)
             }
             Expr::Undef(site) => {
                 let site = ast.undefs.get(site as usize).ok_or(EventKind::Malformed)?;

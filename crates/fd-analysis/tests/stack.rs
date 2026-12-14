@@ -196,6 +196,40 @@ fn narrow_load_is_an_extract() {
     );
 }
 
+/// With big-endian memory the bytes `[4, 6)` of a 64-bit slot are bits 16 to 31 of the stored
+/// value, not bits 32 to 47.
+#[test]
+fn narrow_load_of_big_endian_memory_extracts_from_the_top() {
+    let run = analyze_with(
+        "
+        b0:
+          v0:64 = entryreg rsp
+          v1:64 = entryreg rdi
+          v2:64 = const 0xfffffffffffffff0
+          v3:64 = add v0, v2
+          store v3, v1
+          v4:64 = const 0xfffffffffffffff4
+          v5:64 = add v0, v4
+          v6:16 = load v5
+          v7:64 = zext v6
+          v8:64 = const 8
+          v9:64 = add v0, v8
+          return [rax=v7, rsp=v9]
+        ",
+        &SYSV_BE,
+        &fd_analysis::stack::StackContext::default(),
+    );
+    run.expect(
+        "
+        b0:
+          v1:64 = entryreg rdi
+          v6:16 = extract v1, 16
+          v7:64 = zext v6
+          return [rax=v7]
+        ",
+    );
+}
+
 /// A store narrower than the slot (mixed widths): the slot stays memory.
 #[test]
 fn mixed_widths_stay_memory() {

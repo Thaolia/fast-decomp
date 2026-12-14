@@ -828,3 +828,27 @@ fn dropping_clobbered_call_arguments_is_accepted_only_where_asked() {
     let reordered = run(&body.replace("[r1, r2, r3, sp]", "[r2, r1, r3, sp]"));
     assert!(full.first_difference(&reordered, &p1, &ISA).is_some());
 }
+
+#[test]
+fn big_endian_isa_loads_and_stores_most_significant_byte_first() {
+    static BIG: IsaDesc = IsaDesc { name: "test-be", endian: Endian::Big, ..test_isa::ISA };
+    let text = "func @0x1000 isa=test-be form=reg {\nb0:\n  v0:64 = getreg r1\n  v1:32 = load v0\n  \
+                v2:64 = getreg r2\n  store v2, v1\n  return []\n}\n";
+    let func = parse(text, &BIG).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    verify(&func).unwrap_or_else(|v| panic!("{v:?}"));
+    let mut memory = Memory::new(1);
+    memory.write(0x1000, &[0x12, 0x34, 0x56, 0x78]);
+    let mut trace = Trace::new();
+    let state = regs(&[(R1, 0x1000), (R2, 0x9000)]);
+    Interp::new().run(&func, &state, &mut memory, &mut HashOracle::new(1), 10, &mut trace);
+    let mut stored = [0u8; 4];
+    memory.read(0x9000, &mut stored);
+    assert_eq!(stored, [0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(memory.load_in(0x1000, Ty::I32, Endian::Big).low_u64(), 0x1234_5678);
+    assert_eq!(memory.load(0x1000, Ty::I32).low_u64(), 0x7856_3412);
+    assert_eq!(memory.load_in(0x1002, Ty::I16, Endian::Big).low_u64(), 0x5678);
+    let mut back = [0u8; 2];
+    Value::new(Ty::I16, 0xbeef).write_bytes(&mut back, Endian::Big);
+    assert_eq!(back, [0xbe, 0xef]);
+    let EventKind::Return { .. } = trace.events.last().expect("an event").kind else { panic!("no return") };
+}

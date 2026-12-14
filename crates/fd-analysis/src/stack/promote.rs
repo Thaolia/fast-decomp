@@ -3,7 +3,7 @@
 //! can read. STACK.md section 3 ("Renaming", "Which stores are removed").
 
 use fd_ir::{
-    AbiDesc, Block, Cfg, DomTree, Function, Inst, InstData, Op, SYNTHETIC, Sub, Ty, UndefReason, Va,
+    AbiDesc, Block, Cfg, DomTree, Endian, Function, Inst, InstData, Op, SYNTHETIC, Sub, Ty, UndefReason, Va,
 };
 
 use super::frame::{Area, StackInput};
@@ -383,7 +383,13 @@ impl Promoter {
                             continue;
                         }
                         let slot = &scan.slots[access.slot as usize];
-                        let (shift, narrow) = ((access.lo - slot.lo) as u32 * 8, access.size != slot.size());
+                        // The access's bytes within the slot's value: counted from the low end
+                        // in little-endian memory, from the high end in big-endian memory.
+                        let from_low = match func.isa().endian {
+                            Endian::Little => access.lo - slot.lo,
+                            Endian::Big => slot.hi - access.hi,
+                        };
+                        let (shift, narrow) = (from_low as u32 * 8, access.size != slot.size());
                         let value = self.value(func, inputs, self.cur[p as usize], func.inst_va(inst), out);
                         outcome.loads_replaced += 1;
                         if narrow {

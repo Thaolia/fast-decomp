@@ -64,6 +64,7 @@ crates/
   fd-project    the project directory: user names, types (C with offsets) and comments as assertions
   fd-discover   function discovery, CFG recovery, jump tables, noreturn, call graph  ->  Program
   fd-x86        x86-64 register model, ABIs (SysV, Win64), lifter: FuncGraph -> IR (register form)
+  fd-m68k       Motorola 68000 family: decoder and instruction text (not yet used by the pipeline)
   fd-opt        SSA construction, simplification passes, CFG rewrites before structuring
   fd-analysis   stack frame, calls and summaries, types
   fd-structure  CFG -> region tree (loops, ifs, switches, labels)
@@ -156,7 +157,7 @@ One IR, used in two forms. The same data structure serves both; a flag says whic
     `ZExt`/`SExt`/`Trunc`, `Extract`/`Insert`/`Concat`, `Select`, bit counts and byte swap, carry /
     overflow / parity helpers for flags, float arithmetic, comparisons and conversions, lane-wise vector
     ops, `Undef(reason)`;
-  - ordered: `Load`, `Store` (little-endian, width from the type), `Call`, `Unknown` (an effect with an
+  - ordered: `Load`, `Store` (in the ISA's byte order, width from the type), `Call`, `Unknown` (an effect with an
     explicit read set, write set and memory behaviour, plus a reason), `Intrinsic` (a named opaque
     operation with explicit operands and results, e.g. `cpuid`), `TrapIf(cond, kind)`;
   - terminators: `Jump`, `Branch`, `Switch`, `Return`, `TailCall`, `IndirectJump` (unresolved),
@@ -174,7 +175,9 @@ One IR, used in two forms. The same data structure serves both; a flag says whic
   it is the basis of validity checks V1 and V3.
 - **`AbiDesc`.** Plain data describing a calling convention over `RegDesc` ids: argument registers by
   class, result registers, callee-saved set, stack pointer, shadow space and red zone, registers
-  clobbered by an unknown call. `fd-x86` provides the SysV and Win64 instances.
+  clobbered by an unknown call, and the `IsaDesc` it is written for. `fd-x86` provides the SysV and Win64
+  instances. The interface every lifter shares with its caller (`CodeSource`, `CallResolver`, `CallSpec`,
+  `LiftStats`) is in `fd_ir::lift`.
 
 The normative description is [internals/IR.md](internals/IR.md) (and [internals/CORE.md](internals/CORE.md) for `FuncGraph`); where this overview
 and those pages differ, they win. Notable refinements made there: site-carrying instructions keep

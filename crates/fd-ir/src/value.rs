@@ -8,6 +8,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use crate::Ty;
+use crate::isa::Endian;
 
 const LIMBS: usize = 8;
 
@@ -79,6 +80,31 @@ impl Value {
     pub fn write_le_bytes(&self, out: &mut [u8]) {
         for (i, byte) in out.iter_mut().take(self.ty.bits().div_ceil(8) as usize).enumerate() {
             *byte = (self.limbs[i / 8] >> (i % 8 * 8)) as u8;
+        }
+    }
+
+    /// The value whose bytes in memory of byte order `endian` are `bytes` (as many as the type
+    /// has; `ty` must be a whole number of bytes and `bytes` at least that long).
+    pub fn from_bytes(ty: Ty, bytes: &[u8], endian: Endian) -> Value {
+        match endian {
+            Endian::Little => Value::from_le_bytes(ty, bytes),
+            Endian::Big => {
+                let len = (ty.bits() / 8) as usize;
+                let mut le = [0u8; LIMBS * 8];
+                for (dst, &src) in le[..len].iter_mut().zip(bytes[..len].iter().rev()) {
+                    *dst = src;
+                }
+                Value::from_le_bytes(ty, &le[..len])
+            }
+        }
+    }
+
+    /// Writes the value's bytes in byte order `endian` into `out`, which holds exactly the
+    /// type's whole bytes.
+    pub fn write_bytes(&self, out: &mut [u8], endian: Endian) {
+        self.write_le_bytes(out);
+        if endian == Endian::Big {
+            out.reverse();
         }
     }
 

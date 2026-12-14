@@ -41,7 +41,7 @@ Arena vectors in one `Ast`, cleared and reused per function; ids are `u32` (`Exp
 | `Var(v)` | a variable |
 | `FrameAddr(off)` | `entry sp + off` |
 | `Op { op, sub, aux, args }` | a pure IR op, evaluated by `fd_ir::eval`; `Select` evaluates the chosen arm only |
-| `Load(addr)` | a little-endian read |
+| `Load(addr)` | a read in the ISA's byte order |
 | `Undef(site)` | an `Undef` (`undef.clobber r` keeps its register) |
 | `Intrinsic { id, args }` | a pure single-result intrinsic |
 | `Call(effect)` | a call evaluated here; its value is the primary output |

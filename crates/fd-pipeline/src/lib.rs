@@ -10,6 +10,7 @@ mod classflow;
 mod classtypes;
 mod cnames;
 mod context;
+mod cpu;
 mod data;
 mod debuginfo;
 mod demand;

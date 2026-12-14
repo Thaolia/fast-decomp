@@ -6,19 +6,31 @@
 use fd_analysis::check::{FrameCheckOptions, FrameChecker};
 use fd_analysis::stack::{EscapeRule, FrameInfo, StackContext};
 use fd_analysis::{AnalysisScratch, AnalysisStats, Context, Facts, analyze};
-use fd_ir::{AbiDesc, Function, Va, parse, print_canonical, verify};
+use fd_ir::{AbiDesc, Endian, Function, IsaDesc, Va, parse, print_canonical, verify};
 
 pub use fd_x86::{SYSV, WIN64};
 
+/// The x86-64 registers with big-endian memory: what the stack stage does with an ISA whose
+/// loads and stores put the most significant byte first.
+pub static X86_BE: IsaDesc = IsaDesc { name: "x86-64-be", endian: Endian::Big, ..fd_x86::ISA };
+
+/// System V over [`X86_BE`].
+pub static SYSV_BE: AbiDesc = AbiDesc { isa: &X86_BE, ..SYSV };
+
 /// `body` (blocks and instructions) as a function at 0x1000.
 pub fn function(body: &str) -> Function {
-    let mut text = String::from("func @0x1000 isa=x86-64 form=ssa {\n");
+    function_in(body, &fd_x86::ISA)
+}
+
+/// `body` as a function at 0x1000 of `isa`.
+pub fn function_in(body: &str, isa: &'static IsaDesc) -> Function {
+    let mut text = format!("func @0x1000 isa={} form=ssa {{\n", isa.name);
     for line in body.trim().lines() {
         text.push_str(line.trim());
         text.push('\n');
     }
     text.push_str("}\n");
-    parse(&text, &fd_x86::ISA).unwrap_or_else(|error| panic!("{error}\n{text}"))
+    parse(&text, isa).unwrap_or_else(|error| panic!("{error}\n{text}"))
 }
 
 pub fn canonical(func: &Function) -> String {
@@ -38,7 +50,7 @@ pub struct Run {
 /// Analyses `body` with `abi` and `ctx`; checks that input and result verify and that they agree
 /// under the frame checker (`is_check` names the calls that may disappear).
 pub fn analyze_with(body: &str, abi: &AbiDesc, ctx: &StackContext) -> Run {
-    let before = function(body);
+    let before = function_in(body, abi.isa);
     if let Err(violations) = verify(&before) {
         panic!("the test input does not verify: {}\n{}", violations[0], canonical(&before));
     }
@@ -71,7 +83,7 @@ pub fn analyze_with(body: &str, abi: &AbiDesc, ctx: &StackContext) -> Run {
     if let Err(mismatch) = FrameChecker::new().check(&before, &work, &options) {
         panic!("{mismatch}\n--- before\n{}--- after\n{}", canonical(&before), canonical(&work));
     }
-    let mut after = Function::new(&fd_x86::ISA);
+    let mut after = Function::new(abi.isa);
     work.compact_into(&mut after);
     Run { before, after, frame: facts.frame, stats }
 }
@@ -92,7 +104,7 @@ impl Run {
     /// The result is `expected` (a body as `function` takes it), up to numbering.
     #[track_caller]
     pub fn expect(&self, expected: &str) {
-        let expected = function(expected);
+        let expected = function_in(expected, self.after.isa());
         assert!(
             self.after.structural_eq(&expected),
             "unexpected result:\n--- got\n{}--- expected\n{}",

@@ -1259,6 +1259,43 @@ fn stack_parameters_left_as_frame_locations_to_a_fixpoint() {
     assert!(!text.contains("&a1"), "\n--- got:\n{text}");
 }
 
+/// Parts of stack parameters in big-endian memory: the bytes at the lower address are the high
+/// bits of a parameter, and of a load that spans two of them.
+#[test]
+fn parts_of_big_endian_stack_parameters() {
+    let param = |offset| ParamFact { loc: ParamLoc::Stack(offset), ty: None, name: None, likely: false };
+    let params = [param(8), param(16)];
+    let facts = Facts { params: Some(&params), ..Facts::default() };
+    let emit = |ir| support::emit_in(ir, &support::ABI_BE, &facts, &fd_emit::NoNames, EmitOptions::default());
+    let part = emit(
+        "func @0x2200 isa=test-be form=ssa {
+         b0:
+           v0:64 = entryreg sp
+           v1:64 = const 10
+           v2:64 = add v0, v1
+           v3:16 = load v2
+           v4:64 = zext v3
+           v5:64 = const 8
+           v6:64 = add v0, v5
+           return [r0=v4, sp=v6]
+         }",
+    );
+    assert!(part.contains("(uint16_t)(a1 >> 32)"), "\n--- got:\n{part}");
+    let spanning = emit(
+        "func @0x2300 isa=test-be form=ssa {
+         b0:
+           v0:64 = entryreg sp
+           v1:64 = const 12
+           v2:64 = add v0, v1
+           v3:64 = load v2
+           v4:64 = const 8
+           v5:64 = add v0, v4
+           return [r0=v3, sp=v5]
+         }",
+    );
+    assert!(spanning.contains("a1") && spanning.contains("a2"), "\n--- got:\n{spanning}");
+}
+
 /// MSVC's `mov dl, 1` after a call that left something in the register: the callee reads only the
 /// low byte (`CallFact::narrow`), so the argument is that byte; a result written as a byte
 /// (`mov al, 1`) of an 8-bit result fact returns the byte; a variable read only through its low

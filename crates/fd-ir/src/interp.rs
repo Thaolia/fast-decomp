@@ -14,7 +14,7 @@ use fd_core::{ListRef, Va};
 
 use crate::eval::{eval, eval_small};
 use crate::ops::{MemEffect, Op, Shape, TrapKind, UndefReason, UnknownReason};
-use crate::{Block, Edge, Form, Function, Inst, IsaDesc, RegId, RegSet, Ty, Value};
+use crate::{Block, Edge, Endian, Form, Function, Inst, IsaDesc, RegId, RegSet, Ty, Value};
 
 /// SplitMix64 finaliser: a cheap, well-mixed 64-bit hash step.
 #[inline]
@@ -182,17 +182,28 @@ impl Memory {
 
     /// Little-endian load of a value whose type is a whole number of bytes.
     pub fn load(&mut self, addr: u64, ty: Ty) -> Value {
-        let mut bytes = [0u8; 64];
-        let len = (ty.bits() / 8) as usize;
-        self.read(addr, &mut bytes[..len]);
-        Value::from_le_bytes(ty, &bytes[..len])
+        self.load_in(addr, ty, Endian::Little)
     }
 
     /// Little-endian store of a value whose type is a whole number of bytes.
     pub fn store(&mut self, addr: u64, value: &Value) {
+        self.store_in(addr, value, Endian::Little);
+    }
+
+    /// Load in byte order `endian` (the function's ISA's) of a value whose type is a whole
+    /// number of bytes.
+    pub fn load_in(&mut self, addr: u64, ty: Ty, endian: Endian) -> Value {
+        let mut bytes = [0u8; 64];
+        let len = (ty.bits() / 8) as usize;
+        self.read(addr, &mut bytes[..len]);
+        Value::from_bytes(ty, &bytes[..len], endian)
+    }
+
+    /// Store in byte order `endian` of a value whose type is a whole number of bytes.
+    pub fn store_in(&mut self, addr: u64, value: &Value, endian: Endian) {
         let mut bytes = [0u8; 64];
         let len = (value.bits() / 8) as usize;
-        value.write_le_bytes(&mut bytes[..len]);
+        value.write_bytes(&mut bytes[..len], endian);
         self.write(addr, &bytes[..len]);
     }
 }
@@ -859,14 +870,14 @@ impl Interp {
             }
             Op::Load => {
                 let addr = self.slots[func.args(inst)[0].index()];
-                let value = run.memory.load(addr, data.ty);
+                let value = run.memory.load_in(addr, data.ty, func.isa().endian);
                 self.set(inst, value);
             }
             Op::Store => {
                 let args = func.args(inst);
                 let addr = self.slots[args[0].index()];
                 let value = self.get(func, args[1]);
-                run.memory.store(addr, &value);
+                run.memory.store_in(addr, &value, func.isa().endian);
                 run.trace
                     .events
                     .push(Event { va: func.inst_va(inst), kind: EventKind::Store { addr, value } });

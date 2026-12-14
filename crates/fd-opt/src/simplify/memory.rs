@@ -38,7 +38,7 @@ impl Simplifier<'_> {
         if !memory.read(address, &mut bytes[..len]) {
             return;
         }
-        let value = Value::from_le_bytes(data.ty, &bytes[..len]);
+        let value = Value::from_bytes(data.ty, &bytes[..len], self.func.isa().endian);
         let constant = self.func.const_data(&value);
         self.replace_with_data(inst, constant);
         self.count(RuleKind::ConstFold);

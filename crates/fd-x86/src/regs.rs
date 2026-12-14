@@ -55,7 +55,13 @@ regs! {
 pub const NUM_REGS: usize = 70;
 
 /// The x86-64 instruction set as the IR sees it.
-pub static ISA: IsaDesc = IsaDesc { name: "x86-64", ptr_bits: 64, regs: REGS, intrinsics: INTRINSICS };
+pub static ISA: IsaDesc = IsaDesc {
+    name: "x86-64",
+    ptr_bits: 64,
+    endian: fd_ir::Endian::Little,
+    regs: REGS,
+    intrinsics: INTRINSICS,
+};
 
 /// The root of general-purpose register number `n` (hardware encoding, 0..16).
 #[inline]

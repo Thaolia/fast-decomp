@@ -7,6 +7,7 @@ mod eval;
 mod function;
 mod interp;
 mod isa;
+pub mod lift;
 mod ops;
 mod text;
 mod types;
@@ -24,7 +25,8 @@ pub use interp::{
     Access, Effect, EffectKind, Event, EventKind, HashOracle, Interp, Memory, Oracle, RegState, RunStats,
     Trace, TraceCompare,
 };
-pub use isa::{AbiDesc, IntrinsicDesc, IsaDesc, RegClass, RegDesc, RegId, RegSet, test_isa};
+pub use isa::{AbiDesc, Endian, IntrinsicDesc, IsaDesc, RegClass, RegDesc, RegId, RegSet, test_isa};
+pub use lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
 pub use ops::{
     FToIMode, FloatCC, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind, UndefReason,
     UnknownReason,

@@ -27,8 +27,10 @@ impl AnalysisFacts {
     pub(crate) fn new(image: &Image, program: &Program) -> AnalysisFacts {
         let mut sources = Vec::new();
         // System V: the canary is `fs:0x28` (the thread control block's `stack_guard`).
-        if image.abi() == Abi::SysV {
-            sources.push(CanarySource::Tls { base: fd_x86::regs::FS_BASE, offset: 0x28 });
+        if image.abi() == Abi::SysV
+            && let Some(base) = crate::cpu::Cpu::of(crate::cpu::Cpu::abi(image.abi())).thread_base()
+        {
+            sources.push(CanarySource::Tls { base, offset: 0x28 });
         }
         if let Some(cookie) = image.security_cookie() {
             sources.push(CanarySource::Global(cookie));

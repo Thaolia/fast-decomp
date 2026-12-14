@@ -27,9 +27,9 @@ use fd_opt::{OptScratch, build_ssa_with, optimize_with};
 use fd_structure::{
     Metrics, Regions, StructureScratch, VerifyScratch, structure, structure_with, verify_regions_with,
 };
-use fd_x86::{LiftOptions, LiftScratch};
 
 use crate::cnames::{EmitNames, Mnemonics};
+use crate::cpu::{Cpu, LiftInput, LiftScratch};
 use crate::data::{self, Constants, DataCtx};
 use crate::facts::{
     ClassCtx, FactBuffers, Lists, detach_calls, detach_enums, detach_fields, detach_named, detach_params,
@@ -294,7 +294,7 @@ pub struct Worker {
     diagnostics: Vec<Diagnostic>,
     stats: FuncStats,
     /// Unlifted counts of the lifter scratch a panic threw away.
-    carried_unlifted: Vec<(fd_x86::Mnemonic, u32)>,
+    carried_unlifted: Vec<(u32, u32)>,
     /// The last function was larger than [`LARGE_FUNCTION`]: the buffers are rebuilt before the
     /// next one.
     oversized: bool,
@@ -318,15 +318,16 @@ impl Worker {
             builder: FuncGraphBuilder::new(),
             graph: FuncGraph::new(),
             lift: LiftScratch::new(),
-            func: Function::new(&fd_x86::ISA),
-            lifted: Function::new(&fd_x86::ISA),
-            spare: Function::new(&fd_x86::ISA),
+            // Every function buffer takes the ISA of the function lifted into it.
+            func: Function::new(Cpu::ALL[0].isa()),
+            lifted: Function::new(Cpu::ALL[0].isa()),
+            spare: Function::new(Cpu::ALL[0].isa()),
             opt: OptScratch::new(),
             analysis: AnalysisScratch::new(),
             analysis_stats: fd_analysis::AnalysisStats::default(),
             facts: fd_analysis::Facts::default(),
             frame_checker: FrameChecker::new(),
-            optimized: Function::new(&fd_x86::ISA),
+            optimized: Function::new(Cpu::ALL[0].isa()),
             resolver: ResolverBuffers::default(),
             written: RegSet::EMPTY,
             fact_buffers: FactBuffers::default(),
@@ -387,7 +388,7 @@ impl Worker {
     /// function the thread had processed before).
     fn rebuild(&mut self) {
         let mut carried = std::mem::take(&mut self.carried_unlifted);
-        carried.extend_from_slice(self.lift.unlifted());
+        self.lift.unlifted(&mut carried);
         let virtual_args = std::mem::take(&mut self.virtual_args);
         let flow_values = std::mem::take(&mut self.flow_values);
         let user_tags = std::mem::take(&mut self.user_tags);
@@ -401,22 +402,22 @@ impl Worker {
     /// The worker's counts of unlifted instructions, to be put back with
     /// [`restore_unlifted`](Self::restore_unlifted): a function processed again was counted by
     /// its first run.
-    pub(crate) fn unlifted_counts(&self) -> Vec<(fd_x86::Mnemonic, u32)> {
+    pub(crate) fn unlifted_counts(&self) -> Vec<(u32, u32)> {
         let mut counts = self.carried_unlifted.clone();
-        counts.extend_from_slice(self.lift.unlifted());
+        self.lift.unlifted(&mut counts);
         counts
     }
 
-    pub(crate) fn restore_unlifted(&mut self, counts: Vec<(fd_x86::Mnemonic, u32)>) {
+    pub(crate) fn restore_unlifted(&mut self, counts: Vec<(u32, u32)>) {
         self.carried_unlifted = counts;
         self.lift.clear_unlifted();
     }
 
     /// Appends the instructions that became `Unknown` since this worker was created, per
     /// mnemonic (a mnemonic may appear twice).
-    pub fn unlifted(&self, out: &mut Vec<(fd_x86::Mnemonic, u32)>) {
+    pub fn unlifted(&self, out: &mut Vec<(u32, u32)>) {
         out.extend_from_slice(&self.carried_unlifted);
-        out.extend_from_slice(self.lift.unlifted());
+        self.lift.unlifted(out);
     }
 
     /// Runs `work` on function `id`, isolating panics: a panic is recorded as an internal error
@@ -967,7 +968,7 @@ impl Worker {
                 own,
                 noreturn: session.program().function(id).is_noreturn(),
                 strings: Some(&strings),
-                unknown_call: Some(fd_x86::call_sets(session.abi())),
+                unknown_call: Some(Cpu::of(session.abi()).call_sets(session.abi())),
                 written: Some(self.written),
                 verify: verify.is_some(),
                 result_demand: demand.result,
@@ -1505,12 +1506,10 @@ impl Worker {
             component,
             &self.resolver,
         );
-        let options =
-            LiftOptions { all_flags: false, resolver: Some(&resolver), through_rax: &session.through_rax };
-        self.stats.lift =
-            fd_x86::lift_with(&self.graph, &code, session.abi(), &options, &mut self.func, &mut self.lift);
+        let input = LiftInput { abi: session.abi(), resolver: &resolver, through_rax: &session.through_rax };
+        self.stats.lift = crate::cpu::lift(&self.graph, &code, &input, &mut self.func, &mut self.lift);
         self.written = written_registers(&self.func);
-        self.diagnostics.extend(self.lift.diagnostics.iter().cloned());
+        self.diagnostics.extend(self.lift.diagnostics().iter().cloned());
     }
 
     /// Counts the calls and exits of the lifted function whose target has no summary for it

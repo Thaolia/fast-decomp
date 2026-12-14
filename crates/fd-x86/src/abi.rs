@@ -18,6 +18,7 @@ const SYSV_VEC_ARGS: [RegId; 8] = [XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM
 /// System V AMD64 (Linux, BSD, macOS).
 pub static SYSV: AbiDesc = AbiDesc {
     name: "sysv",
+    isa: &ISA,
     int_args: &SYSV_INT_ARGS,
     vec_args: &SYSV_VEC_ARGS,
     args_share_positions: false,
@@ -39,6 +40,7 @@ pub static SYSV: AbiDesc = AbiDesc {
 /// Windows x64.
 pub static WIN64: AbiDesc = AbiDesc {
     name: "win64",
+    isa: &ISA,
     int_args: &[RCX, RDX, R8, R9],
     vec_args: &[XMM0, XMM1, XMM2, XMM3],
     args_share_positions: true,
