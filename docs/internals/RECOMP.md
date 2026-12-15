@@ -1,0 +1,87 @@
+# fd-recomp — the C backend (recompilation)
+
+`fd-recomp` turns the lifted IR of every function of an image into C that does what the machine
+code did. It is the mechanical half of the Amiga plan: no hand-written replacement of the
+operating system, the ROM itself is the input. Only m68k images are wired in so far
+(`Session::recompile`, `fast-decomp recomp FILE --out OUT.c`); the emitter itself reads the
+register-form IR and knows nothing of an instruction set.
+
+## What is emitted
+
+One C file, one translation unit:
+
+1. `#define FD_NREGS n`, then the runtime header (`runtime/fd_recomp.h`, embedded in the crate);
+2. a prototype per function, then the functions, in address order;
+3. `fd_dispatch(s, addr)`, a `switch` over every function's start, for indirect calls and jumps.
+
+The machine state is `fd_state { uint64_t r[FD_NREGS]; void *user; }`: one slot per IR register
+(`d0` is 0, `sp` is 15, the flags have slots too). A function is `static void f_<hex>(fd_state *s)`.
+Each IR value is a `uint64_t` local holding the value zero-extended to its width, masked after
+each operation, exactly as `fd_ir::eval_small` keeps it; the emitter's operation table mirrors that
+function, so the IR interpreter is the specification.
+
+Control flow is `goto` between labelled blocks (the IR is not structured). A call pushes the
+return address (call address plus the decoded instruction length) with `fd_store` at `sp - 4`,
+then calls `f_<hex>(s)`, or `fd_dispatch` when the target is not a constant; the callee's lifted
+`rts` pops it. So the emitted code keeps the real stack discipline, and a function can read its
+own arguments and return address as the machine does. A tail call or indirect jump is a call
+followed by a return.
+
+**Returns that do not go to the caller.** A return records the address it popped in `s->ra`
+(`fd_state`), and after each call the caller checks that it is the address it pushed; if it is not,
+it returns in turn. That is what a C runtime's `exit` does by restoring the stack pointer it saved at
+startup and executing `rts`: the machine stack and the C stack unwind together, to the frame whose
+return address it was. Limits: two frames of one recursion share a return address, so a non-local
+return stops at the innermost; `rtd` is not told apart from `rts`.
+
+## What the embedder provides
+
+| Hook | Called for |
+|---|---|
+| `fd_load(s, addr, bytes)`, `fd_store(s, addr, bytes, value)` | every memory access, in the instruction set's byte order |
+| `fd_unknown(s, va, what)` | an operation the emitter cannot translate (counted, see below) |
+| `fd_trap(s, va, kind)` | the IR's `trap`/`trapif`, unreachable code |
+| `fd_unresolved(s, va, target)` | a call or jump to an address no recompiled function starts at; it may return, standing for the callee (a host function: it ends with `fd_host_return(s)`, which pops the return address and records it) |
+
+Memory, the chip-set, interrupts and the ROM/RAM map are therefore the embedder's: the C is the
+CPU, nothing more. The generated prologue also defines `FD_SP` (the stack pointer's register number)
+and `FD_PTR_BYTES`. `crates/fd-pipeline/tests/recomp.rs` has a complete small embedder (flat
+memory, a C-convention `call` helper).
+
+## Checks
+
+- `tests/recomp.rs` (fd-pipeline): the `calc` fixture recompiled, built with the host `cc` and run
+  (`max`, `sum` over an array, recursive `fact`, `clamp`, a caller storing through a pointer; the
+  stack pointer must come back exactly); the `prog` fixture executed from its own relocated
+  image; the same C compiled by `clang --target=wasm32 -c` (an object: there is no wasm linker in
+  the toolchain used here, so the linking step is not exercised).
+- On the Kickstart 3.1 ROM (local only; the output is never committed): 5,274 functions, about
+  50 MB of C, emitted in under three seconds, byte-identical between two runs, 158 operations not
+  translated; the file compiles without error with gcc and with `clang --target=wasm32 -c`.
+  Compiling is not running: the ROM has not been executed.
+
+With `--embed-image` (`Session::recompile_with(true)`) the C also holds the image's initial memory,
+relocations applied: `fd_segments[]` (address, size, bytes), `fd_num_segments` and the entry point
+`fd_entry`. A host copies the segments into its memory and calls `fd_dispatch(fd_entry)`: the result
+is one self-contained program (`tests/recomp.rs` does it for the `prog` fixture; a 25 KB Hunk CLI
+tool of 1995 with 337 functions became a 1.3 MB static Linux executable that needs no Amiga file).
+
+A library call is a call to `base - n`, an address no function starts at, so it reaches
+`fd_unresolved`: a host that stands for `exec.library` and `dos.library` implements the few routines
+a program calls in a `switch` over the offset (a small Linux host did that for a 1995 freeware Hunk
+tool: its recompiled C, built with gcc, ran and produced the same bytes as `sed`; the program and the
+host are local and not part of the repository).
+
+## Not done
+
+- The 158 operations of the ROM that are not translated are instructions the lifter keeps as
+  `unknown` (privileged, coprocessor, cache and MMU control); they stop the program at run time.
+- A per-function differential test against the IR interpreter on random states (the plan's
+  validation); the tests above compare whole programs only.
+- A host for the ROM: the memory map, the custom chips, the CIAs, interrupts and DMA. The plan
+  treats it as a separate project.
+- Self-modifying code and `SetFunction` patches: a patched vector goes through `fd_dispatch` only
+  if its target was discovered; otherwise `fd_unresolved` is called. There is no interpreter
+  fallback yet.
+- Linking to WebAssembly: `__int128` is used by the multiply-high and carry helpers, which needs
+  the compiler runtime (`__multi3` and friends) at link time on wasm32.

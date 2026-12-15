@@ -21,6 +21,7 @@ fd-libdata.workspace = true
 fd-libid.workspace = true
 fd-discover.workspace = true
 fd-m68k.workspace = true
+fd-recomp.workspace = true
 fd-x86.workspace = true
 fd-opt.workspace = true
 fd-structure.workspace = true

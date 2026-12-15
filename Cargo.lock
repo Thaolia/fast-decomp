@@ -209,6 +209,7 @@ dependencies = [
  "fd-names",
  "fd-opt",
  "fd-project",
+ "fd-recomp",
  "fd-structure",
  "fd-testkit",
  "fd-x86",
@@ -222,6 +223,14 @@ dependencies = [
 [[package]]
 name = "fd-project"
 version = "0.1.0"
+
+[[package]]
+name = "fd-recomp"
+version = "0.1.0"
+dependencies = [
+ "fd-core",
+ "fd-ir",
+]
 
 [[package]]
 name = "fd-structure"

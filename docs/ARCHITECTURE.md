@@ -64,7 +64,8 @@ crates/
   fd-project    the project directory: user names, types (C with offsets) and comments as assertions
   fd-discover   function discovery, CFG recovery, jump tables, noreturn, call graph  ->  Program
   fd-x86        x86-64 register model, ABIs (SysV, Win64), lifter: FuncGraph -> IR (register form)
-  fd-m68k       Motorola 68000 family: decoder, text, registers, AmigaOS convention, lifter (not yet used by the pipeline)
+  fd-m68k       Motorola 68000 family: decoder, text, registers, AmigaOS convention, lifter, used by the pipeline for Amiga images
+  fd-recomp     C backend: register-form IR to C, one function per function (RECOMP.md)
   fd-opt        SSA construction, simplification passes, CFG rewrites before structuring
   fd-analysis   stack frame, calls and summaries, types
   fd-structure  CFG -> region tree (loops, ifs, switches, labels)
@@ -410,7 +411,7 @@ reported by the CLI; a function whose code visibly violates one (e.g. writes MXC
   Samples are not enough: eight failing functions in 242,000 once went unseen for several changes
   because 20,000-function samples missed them.
 
-Not done: compiling the emitted C of corpus functions and running it against the original on
+Not done for x86: compiling the emitted C of corpus functions and running it against the original on
 random inputs (only the integer helpers of `fd_prelude.h` are compiled and run in the tests).
 
 ## Performance rules

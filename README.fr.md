@@ -240,11 +240,13 @@ mesures : [BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Limites
 
-- x86-64, plus une première cible m68k pour les exécutables Hunk et les ROM Kickstart d'Amiga (le
-  code qui passe par les registres est juste, les arguments empilés pas encore :
-  [M68K.md](docs/internals/M68K.md)). Les instructions x87, MMX et AVX-512 sont des effets
+- x86-64, plus une première cible m68k pour les exécutables Hunk et les ROM Kickstart d'Amiga (les
+  arguments en registres et sur la pile sont retrouvés, les appels de bibliothèque par fichiers `.fd`
+  pas encore : [M68K.md](docs/internals/M68K.md)). Les instructions x87, MMX et AVX-512 sont des effets
   `__unknown(...)` explicites.
-- Du pseudo-code, pas du source qui se recompile.
+- Du pseudo-code, pas du source qui se recompile ; pour les images m68k, la commande `recomp` émet du
+  C qui s'exécute (une fonction par fonction, la mémoire est celle du programme hôte :
+  [RECOMP.md](docs/internals/RECOMP.md)).
 - Les gestionnaires d'exceptions C++ sont des fonctions séparées, pas des `try`/`catch` dans leur
   fonction parente.
 - La classe derrière un appel virtuel est connue pour environ un quart des sites d'appel d'un

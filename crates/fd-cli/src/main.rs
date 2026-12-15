@@ -200,6 +200,18 @@ const COMMANDS: &[Command] = &[
         run: cmd_export,
     },
     Command {
+        name: "recomp",
+        usage: "recomp FILE --out PATH.c [--embed-image] [--jobs N]",
+        about: "Recompiles every function to C that does what the register-form IR does (m68k images\n\
+                only): one C function per function, a dispatcher, and the runtime header inlined. The\n\
+                hooks the file declares (fd_load, fd_store, fd_trap, fd_unknown, fd_unresolved) are the\n\
+                program's to define. --embed-image also writes the image\'s initial memory into the C\n\
+                (fd_segments, fd_num_segments, fd_entry), for a program that reads no file. Prints\n\
+                what was not translated on standard error.",
+        flags: &[("--out", true), ("--embed-image", false), JOBS, NO_DEBUG, PROJECT, NO_PROJECT],
+        run: cmd_recomp,
+    },
+    Command {
         name: "strings",
         usage: "strings FILE [--grep TEXT] [--jobs N]",
         about: "The strings of the data index (strings.tsv's rows): those code references and, marked\n\
@@ -1439,6 +1451,25 @@ fn print_with(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Result<(), 
     let mut buffer = Vec::new();
     write(&mut buffer).map_err(|e| Failure { message: e.to_string(), code: EXIT_FAILURES })?;
     out(&String::from_utf8_lossy(&buffer))
+}
+
+fn cmd_recomp(args: &Args) -> Result<ExitCode, Failure> {
+    let out = args.value("--out").ok_or_else(|| usage_error("recomp: --out PATH.c is required"))?;
+    let session = open_session(args)?;
+    let result = session
+        .recompile_with(args.has("--embed-image"))
+        .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
+    std::fs::write(out, &result.c).map_err(|e| usage_error(format!("{out}: {e}")))?;
+    for (va, what) in &result.unsupported {
+        eprintln!("fast-decomp: {va:#x}: not translated: {what}");
+    }
+    eprintln!(
+        "fast-decomp: {} functions, {} bytes of C written to {out}; {} operations not translated",
+        result.functions,
+        result.c.len(),
+        result.unsupported.len()
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_strings(args: &Args) -> Result<ExitCode, Failure> {

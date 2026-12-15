@@ -22,6 +22,7 @@ mod json;
 pub mod libsig;
 mod names;
 mod project;
+mod recomp;
 mod rerun;
 mod resident;
 mod resolver;
@@ -63,6 +64,7 @@ pub use names::{
 pub use project::{
     Bound, PlacedParam, PlacedSig, UserFunc, UserGlobal, abi_of, fingerprint, spell_sig, unanchored_records,
 };
+pub use recomp::Recompiled;
 pub use resident::{OpenStats, Rendered, Resident, Update};
 pub use run::RunOptions;
 pub use schedule::{Pass, Schedule};

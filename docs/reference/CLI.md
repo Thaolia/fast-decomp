@@ -601,6 +601,16 @@ information is never used by these commands except where `--pdb`/`--truth` names
   given candidates (with and without the true name among them) and unnamed, the precision, the
   right and wrong names by evidence and by bytes not masked; `--wrong` lists the wrong names.
 
+## recomp
+
+`recomp FILE --out PATH.c [--embed-image] [--jobs N]`: the C of every function of an m68k image (RECOMP.md):
+the runtime header, one `static void f_<hex>(fd_state *)` per function and `fd_dispatch`. The
+memory and the other hooks are the program's that embeds the file; `--embed-image` also writes the
+image's initial memory, relocations applied (`fd_segments`, `fd_num_segments`, `fd_entry`), so that the
+program reads no file at run time. Prints the number of
+functions and bytes, and each operation not translated (`fd_unknown` in the C) on stderr. Other
+instruction sets are refused.
+
 ## selfcheck
 
 `selfcheck FILE [--sample N] [--seeds N] [--no-unthread] [--profile]`: the checked pipeline over every function, or over a
