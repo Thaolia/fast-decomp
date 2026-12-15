@@ -214,6 +214,7 @@ fn written_a5(insn: &Insn) -> Option<StackOp> {
 
 impl Isa for M68k {
     type Cursor<'a> = M68kCursor<'a>;
+    const OVERLAPPING_ENTRIES: bool = true;
 
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> M68kCursor<'a> {
         M68kCursor { bytes, va, pos: 0, insn: None }

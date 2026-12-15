@@ -161,3 +161,20 @@ fn tst_address_register() {
     let (out, _, _) = run_one(&[0x4a, 0x88], &[(A0, 0)], &[]);
     assert_eq!((reg(&out, NF), reg(&out, ZF)), (0, 1));
 }
+
+const FPCR: RegId = RegId(38);
+const FPSR: RegId = RegId(39);
+
+/// `fmove.l #$a5,fpcr` and `fmove.l fpcr,d0`: the floating-point control registers move like any
+/// other register (a SAS/C startup initialises FPCR this way, so that the code that follows is
+/// exact).
+#[test]
+fn fmove_of_a_control_register() {
+    let (out, _, _) = run_one(&[0xf2, 0x3c, 0x90, 0x00, 0x00, 0x00, 0x00, 0xa5], &[(FPCR, 0xffff)], &[]);
+    assert_eq!(reg(&out, FPCR), 0xa5);
+    let (out, _, _) = run_one(&[0xf2, 0x00, 0xb0, 0x00], &[(FPCR, 0x1234), (D0, 7)], &[]);
+    assert_eq!(reg(&out, D0), 0x1234);
+    // fmove.l d1,fpsr (command word $8800): only FPSR changes.
+    let (out, _, _) = run_one(&[0xf2, 0x01, 0x88, 0x00], &[(D1, 0x55), (FPCR, 9)], &[]);
+    assert_eq!((reg(&out, FPSR), reg(&out, FPCR)), (0x55, 9));
+}

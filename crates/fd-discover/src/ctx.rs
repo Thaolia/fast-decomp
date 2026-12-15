@@ -97,6 +97,9 @@ pub(crate) struct Ctx<'a> {
     pub space: CodeSpace<'a>,
     /// Function entries.
     pub entries: Bits,
+    /// Entries that are in the middle of an instruction of the function that jumps to them
+    /// (`Isa::OVERLAPPING_ENTRIES`): that instruction is decoded across them.
+    pub overlap_entries: Bits,
     /// Entries whose evidence says "function start" whatever the jump structure (see
     /// `docs/internals/DISCOVERY.md`); a jump table may not target them.
     pub strong: Bits,
@@ -146,6 +149,7 @@ impl<'a> Ctx<'a> {
         normalize_ranges(&mut data);
         Ctx {
             entries: Bits::new(&space),
+            overlap_entries: Bits::new(&space),
             strong: Bits::new(&space),
             frozen: Bits::new(&space),
             noreturn: AddrSet::default(),

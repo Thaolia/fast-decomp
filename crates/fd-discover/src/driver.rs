@@ -507,12 +507,14 @@ impl<'a, I: Isa> Driver<'a, I> {
         let _t = fd_core::phase!("discover.explore (merge)");
         let mut called = Vec::new();
         let mut tail_targets = Vec::new();
+        let mut overlap_targets: Vec<(u32, i32)> = Vec::new();
         for (&id, data) in ids.iter().zip(results) {
             self.work.explorations += 1;
             self.work.instructions_decoded += u64::from(data.insns);
             called
                 .extend(data.calls.iter().filter_map(|c| c.direct()).filter(|&t| self.ctx.space.is_code(t)));
             tail_targets.extend_from_slice(&data.tail_targets);
+            overlap_targets.extend_from_slice(&data.overlap_targets);
             self.code_refs.extend(data.refs.iter().copied());
             self.release(id);
             let func = &mut self.funcs[id as usize];
@@ -543,6 +545,25 @@ impl<'a, I: Isa> Driver<'a, I> {
         for target in tail_targets {
             if !self.ctx.parts.get(target) && !self.junk.get(target) {
                 self.add_function(target, Source::TailTarget, Evidence::Hinted);
+            }
+        }
+        // Code entered in the middle of one of the function's own instructions is code of its own
+        // that shares those bytes: entered at the depth of the jump.
+        overlap_targets.sort_unstable();
+        overlap_targets.dedup();
+        for (target, depth) in overlap_targets {
+            if self.junk.get(target) {
+                continue;
+            }
+            if !self.ctx.entries.get(target) {
+                // Strong: bytes of the jumping function's own instruction cannot be a fragment of it.
+                self.add_function(target, Source::TailTarget, Evidence::Strong);
+                self.ctx.entry_depth.insert(target, depth);
+            }
+            if !self.ctx.overlap_entries.get(target) {
+                self.ctx.overlap_entries.set(target);
+                // The function that jumps to it decodes across the entry: explore it again.
+                self.new_entries.push(target);
             }
         }
         self.weak_dirty = true;

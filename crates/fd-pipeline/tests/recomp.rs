@@ -170,3 +170,25 @@ fn a_jump_table_switch_runs_in_c() {
     }
     assert_eq!(text, "-1 10 20 30 40 -1 -1 \n-2 11 22 33 44 -2 -2 \n");
 }
+
+/// The same code runs: the path that skips `moveq #0,d0` and the path that lands on it.
+#[test]
+fn an_instruction_inside_another_runs_in_c() {
+    let c = open("skip").recompile().expect("recompile").c;
+    let text = run(
+        &c,
+        r#"
+        long values[] = {5, 0, -1};
+        for (int i = 0; i < 3; i++) {
+            reset(); st.r[D0] = (uint32_t)values[i]; push(0xdead0000u);
+            fd_dispatch(&st, 0x200008);
+            printf("%d ", (int)st.r[D0]);
+        }
+        printf("\n");
+        "#,
+    );
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "20 0 20 \n");
+}

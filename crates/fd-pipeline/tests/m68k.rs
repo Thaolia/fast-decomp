@@ -170,3 +170,13 @@ fn alignment_filler_after_a_call_ends_the_function() {
     let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
     assert_eq!(entries, [0x200008, 0x200016, 0x200024, 0x200030], "start, usage, seven, exit");
 }
+
+/// SAS/C skips an instruction with `cmpi.w #imm,d0` whose immediate is that instruction, and a
+/// branch lands on the immediate: an entry in the middle of another instruction is a function of
+/// its own (`skip.s`).
+#[test]
+fn a_branch_into_an_immediate_enters_a_function_of_its_own() {
+    let session = open("skip");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x200012], "check, and the `moveq #0,d0` inside its `cmpi.w`");
+}

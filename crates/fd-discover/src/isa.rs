@@ -225,6 +225,11 @@ pub(crate) const FUNCTION_ALIGN: u64 = 16;
 pub(crate) trait Isa {
     type Cursor<'a>: Cursor;
 
+    /// Whether code of this instruction set enters the middle of one of its own instructions by
+    /// design (m68k: SAS/C skips an instruction with `cmpi.w #imm,d0` whose immediate is that
+    /// instruction): such a jump target is a function entry of its own, overlapping the first.
+    const OVERLAPPING_ENTRIES: bool = false;
+
     /// A cursor over `bytes`, which are loaded at `va`.
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> Self::Cursor<'a>;
 

@@ -334,7 +334,14 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             }
         };
         consider(self.starts.next_set(from, to));
-        consider(self.ctx.entries.next_set(from, to));
+        let mut from_entry = from;
+        while let Some(at) = self.ctx.entries.next_set(from_entry, to) {
+            if !self.ctx.overlap_entries.get(at) {
+                consider(Some(at));
+                break;
+            }
+            from_entry = at + 1;
+        }
         consider(self.ctx.parts.next_set(from, to));
         if self.candidate {
             consider(self.ctx.frozen.next_set(from, to));
@@ -1194,6 +1201,31 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         targets
     }
 
+    /// The targets of jumps that land inside an instruction of this function, with the stack depth
+    /// at the jump (see [`Isa::OVERLAPPING_ENTRIES`]); empty for instruction sets that do not do it.
+    fn overlap_targets(&self) -> Vec<(u32, i32)> {
+        if !I::OVERLAPPING_ENTRIES {
+            return Vec::new();
+        }
+        let mut targets: Vec<(u32, i32)> = self
+            .blocks
+            .iter()
+            .zip(&self.depths.at_end)
+            .filter(|&(_, &depth)| depth != crate::depth::UNKNOWN)
+            .filter_map(|(block, &depth)| {
+                let target = match block.kind() {
+                    Kind::TailCall | Kind::CondTail => block.exit_targets()[0]?,
+                    _ => return None,
+                };
+                let inside = self.covered.get(target) && !self.starts.get(target);
+                (inside && self.ctx.space.is_code(target)).then_some((target, depth))
+            })
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
     /// Classifies the unresolved indirect jumps whose target has the shape of a code pointer
     /// and that leave with the stack at its entry depth as tail calls through that pointer: a
     /// jump at any other or an unknown depth stays `IndirectJump`. Returns how many.
@@ -1256,6 +1288,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         let indirect_tail_calls = self.classify_indirect_tail_calls();
         self.cut_impossible_fall_ins();
         let tail_targets = self.tail_targets();
+        let overlap_targets = self.overlap_targets();
         if self.depths.underflow {
             self.flags |= flag::UNDERFLOW;
         }
@@ -1286,6 +1319,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             indirect_tail_calls,
             exits,
             tail_targets,
+            overlap_targets,
             exits_depth_unknown: unknown,
             exits_on_frame: on_frame,
             flags: self.flags,

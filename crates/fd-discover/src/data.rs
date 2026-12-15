@@ -229,6 +229,10 @@ pub(crate) struct FuncData {
     /// as a function is entered, which the driver makes functions of (`Source::TailTarget`).
     /// Sorted.
     pub tail_targets: Vec<u32>,
+    /// Jump targets inside the function's own instructions (not at an instruction start), with the
+    /// stack depth at the jump: entries of code that overlaps this function's
+    /// (`Isa::OVERLAPPING_ENTRIES`).
+    pub overlap_targets: Vec<(u32, i32)>,
     /// Blocks that leave the function (exits, tail calls through pointers, unresolved indirect
     /// jumps) at an unknown depth, and at a known depth other than zero.
     pub exits_depth_unknown: u32,

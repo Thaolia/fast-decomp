@@ -387,6 +387,23 @@ impl Lifter<'_, '_, '_> {
         let size = i.size;
         match i.op {
             Op::Nop => {}
+            // One FPU control register, from or to an effective address; the moves of several
+            // (`fmovem`) stay unknown.
+            Op::FmoveCtl => match (a, b) {
+                (Operand::Ea(src), Operand::FpCtl(mask)) => {
+                    let Some(reg) = fpu_ctl_reg(mask) else { return false };
+                    let loc = self.resolve(src, Size::Long);
+                    let v = self.read(loc, Size::Long);
+                    self.set(reg, v);
+                }
+                (Operand::FpCtl(mask), Operand::Ea(dst)) => {
+                    let Some(reg) = fpu_ctl_reg(mask) else { return false };
+                    let v = self.get(reg);
+                    let loc = self.resolve(dst, Size::Long);
+                    self.write(loc, Size::Long, v);
+                }
+                _ => return false,
+            },
             Op::Move | Op::Movea | Op::Moveq => match (a, b) {
                 (Operand::Ccr, Operand::Ea(dst)) => {
                     let ccr = self.get_ccr();
@@ -1182,5 +1199,16 @@ fn reg_of(ea: Ea) -> u8 {
     match ea {
         Ea::D(r) | Ea::A(r) => r,
         _ => 0,
+    }
+}
+
+/// The register of a single FPU control register mask ([`crate::insn::fpctl`]).
+fn fpu_ctl_reg(mask: u8) -> Option<fd_ir::RegId> {
+    use crate::insn::fpctl;
+    match mask {
+        fpctl::FPCR => Some(regs::FPCR),
+        fpctl::FPSR => Some(regs::FPSR),
+        fpctl::FPIAR => Some(regs::FPIAR),
+        _ => None,
     }
 }
