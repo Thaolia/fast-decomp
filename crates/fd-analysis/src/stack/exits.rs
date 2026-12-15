@@ -364,7 +364,7 @@ impl Locate<'_> {
                 let off = if addr == sp {
                     Some(0)
                 } else if func.op(addr) == Op::Add && func.args(addr)[0] == sp {
-                    func.const_u64(func.args(addr)[1]).map(|c| c as i64)
+                    func.const_i64(func.args(addr)[1])
                 } else {
                     None
                 };

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Rebuilds the Amiga Hunk fixtures from their sources with vasm and vlink
+# (http://sun.hasenbraten.de/vasm/, http://sun.hasenbraten.de/vlink/).
+set -e
+cd "$(dirname "$0")"
+for name in prog lib calc; do
+    vasmm68k_mot -quiet -no-opt -Fhunk -o "$name.o" "$name.s"
+done
+vlink -bamigahunk -o prog prog.o
+vlink -bamigahunk -Rshort -o prog-short prog.o
+vlink -bamigahunk -s -o lib lib.o
+vlink -bamigahunk -o calc calc.o
+rm -f prog.o lib.o calc.o

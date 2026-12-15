@@ -45,7 +45,7 @@ What it does differently, because it was where the time went:
 | IR verifier on every pass in production | Verifier in tests, debug builds, `--verify` and `selfcheck`; a release run trusts tested passes, except the region tree, which is checked on every function before it is printed (about 1 % of the run), with a fallback |
 | A run-time guard block around every floating-point instruction and division | Documented *premises* (below) and trap semantics inside the IR operations |
 | Six flag writes per arithmetic instruction | Flags written only when a later instruction may read them (liveness from the decoder's flag sets) |
-| Mach-O arm64, PE and ELF x86-64 | PE and ELF x86-64; AArch64 is loaded but not decompiled |
+| Mach-O arm64, PE and ELF x86-64 | PE and ELF x86-64; AArch64, Amiga Hunk files and Kickstart ROMs are loaded but not decompiled yet |
 
 ## Workspace
 
@@ -188,7 +188,9 @@ ends.
 
 ### fd-image
 
-Parses PE (x86-64), ELF (x86-64) and Mach-O (arm64, including fat files) into one `Image`:
+Parses PE (x86-64), ELF (x86-64), Mach-O (arm64, including fat files), Amiga Hunk load files (laid
+out and relocated like `LoadSeg` does) and Amiga Kickstart ROMs (with their resident tags) into one
+`Image`:
 memory-mapped bytes, mappings (VA range → file range, permissions, zero-fill tail), sections, symbols,
 imports (with the address of their slot *and* of their callable stub when the format defines one: ELF
 PLT entry, Mach-O stub; PE `jmp [rip+IAT]` thunks are found by discovery through `import_by_slot`), exports, relocations that matter (relative relocs for pointer tables, GOT), function-start and

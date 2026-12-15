@@ -232,7 +232,9 @@ decompiler thread on OpenTTD. Method, caveats and every other measure:
 
 ## Limits
 
-- x86-64 only. x87, MMX and AVX-512 instructions are explicit `__unknown(...)` effects.
+- x86-64, plus a first m68k target for Amiga Hunk files and Kickstart ROMs (register-based code is
+  right, stacked arguments are not yet: [M68K.md](docs/internals/M68K.md)). x87, MMX and AVX-512
+  instructions are explicit `__unknown(...)` effects.
 - Pseudocode, not source that recompiles.
 - C++ exception handlers are separate functions, not `try`/`catch` in their parent.
 - The class behind a virtual call is known for about a quarter of the call sites of a large

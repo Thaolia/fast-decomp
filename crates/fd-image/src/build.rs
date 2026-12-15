@@ -106,6 +106,31 @@ pub(crate) struct DebugRows {
     pub uuid: Option<[u8; 16]>,
 }
 
+/// A resident tag; its auto-init part, when present, owns `functions_at..+functions_len` of
+/// [`Tables::resident_functions`].
+pub(crate) struct ResidentRow {
+    pub va: u64,
+    pub end_skip: u64,
+    pub flags: u8,
+    pub version: u8,
+    pub node_type: u8,
+    pub pri: i8,
+    pub name: Name,
+    pub id_string: Name,
+    pub init: u64,
+    pub auto_init: Option<AutoInitRow>,
+}
+
+pub(crate) struct AutoInitRow {
+    pub data_size: u32,
+    pub vectors: u64,
+    pub relative: bool,
+    pub struct_init: u64,
+    pub init_fn: u64,
+    pub functions_at: u32,
+    pub functions_len: u32,
+}
+
 /// Everything an image knows besides its bytes.
 pub(crate) struct Tables {
     pub format: Format,
@@ -140,6 +165,9 @@ pub(crate) struct Tables {
     pub exception_handlers: Vec<ExceptionHandler>,
     /// Sorted by `(start, parent, kind)`.
     pub funclets: Vec<Funclet>,
+    /// Amiga resident tags, sorted by address.
+    pub residents: Vec<ResidentRow>,
+    pub resident_functions: Vec<u64>,
     pub arena: String,
     pub warnings: Vec<LoadWarning>,
 }
@@ -173,6 +201,8 @@ impl Tables {
             guard_slots: [None; 2],
             exception_handlers: Vec::new(),
             funclets: Vec::new(),
+            residents: Vec::new(),
+            resident_functions: Vec::new(),
             arena: String::new(),
             warnings: Vec::new(),
         }
@@ -209,6 +239,9 @@ impl Tables {
 pub(crate) struct Builder<'d> {
     /// The whole file. The Mach-O loader parses a slice of it but stores whole-file offsets.
     pub data: &'d [u8],
+    /// The bytes the mappings index: the file itself, except for an Amiga Hunk file, whose
+    /// loader lays the hunks out and relocates them in a buffer of its own.
+    pub mem: &'d [u8],
     pub t: Tables,
     /// Bytes of string scanning still allowed, see [`Builder::cstr_in`].
     scan_budget: u64,
@@ -220,7 +253,18 @@ impl<'d> Builder<'d> {
         // size. The budget only stops a hostile table whose entries all name one huge
         // unterminated region.
         let scan_budget = (data.len() as u64).saturating_mul(4).saturating_add(1 << 16);
-        Builder { data, t: Tables::new(format, arch, abi), scan_budget }
+        Builder { data, mem: data, t: Tables::new(format, arch, abi), scan_budget }
+    }
+
+    /// A builder whose mappings index `mem` instead of the file.
+    pub(crate) fn with_memory(
+        data: &'d [u8],
+        mem: &'d [u8],
+        format: Format,
+        arch: Arch,
+        abi: Abi,
+    ) -> Builder<'d> {
+        Builder { mem, ..Builder::new(data, format, arch, abi) }
     }
 
     /// Records a skipped piece of the file. Repeats of the same warning are counted, not stored.
@@ -280,11 +324,19 @@ impl<'d> Builder<'d> {
         Some(self.name_ref(off, bytes.get(..len)?))
     }
 
-    /// The NUL-terminated string at a virtual address; it must end inside its mapping.
+    /// The NUL-terminated string at a virtual address; it must end inside its mapping. A string
+    /// of a loaded buffer that is not the file is copied into the arena.
     pub(crate) fn cstr_va(&mut self, va: u64) -> Option<Name> {
-        let off = self.t.map.file_offset(va)?;
-        let avail = self.t.map.tail(self.data, va)?.len() as u64;
-        self.cstr_in(off, off.checked_add(avail)?)
+        if std::ptr::eq(self.mem, self.data) {
+            let off = self.t.map.file_offset(va)?;
+            let avail = self.t.map.tail(self.data, va)?.len() as u64;
+            return self.cstr_in(off, off.checked_add(avail)?);
+        }
+        let bytes = self.t.map.tail(self.mem, va)?;
+        let len = read::cstr_len(bytes)?;
+        self.scan_budget = self.scan_budget.checked_sub(len as u64 + 1)?;
+        let text = String::from_utf8_lossy(bytes.get(..len)?).into_owned();
+        Some(self.arena_name(&text))
     }
 
     /// A fixed-width name field at a file offset, cut at its first NUL.
@@ -302,15 +354,24 @@ impl<'d> Builder<'d> {
 
     /// `len` file-backed bytes at `va`.
     pub(crate) fn va_slice(&self, va: u64, len: u64) -> Option<&'d [u8]> {
-        self.t.map.slice(self.data, va, len)
+        self.t.map.slice(self.mem, va, len)
     }
 
     pub(crate) fn va_u32(&self, va: u64) -> Option<u32> {
-        self.t.map.u32(self.data, va)
+        self.t.map.u32(self.mem, va)
     }
 
     pub(crate) fn va_u64(&self, va: u64) -> Option<u64> {
-        self.t.map.u64(self.data, va)
+        self.t.map.u64(self.mem, va)
+    }
+
+    /// Big-endian reads (Amiga images); zero-fill reads as 0.
+    pub(crate) fn va_u16_be(&self, va: u64) -> Option<u16> {
+        self.t.map.read(self.mem, va).map(u16::from_be_bytes)
+    }
+
+    pub(crate) fn va_u32_be(&self, va: u64) -> Option<u32> {
+        self.t.map.read(self.mem, va).map(u32::from_be_bytes)
     }
 
     /// The pointer stored at `va` as the loaded image would see it: the rebased target when `va`
@@ -423,6 +484,7 @@ impl<'d> Builder<'d> {
         t.hints.sort_by_key(|h| (h.start, h.source, h.end));
         t.hints.dedup_by_key(|h| (h.start, h.source, h.end));
 
+        t.residents.sort_by_key(|r| r.va);
         t.data_ranges.sort_by_key(|r| (r.va, r.size));
         t.data_ranges.dedup();
         self.t

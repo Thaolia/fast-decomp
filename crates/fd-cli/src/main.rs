@@ -840,7 +840,7 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
         fd_pipeline::load_image(&args.file).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     let mut text = String::new();
     fd_pipeline::image_info(&image, &mut text);
-    if image.arch() == fd_pipeline::Arch::X86_64 {
+    if matches!(image.arch(), fd_pipeline::Arch::X86_64 | fd_pipeline::Arch::M68k) {
         let dir = Path::new(&args.file).parent();
         let session = Session::open_image(image, &args.options()?, Default::default(), dir)
             .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;

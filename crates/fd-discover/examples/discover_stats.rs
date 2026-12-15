@@ -74,6 +74,10 @@ fn main() {
         fd_image::Abi::Win64 => fd_libdata::Abi::Win64,
         fd_image::Abi::SysV => fd_libdata::Abi::SysV,
         fd_image::Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        fd_image::Abi::AmigaOs => {
+            eprintln!("{file}: an Amiga image: discovery does not read m68k yet");
+            std::process::exit(1);
+        }
     };
     let library = fd_libdata::Library::for_abi(abi);
     let noreturn_import = |name: &str, lib: Option<&str>| library.is_noreturn(name, lib);

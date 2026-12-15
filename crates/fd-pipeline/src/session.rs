@@ -257,8 +257,8 @@ impl Session {
         let library = match image.abi() {
             Abi::Win64 => Some(Library::for_abi(fd_libdata::Abi::Win64)),
             Abi::SysV => Some(Library::for_abi(fd_libdata::Abi::SysV)),
-            // Discovery refuses the architecture below; no library of it is known.
-            Abi::Darwin => None,
+            // Discovery refuses these architectures below; no library of them is known.
+            Abi::Darwin | Abi::AmigaOs => None,
         };
         let clock = Instant::now();
         let cpu_before = if fd_core::prof::enabled() { crate::sys::process_cpu_nanos() } else { None };

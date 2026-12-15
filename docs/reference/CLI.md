@@ -45,8 +45,8 @@ applies a project made for another binary (by address, unverified; otherwise ref
 verification failure in `decompile`, `export`, `bench` or `selfcheck`, or an output it could not
 write); 2 bad usage or an input that cannot be processed. Errors go to standard error as
 `fast-decomp: <file>: <what>`, for example `unsupported file: ELF32 (ARM) (supported: PE32+
-x86-64, ELF64 x86-64, Mach-O 64 arm64)` or `unsupported architecture: function discovery handles
-x86-64 only, the image is Aarch64`.
+x86-64, ELF64 x86-64, Mach-O 64 arm64, Amiga Hunk, Amiga Kickstart ROM)` or `unsupported
+architecture: function discovery handles x86-64 and m68k only, the image is Aarch64`.
 
 Every run checks each function's region tree before printing it (PIPELINE.md, "The tree check"): a
 tree that fails is never printed; the function is an internal error whose header says why and
@@ -65,7 +65,7 @@ or a form that is unique, such as the C name). `--address VA` is the entry or an
 
 Format, architecture, ABI, the compiler family and what says so, image base, entry points, sections, imports per library, exports,
 symbols, function hints by source, debug pointers (PDB, build id, debuglink, Mach-O UUID, DWARF),
-loader warnings; for x86-64 images also the discovery counters and the debug names read
+loader warnings, the resident tags of an Amiga image; for x86-64 and m68k images also the discovery counters and the debug names read
 (`debug names  pdb from …/sqlite-pe-O2.pdb: 890 functions (481 with parameters), 185 data`).
 
 <!-- output-corpus: fast-decomp info "$FD_CORPUS/bin/sqlite-gcc-O2" -->

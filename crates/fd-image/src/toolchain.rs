@@ -17,6 +17,12 @@ pub(crate) fn identify(image: &Image) -> Toolchain {
     match image.format() {
         Format::Elf => return Toolchain { compiler: Compiler::Gnu, evidence: "an ELF file (gcc or clang)" },
         Format::MachO => return Toolchain { compiler: Compiler::Gnu, evidence: "a Mach-O file (clang)" },
+        Format::AmigaHunk | Format::AmigaRom => {
+            return Toolchain {
+                compiler: Compiler::Unknown,
+                evidence: "an Amiga file, which does not record it",
+            };
+        }
         Format::Pe => {}
     }
     let data = image.data();

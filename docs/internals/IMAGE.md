@@ -1,9 +1,10 @@
 # fd-image: loaded images
 
-`fd-image` turns a PE32+ x86-64, ELF64 x86-64 or Mach-O arm64 file into one `Image`: the file bytes
-(memory-mapped) plus compact tables built once at load. It decodes no instruction (beyond three fixed
-stub byte patterns), executes nothing and applies no relocation: **every address is a virtual address
-at the image's preferred base**. This page is the contract for consumers; `crates/fd-image/src` has the
+`fd-image` turns a PE32+ x86-64, ELF64 x86-64, Mach-O arm64, Amiga Hunk or Amiga Kickstart ROM file
+into one `Image`: the file bytes (memory-mapped) plus compact tables built once at load. It decodes no
+instruction (beyond three fixed stub byte patterns), executes nothing and applies no relocation, except
+to an Amiga Hunk file (see *Amiga*): **every address is a virtual address at the image's preferred
+base**. This page is the contract for consumers; `crates/fd-image/src` has the
 parsers.
 
 ```rust
@@ -25,12 +26,13 @@ for w in image.warnings() { eprintln!("{w}"); }
 
 | Accessor | Content |
 | --- | --- |
-| `format()`, `arch()`, `abi()` | `Pe`/`Elf`/`MachO`; `X86_64`/`Aarch64`; `Win64`/`SysV`/`Darwin` |
+| `format()`, `arch()`, `abi()` | `Pe`/`Elf`/`MachO`/`AmigaHunk`/`AmigaRom`; `X86_64`/`Aarch64`/`M68k`; `Win64`/`SysV`/`Darwin`/`AmigaOs`. `Arch::big_endian()` and `Arch::pointer_size()` give the byte order and pointer width |
 | `toolchain()` | `Toolchain { compiler, evidence }`: the compiler family (`Msvc`, `Gnu`, `Unknown`) and what in the file says so; see *Compiler family* |
-| `image_base()` | PE `ImageBase`; lowest `PT_LOAD` page of an ELF (0 for PIE); address of the Mach-O header |
+| `image_base()` | PE `ImageBase`; lowest `PT_LOAD` page of an ELF (0 for PIE); address of the Mach-O header; the lowest mapping of an Amiga image |
 | `entry_points()`, `entry()` | `EntryPoint { va, kind }` in file order, `Main` first; no duplicates |
 | `mappings()`, `mapping_at(va)` | sorted, disjoint `Mapping { va, mem_size, file_off, file_size, perm }` |
-| `bytes_at(va, len)`, `bytes_from(va)`, `read_u8/16/32/64(va)`, `read_pointer(va)` | byte access, see *Address translation* |
+| `bytes_at(va, len)`, `bytes_from(va)`, `read_u8/16/32/64(va)`, `read_pointer(va)` | byte access, see *Address translation*; multi-byte reads use the image's byte order, `read_pointer` reads `pointer_size()` bytes |
+| `data()`, `memory()` | the file; the bytes the mappings index (the file itself, except the relocated hunks of an Amiga Hunk file) |
 | `executable_ranges()` | the file-backed part of each executable mapping, as `(va, &[u8])` |
 | `sections()`, `section_at(va)`, `section_by_name(name)` | `Section { name, segment, va, size, file_off, file_size, kind, perm, flags }` in file order |
 | `symbols()`, `symbol_at(va)`, `symbols_at(va)`, `symbols_in(range)`, `tls_symbols()` | `Symbol { va, size, name, kind, binding, source }` sorted by address |
@@ -45,6 +47,7 @@ for w in image.warnings() { eprintln!("{w}"); }
 | `tls()` | `Tls { template_va, template_size, mem_size, align, index_va }` |
 | `security_cookie()` | PE load-config `SecurityCookie` address |
 | `exception_handlers()`, `funclets()`, `funclet_at(va)` | PE: language-specific handlers classified by their data (`CxxFh3`, `CxxFh4`, `Seh`) and the funclets their data lists (`Catch`, `Unwind`, `SehFilter`, `SehFinally`, with the parent); see [MSVC.md](MSVC.md) |
+| `resident_tags()` | Amiga: `ResidentTag { va, end_skip, flags, version, node_type, pri, name, id_string, init, auto_init }` sorted by address; see *Amiga* |
 
 Names are `&str` slices of the file, raw (no demangling, Mach-O keeps its leading `_`). A name that is
 not UTF-8 is cut at its first invalid byte. ELF `.symtab` names of versioned symbols contain the
@@ -68,7 +71,57 @@ not UTF-8 is cut at its first invalid byte. ELF `.symtab` names of versioned sym
 | TLS | TLS directory | `PT_TLS` | not described |
 
 Fat Mach-O files: the first arm64 slice is loaded. File offsets (`Mapping::file_off`,
-`Section::file_off`, `va_to_file_offset`) are always offsets in the whole file.
+`Section::file_off`, `va_to_file_offset`) are always offsets in the whole file, except for an Amiga
+Hunk file, whose mapping offsets index `memory()` (see *Amiga*).
+
+### Amiga
+
+Both formats are `Arch::M68k` (big-endian, 4-byte pointers) and `Abi::AmigaOs`. Neither records its
+compiler (`Compiler::Unknown`).
+
+**Hunk load files** (`$000003F3`, the format `LoadSeg` reads). The code of a load file refers to other
+hunks through 32-bit addresses that `LoadSeg` patches, so what runs is not what the file holds. The
+loader does the same in a buffer of its own:
+
+- Hunks are placed one after the other, in a segment aligned to 8 bytes starting at `$200000`, or at
+  `$40000000` when they do not fit below `$A00000`. Page zero (`4.w` holds `ExecBase`), the chip
+  registers and the ROM stay unmapped.
+- The 8 bytes before each hunk hold what `LoadSeg` leaves there: the allocation size (hunk + 8) and the
+  BCPL pointer to the next segment's link word, 0 for the last.
+- `HUNK_RELOC32` and `HUNK_RELOC32SHORT` (also read as type `$3F7`, as `LoadSeg` does) are applied.
+  Each relocated long becomes a `PointerSlot`.
+- `data()` stays the file (its hash is the file's); `memory()` is the loaded buffer. `Mapping::file_off`
+  and `va_to_file_offset` are offsets in `memory()`. `Section::file_off` is where the hunk's contents
+  are in the file.
+
+| Table | Hunk | Kickstart ROM |
+| --- | --- | --- |
+| Mappings | two per hunk: its 8-byte segment header (`r--`), then the hunk itself (code `r-x`, data and bss `rw-`; bss and the tail past the contents are zero-fill) | the whole file, `r-x`, at the size-aligned block that holds the initial PC (`$FC0000` for 256 KiB, `$F80000` for 512 KiB) |
+| Sections | one per hunk, named by `HUNK_NAME` or `hunkN`; `flags` keeps the `HUNKF_CHIP`/`HUNKF_FAST` bits | `rom` |
+| Entry points | the first hunk (`Main`), when it is code | the initial PC, the long at offset 4 (`Main`) |
+| Symbols | `HUNK_SYMBOL` and `HUNK_EXT` definitions (`HunkSymbol`, kind `Other`: the table has no types, and a label is not a function start); resident tag names (`RomTag`) | resident tag names (`RomTag`) |
+| Pointer slots | every relocated long | none |
+| Function hints | resident tags (`RomTag`) | resident tags (`RomTag`) |
+| Warnings | a relocation outside its hunk or to a missing hunk; an object-file relocation (`RELOC16/8`, `DREL16/8`); an unknown advisory block | checksum (every long word summed, carries added back in, must be `$FFFFFFFF`); the size long 20 bytes before the end |
+
+A Kickstart is recognised by its size (256 or 512 KiB) and its first two words: `$1111` or `$1114`,
+then `jmp abs.l` (`$4EF9`). A byte-swapped ROM and a Cloanto-encrypted one (`AMIROMTYPE1`) are refused
+with a message that says what to do.
+
+**Resident tags** (`struct Resident`) are found the way exec finds them. The scan looks for `$4AFC` at
+an even address, followed by a pointer to that same word, and resumes at the tag's `rt_EndSkip`. Each
+tag gives a symbol `<stem>_romtag`, where the stem is `rt_Name` without `.library` and with the other
+punctuation replaced (`trackdisk_device`). It also gives function starts, which become `RomTag` hints
+and `Function` symbols:
+
+- without `RTF_AUTOINIT`: `rt_Init` (`<stem>_init`);
+- with `RTF_AUTOINIT`: the auto-init routine (`<stem>_init`), and every entry of the function table
+  `MakeLibrary` installs, absolute or word-relative (the table starts with `-1`).
+
+The entries of a library or device take their NDK names (`Open`, `Close`, `Expunge`, `Reserved`,
+then `BeginIO` and `AbortIO` for a device). The others are named by their offset from the base
+(`<stem>_lvo_30` for -30). `AutoInit::functions` lists them in table order. Names from `.fd` files are
+a later stage.
 
 ## Compiler family
 
@@ -224,6 +277,7 @@ different sources for one function are separate records.
 | `CfGuard` | no | valid indirect-call targets |
 | `Symbol` | when the symbol has a size | every symbol of kind `Function` in executable memory |
 | `IfuncResolver` | no | |
+| `RomTag` | no | Amiga resident tag routines and library vectors |
 
 Flags: `CHAINED` (PE `UNW_FLAG_CHAININFO`: the range is a fragment of the function at
 `UnwindInfo::chain_root`, not a function start), `HANDLER` (PE exception handler present), `LSDA` (ELF),
@@ -259,7 +313,8 @@ file size, whatever the bytes are.
   dropped or cut at the first bad record, and nothing else is affected.
 - Loops driven by file data have a bound independent of the data: table records by the table's byte
   length; import thunks, fixups and pointer arrays by `file size / 8`; string scanning by a budget of 4 ×
-  file size; chains (unwind info, version requirements, export trie) by a visit count.
+  file size; chains (unwind info, version requirements, export trie) by a visit count; Amiga function
+  tables by 1024 entries each and, since tags can share a table, by `image size / 2` in all.
 - Deterministic: no hashing; equal input gives equal tables.
 
 Limits of the policy:
@@ -275,12 +330,18 @@ Limits of the policy:
 Tested by `tests/robustness.rs`: about 18,000 deterministic mutants of the fixtures (truncations, byte
 flips in headers and every table, zeroed and 0xff-filled tables, 0xffffffff fields), each loaded within a
 time bound and with peak heap ≤ 64 × file size + 1 MiB (counting allocator), then every accessor
-exercised. `FD_IMAGE_MUTATION_ROUNDS=150000` runs the same with 1.8 million mutants.
+exercised. The Amiga fixtures (three Hunk files and a synthetic Kickstart) add about 2,400 mutants.
+`FD_IMAGE_MUTATION_ROUNDS=150000` runs the same with 1.8 million mutants.
 
 ## Not parsed
 
-- Anything but the three targets: PE32, PE for other machines, ELF32, big-endian or non-x86-64 ELF,
+- Anything but the five targets: PE32, PE for other machines, ELF32, big-endian or non-x86-64 ELF,
   `ET_REL`/`ET_CORE`, Mach-O x86-64/32-bit/`MH_OBJECT`/dSYM/kernel collections, archives.
+- Amiga: overlaid load files, object files (`HUNK_UNIT`), link libraries (`HUNK_LIB`), headers that name
+  resident libraries, and `HUNK_RELRELOC32`/`HUNK_ABSRELOC16` relocations are refused. `HUNK_DEBUG`
+  contents (LINE tables) are skipped. Extended ROMs (CD32 `$E00000`, 1 MiB images) are not recognised.
+  exec.library builds its own function table without an auto-init tag, so its vectors are not found
+  here.
 - Debug information (PDB, DWARF, STABS), demangling, strings, instruction decoding, PE thunk discovery.
 - PE: resources, bound imports, CLR metadata, certificates, the rich header, base relocation types other
   than `DIR64`, load-config fields other than the cookie and the guard function table, unwind codes,

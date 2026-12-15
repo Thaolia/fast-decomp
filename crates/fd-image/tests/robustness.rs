@@ -120,6 +120,9 @@ fn exercise(image: &Image) -> usize {
     seen += debug.codeview.map_or(0, |cv| cv.pdb_path.len()) + debug.build_id.map_or(0, <[u8]>::len);
     seen += debug.debuglink.map_or(0, |link| link.file.len());
     seen += image.tls().is_some() as usize + image.security_cookie().is_some() as usize;
+    for tag in image.resident_tags() {
+        seen += tag.name.len() + tag.id_string.len() + tag.auto_init.map_or(0, |a| a.functions.len());
+    }
     seen + format!("{image:?}").len()
 }
 
@@ -274,6 +277,15 @@ fn mutate(name: &str, original: &[u8]) -> Tally {
     );
     assert!(tally.mutants >= 300, "{name}: only {} mutants", tally.mutants);
     tally
+}
+
+#[test]
+fn amiga_fixtures_survive_mutation() {
+    for name in ["amiga/prog", "amiga/prog-short", "amiga/lib"] {
+        mutate(name, &support::fixture(name));
+    }
+    let tally = mutate("synthetic Kickstart", &support::amiga::Rom::new(256 << 10).bytes);
+    assert!(tally.with_warnings > 0, "damage past the header must degrade to a checksum warning");
 }
 
 #[test]

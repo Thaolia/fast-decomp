@@ -240,8 +240,10 @@ mesures : [BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Limites
 
-- x86-64 seulement. Les instructions x87, MMX et AVX-512 sont des effets `__unknown(...)`
-  explicites.
+- x86-64, plus une première cible m68k pour les exécutables Hunk et les ROM Kickstart d'Amiga (le
+  code qui passe par les registres est juste, les arguments empilés pas encore :
+  [M68K.md](docs/internals/M68K.md)). Les instructions x87, MMX et AVX-512 sont des effets
+  `__unknown(...)` explicites.
 - Du pseudo-code, pas du source qui se recompile.
 - Les gestionnaires d'exceptions C++ sont des fonctions séparées, pas des `try`/`catch` dans leur
   fonction parente.

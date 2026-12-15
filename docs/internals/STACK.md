@@ -388,6 +388,12 @@ kept, parameters added, escapes, canaries, `changed`, `cut_off`.
   calls) of both shapes through `optimize` and `analyze`: no panic, verifier, checker. 400 per shape by
   default; 30,000 per shape with `FD_STACK_RANDOM=30000` (release): no failure, 31,085 accesses promoted,
   359,988 runs compared, 28 s.
+- **32-bit pointers** (`fd-pipeline/tests/m68k.rs`): stack offsets are signed numbers of the pointer
+  width (`Function::const_i64`: `sp - 12` adds `$FFFFFFF4`, which is -12 and not 4 GiB), and the
+  checker's entry stack pointer and window (`STACK_BASE32` ± 64 MiB) lie inside the 32-bit address
+  space; with the 48-bit base truncated to 32 bits the window wrapped below 0, the removed stores of
+  the frame were compared, and every function with a frame failed. The 3.1 Kickstart (5,274 functions,
+  156,477 instructions) checks clean.
 - **Corpus** (`tests/corpus.rs`, `FD_CORPUS`): every function of the small binaries and `lua-gcc-O2`
   under both escape rules: verifier and checker clean. `examples/stack_corpus.rs` measures (section 10).
 - **V3, the frame checker** (`check.rs`). `fd_opt::equiv` knows nothing about the frame, so the check
@@ -493,6 +499,9 @@ not the default (section 2).
 - The asynchronous zone below the stack pointer is checked only at calls (compiled code keeps nothing
   below `rsp - red_zone`).
 - Liveness has a size cut-off (section 3); `holds_entry` looks at 64 values at most.
+- Stack arguments are sized in 8-byte slots (`8 * k` in `exits.rs` and the interface stage): on a
+  32-bit ISA (m68k) two stacked longs read as one `i64` argument, and the arguments of a call that
+  pushes its operands are not recovered (M68K.md, *Discovery and the pipeline*).
 - On godot, 2,966 functions have a tail call whose stack pointer is not `entry_sp` (and so are not
   fully proven): on inspection (`0x140021850`) a jump from a cold fragment into the middle of the
   fragment region, still on the caller's frame, which discovery made a separate function: a

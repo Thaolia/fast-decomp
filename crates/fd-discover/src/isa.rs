@@ -101,6 +101,11 @@ pub(crate) enum StackOp {
     /// Push the 8-byte frame register, frame register := stack pointer, stack pointer moves
     /// down by `n` (`enter n, 0`).
     Enter(i32),
+    /// Push the 4-byte frame register, frame register := stack pointer, stack pointer moves
+    /// down by `n` (`link a5,#-n`).
+    Link(i32),
+    /// Stack pointer := frame register, then pop the 4-byte frame register (`unlk a5`).
+    Unlink,
     /// The frame register gets a value the analysis does not follow.
     ClobberFrame,
     /// Scratch register := stack pointer + `n` (x86: `lea r11, [rsp+n]`, which MSVC's epilogue

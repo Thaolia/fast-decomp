@@ -22,6 +22,7 @@ fd-libid = { path = "crates/fd-libid", default-features = false }
 fd-data = { path = "crates/fd-data" }
 fd-classes = { path = "crates/fd-classes" }
 fd-discover = { path = "crates/fd-discover" }
+fd-m68k = { path = "crates/fd-m68k" }
 fd-x86 = { path = "crates/fd-x86" }
 fd-opt = { path = "crates/fd-opt" }
 fd-analysis = { path = "crates/fd-analysis" }

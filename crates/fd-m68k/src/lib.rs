@@ -8,7 +8,7 @@ mod decode;
 mod fmt;
 mod insn;
 mod lift;
-mod regs;
+pub mod regs;
 mod sem;
 
 pub use abi::{AMIGAOS, call_sets};

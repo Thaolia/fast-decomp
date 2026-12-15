@@ -32,9 +32,18 @@ use crate::stack::{Base, CanarySource, EscapeRule, FrameInfo, SlotKind};
 
 /// Where the entry stack pointer of run `seed` lies, and how far around it the stack window reaches.
 const STACK_BASE: u64 = 0x7ffd_0000_0008;
+/// The same for an instruction set with 32-bit pointers: the window `STACK_BASE32 ± WINDOW` lies
+/// inside the address space, and below the top of it so that nothing wraps.
+const STACK_BASE32: u64 = 0x7ff0_0008;
 /// The value of a thread-local canary base register.
 const TLS_BASE: u64 = 0x7f3c_0000_0000;
 const WINDOW: u64 = 1 << 26;
+
+/// Where the entry stack pointer of `seed` lies for `isa`.
+fn entry_stack_pointer(isa: &IsaDesc, seed: u64) -> u64 {
+    let base = if isa.ptr_ty().bits() == 32 { STACK_BASE32 } else { STACK_BASE };
+    base + (seed % 4096) * 16
+}
 
 /// Options of [`FrameChecker::check`].
 #[derive(Clone)]
@@ -291,7 +300,8 @@ impl FrameChecker {
     ) -> Result<Option<(u64, bool)>, String> {
         let isa = before.isa();
         let mut regs = edge_biased_state(isa, seed);
-        let entry_sp = STACK_BASE + (seed % 4096) * 16;
+        let entry_sp = entry_stack_pointer(isa, seed);
+        let ptr_bits = isa.ptr_ty().bits();
         let tls: Vec<RegId> = options
             .canary
             .iter()
@@ -303,12 +313,14 @@ impl FrameChecker {
         let near = |value: u64, base: u64| value.wrapping_sub(base.wrapping_sub(WINDOW)) < 2 * WINDOW;
         for (index, desc) in isa.regs.iter().enumerate() {
             let reg = RegId(index as u16);
-            if reg == options.sp || tls.contains(&reg) || desc.bits != 64 {
+            if reg == options.sp || tls.contains(&reg) || u32::from(desc.bits) != ptr_bits {
                 continue;
             }
             let value = regs.get(reg).low_u64();
             if near(value, entry_sp) || near(value, TLS_BASE) {
-                regs.set_u64(reg, value ^ (1 << 44));
+                // Far from the window, and still inside the register.
+                let flip = if ptr_bits == 64 { 44 } else { ptr_bits - 2 };
+                regs.set_u64(reg, value ^ (1 << flip));
             }
         }
         regs.set_u64(options.sp, entry_sp);
@@ -461,6 +473,6 @@ fn private_bytes(
 /// The register state a run of [`FrameChecker`] uses for `seed` (for reproducing a failure).
 pub fn run_state(isa: &IsaDesc, sp: RegId, seed: u64) -> RegState {
     let mut regs = edge_biased_state(isa, seed);
-    regs.set_u64(sp, STACK_BASE + (seed % 4096) * 16);
+    regs.set_u64(sp, entry_stack_pointer(isa, seed));
     regs
 }

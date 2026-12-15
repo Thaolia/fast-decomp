@@ -2,6 +2,7 @@
 //! against what binutils reports for the same file.
 #![allow(dead_code)]
 
+pub mod amiga;
 pub mod binutils;
 pub mod synth;
 

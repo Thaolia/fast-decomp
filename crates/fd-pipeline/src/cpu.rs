@@ -32,11 +32,12 @@ const X86_HELPERS: &[Helper] = {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Cpu {
     X86_64,
+    M68k,
 }
 
 impl Cpu {
     /// Every supported instruction set.
-    pub(crate) const ALL: [Cpu; 1] = [Cpu::X86_64];
+    pub(crate) const ALL: [Cpu; 2] = [Cpu::X86_64, Cpu::M68k];
 
     /// The instruction set a convention is written for; every convention the pipeline uses
     /// comes from [`Cpu::abi`].
@@ -50,15 +51,18 @@ impl Cpu {
     pub(crate) fn isa(self) -> &'static IsaDesc {
         match self {
             Cpu::X86_64 => &fd_x86::ISA,
+            Cpu::M68k => &fd_m68k::ISA,
         }
     }
 
     /// The calling convention of an image's platform. An image of an architecture without a
-    /// lifter (Mach-O arm64) is refused by discovery; until then it is read with System V.
+    /// lifter in the pipeline (Mach-O arm64) is refused by discovery; until then it is read with
+    /// System V.
     pub(crate) fn abi(abi: Abi) -> &'static AbiDesc {
         match abi {
             Abi::Win64 => &fd_x86::WIN64,
             Abi::SysV | Abi::Darwin => &fd_x86::SYSV,
+            Abi::AmigaOs => &fd_m68k::AMIGAOS,
         }
     }
 
@@ -66,6 +70,7 @@ impl Cpu {
     pub(crate) fn call_sets(self, abi: &AbiDesc) -> (RegSet, RegSet) {
         match self {
             Cpu::X86_64 => fd_x86::call_sets(abi),
+            Cpu::M68k => fd_m68k::call_sets(abi),
         }
     }
 
@@ -73,6 +78,7 @@ impl Cpu {
     pub(crate) fn helpers(self) -> &'static [Helper] {
         match self {
             Cpu::X86_64 => X86_HELPERS,
+            Cpu::M68k => &[],
         }
     }
 
@@ -80,6 +86,7 @@ impl Cpu {
     pub(crate) fn status_flags(self) -> RegSet {
         match self {
             Cpu::X86_64 => fd_x86::regs::STATUS_FLAG_SET,
+            Cpu::M68k => fd_m68k::regs::CCR_SET,
         }
     }
 
@@ -88,6 +95,7 @@ impl Cpu {
     pub(crate) fn thread_base(self) -> Option<RegId> {
         match self {
             Cpu::X86_64 => Some(fd_x86::regs::FS_BASE),
+            Cpu::M68k => None,
         }
     }
 
@@ -97,6 +105,7 @@ impl Cpu {
     pub(crate) fn variadic_count(self) -> Option<RegId> {
         match self {
             Cpu::X86_64 => Some(fd_x86::regs::RAX),
+            Cpu::M68k => None,
         }
     }
 
@@ -105,23 +114,48 @@ impl Cpu {
         match self {
             Cpu::X86_64 => fd_x86::Mnemonic::try_from(code as usize)
                 .map_or_else(|_| format!("op{code}"), |m| format!("{m:?}").to_lowercase()),
+            Cpu::M68k => {
+                m68k_names().get(code as usize).map_or_else(|| format!("op{code}"), |n| (*n).to_string())
+            }
         }
     }
+}
+
+/// The names of the m68k operations that were not lifted, in the order they were first seen:
+/// an unlifted operation is counted by a small code, as x86's is by its mnemonic number.
+fn m68k_names() -> std::sync::MutexGuard<'static, Vec<&'static str>> {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn m68k_code(name: &'static str) -> u32 {
+    let mut names = m68k_names();
+    let at = names.iter().position(|&n| n == name).unwrap_or_else(|| {
+        names.push(name);
+        names.len() - 1
+    });
+    at as u32
 }
 
 /// The reusable state of every lifter, one per worker.
 pub(crate) struct LiftScratch {
     x86: fd_x86::LiftScratch,
+    m68k: fd_m68k::LiftScratch,
+    /// The instruction set of the last lift.
+    last: Cpu,
 }
 
 impl LiftScratch {
     pub(crate) fn new() -> LiftScratch {
-        LiftScratch { x86: fd_x86::LiftScratch::new() }
+        LiftScratch { x86: fd_x86::LiftScratch::new(), m68k: fd_m68k::LiftScratch::new(), last: Cpu::X86_64 }
     }
 
     /// Diagnostics of the last lift.
     pub(crate) fn diagnostics(&self) -> &[Diagnostic] {
-        &self.x86.diagnostics
+        match self.last {
+            Cpu::X86_64 => &self.x86.diagnostics,
+            Cpu::M68k => &self.m68k.diagnostics,
+        }
     }
 
     /// Appends the instructions that became `Unknown` since the last
@@ -129,10 +163,12 @@ impl LiftScratch {
     /// code.
     pub(crate) fn unlifted(&self, out: &mut Vec<(u32, u32)>) {
         out.extend(self.x86.unlifted().iter().map(|&(m, n)| (m as u32, n)));
+        out.extend(self.m68k.unlifted().iter().map(|&(name, n)| (m68k_code(name), n)));
     }
 
     pub(crate) fn clear_unlifted(&mut self) {
         self.x86.clear_unlifted();
+        self.m68k.clear_unlifted();
     }
 }
 
@@ -152,7 +188,13 @@ pub(crate) fn lift<'c>(
     out: &mut Function,
     scratch: &mut LiftScratch,
 ) -> LiftStats {
-    match Cpu::of(input.abi) {
+    let cpu = Cpu::of(input.abi);
+    scratch.last = cpu;
+    match cpu {
+        Cpu::M68k => {
+            let options = fd_m68k::LiftOptions { resolver: Some(input.resolver) };
+            fd_m68k::lift(graph, code, input.abi, &options, out, &mut scratch.m68k)
+        }
         Cpu::X86_64 => {
             let options = fd_x86::LiftOptions {
                 all_flags: false,

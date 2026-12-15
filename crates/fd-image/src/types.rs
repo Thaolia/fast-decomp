@@ -8,6 +8,10 @@ pub enum Format {
     Pe,
     Elf,
     MachO,
+    /// AmigaDOS load file (`HUNK_HEADER`), laid out and relocated at synthetic addresses.
+    AmigaHunk,
+    /// Amiga Kickstart ROM image, mapped where the CPU sees it.
+    AmigaRom,
 }
 
 /// Instruction set of the loaded image.
@@ -15,6 +19,23 @@ pub enum Format {
 pub enum Arch {
     X86_64,
     Aarch64,
+    /// Motorola 68000 family: big-endian, 32-bit pointers.
+    M68k,
+}
+
+impl Arch {
+    /// Multi-byte values in memory are stored most significant byte first.
+    pub fn big_endian(self) -> bool {
+        matches!(self, Arch::M68k)
+    }
+
+    /// Size of a code or data pointer in memory, in bytes.
+    pub fn pointer_size(self) -> u64 {
+        match self {
+            Arch::M68k => 4,
+            Arch::X86_64 | Arch::Aarch64 => 8,
+        }
+    }
 }
 
 /// Platform ABI family, which fixes the calling convention later stages assume.
@@ -26,6 +47,8 @@ pub enum Abi {
     SysV,
     /// Apple arm64 (Mach-O).
     Darwin,
+    /// AmigaOS: registers name their arguments per function (`.fd` files), `d0` returns.
+    AmigaOs,
 }
 
 /// The compiler family that made the image, as far as the file says ([`Toolchain`]).
@@ -36,7 +59,7 @@ pub enum Compiler {
     Msvc,
     /// gcc or clang with the GNU runtime: every ELF, and a PE built for mingw-w64.
     Gnu,
-    /// A PE that carries no mark of either.
+    /// A PE that carries no mark of either, or an Amiga file (which never says).
     Unknown,
 }
 
@@ -251,6 +274,10 @@ pub enum SymbolSource {
     PeCoff,
     PeExport,
     MachoSymtab,
+    /// Amiga `HUNK_SYMBOL` table or `EXT_DEF` definition of a load file.
+    HunkSymbol,
+    /// Named after a resident tag (`<name>_init`, library vectors), see [`ResidentTag`].
+    RomTag,
 }
 
 /// A symbol defined in the image. `name` is the raw linkage name (no demangling).
@@ -335,6 +362,8 @@ pub enum HintSource {
     Symbol,
     /// ELF `R_X86_64_IRELATIVE` resolver.
     IfuncResolver,
+    /// Amiga resident tag: its `rt_Init` code, auto-init routine or library vector.
+    RomTag,
 }
 
 /// Properties of a [`FuncHint`].
@@ -503,6 +532,58 @@ pub struct DataRange {
     pub kind: DataKind,
 }
 
+/// An Amiga resident tag (`struct Resident`): a `$4AFC` match word followed by a pointer to
+/// itself, which is how exec finds the modules of a Kickstart ROM and how a disk library or device
+/// announces itself. See [`Image::resident_tags`](crate::Image::resident_tags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentTag<'a> {
+    pub va: u64,
+    /// `rt_EndSkip`: where the scan for the next tag resumes.
+    pub end_skip: u64,
+    /// `rt_Flags`, see the `RTF_` constants.
+    pub flags: u8,
+    pub version: u8,
+    /// `rt_Type`: an exec node type (`NT_LIBRARY` 9, `NT_DEVICE` 3, `NT_RESOURCE` 8, ...).
+    pub node_type: u8,
+    pub pri: i8,
+    /// `rt_Name` (`exec.library`); empty when the pointer leads to no string.
+    pub name: &'a str,
+    /// `rt_IdString`, its line end included.
+    pub id_string: &'a str,
+    /// `rt_Init` as stored: code, or with [`ResidentTag::RTF_AUTOINIT`] the auto-init table.
+    pub init: u64,
+    pub auto_init: Option<AutoInit<'a>>,
+}
+
+impl ResidentTag<'_> {
+    pub const RTF_COLDSTART: u8 = 0x01;
+    pub const RTF_SINGLETASK: u8 = 0x02;
+    pub const RTF_AFTERDOS: u8 = 0x04;
+    pub const RTF_AUTOINIT: u8 = 0x80;
+    pub const NT_DEVICE: u8 = 3;
+    pub const NT_RESOURCE: u8 = 8;
+    pub const NT_LIBRARY: u8 = 9;
+}
+
+/// The table an auto-init tag's `rt_Init` points to (what `MakeLibrary` receives).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoInit<'a> {
+    /// Size of the library base to allocate.
+    pub data_size: u32,
+    /// Address of the function table.
+    pub vectors: u64,
+    /// The table starts with `-1` and holds 16-bit offsets from its own start; otherwise it holds
+    /// absolute 32-bit addresses. Both end with a `-1` entry.
+    pub relative: bool,
+    /// `InitStruct` data table, 0 when absent.
+    pub struct_init: u64,
+    /// Routine called with the new base in `d0`, 0 when absent.
+    pub init_fn: u64,
+    /// The function addresses in table order: entry `i` is the library vector at offset
+    /// `-6 * (i + 1)` from the base.
+    pub functions: &'a [u64],
+}
+
 /// Thread-local storage template of the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tls {
@@ -608,7 +689,7 @@ impl fmt::Display for LoadError {
             LoadError::Io(e) => write!(f, "cannot read the file: {e}"),
             LoadError::Unsupported { found } => write!(
                 f,
-                "unsupported file: {found} (supported: PE32+ x86-64, ELF64 x86-64, Mach-O 64 arm64)"
+                "unsupported file: {found} (supported: PE32+ x86-64, ELF64 x86-64, Mach-O 64 arm64, Amiga Hunk, Amiga Kickstart ROM)"
             ),
             LoadError::Malformed { what, at } => write!(f, "malformed file: {what} (at offset {at:#x})"),
         }

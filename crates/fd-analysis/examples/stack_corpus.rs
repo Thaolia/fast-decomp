@@ -112,6 +112,7 @@ fn run_file(
         Abi::Win64 => fd_libdata::Abi::Win64,
         Abi::SysV => fd_libdata::Abi::SysV,
         Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        Abi::AmigaOs => return Err("an Amiga image: this example reads x86-64 only".to_string()),
     });
     let noreturn_import = |name: &str, library: Option<&str>| lib.is_noreturn(name, library);
     let noreturn_symbol = |name: &str| lib.is_noreturn_symbol(name);

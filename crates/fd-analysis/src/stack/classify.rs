@@ -144,7 +144,7 @@ impl Classifier {
         }
         let args = func.args(inst);
         let val = |i: usize| args.get(i).map_or(Val::None, |a| self.vals[a.index()]);
-        let konst = |i: usize| args.get(i).and_then(|&a| func.const_u64(a)).map(|c| c as i64);
+        let konst = |i: usize| args.get(i).and_then(|&a| func.const_i64(a));
         let offset = |base: u8, off: i64, delta: Option<i64>| match delta.and_then(|d| off.checked_add(d)) {
             Some(off) if off.abs() <= MAX_OFFSET => Val::Frame { base, off },
             _ => Val::Derived,

@@ -872,6 +872,17 @@ impl Function {
         }
     }
 
+    /// The value of a constant read as a signed number of its own width: `$FFFFFFF4` of a 32-bit
+    /// constant is -12. For a constant of 64 bits or more it is the same as [`const_u64`](Self::const_u64).
+    pub fn const_i64(&self, inst: Inst) -> Option<i64> {
+        let value = self.const_u64(inst)?;
+        let bits = self.ty(inst).bits();
+        Some(match bits {
+            1..64 => ((value << (64 - bits)) as i64) >> (64 - bits),
+            _ => value as i64,
+        })
+    }
+
     /// Stores a shuffle lane table and returns the aux word for a `Shuffle` instruction.
     pub fn new_shuffle_table(&mut self, table: &[u8]) -> u32 {
         let index = self.shuffles.len() as u32;

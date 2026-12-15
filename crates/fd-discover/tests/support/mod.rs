@@ -17,6 +17,7 @@ pub fn library(image: &Image) -> &'static fd_libdata::Library {
         fd_image::Abi::Win64 => fd_libdata::Abi::Win64,
         fd_image::Abi::SysV => fd_libdata::Abi::SysV,
         fd_image::Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        abi => panic!("no library catalogue for {abi:?}"),
     })
 }
 

@@ -542,7 +542,8 @@ pub(crate) fn strip_provenance(text: &mut String, start: usize) {
 }
 
 /// Appends the disassembly of function `id`: one paragraph per block with its instructions
-/// (Intel syntax), its end and its successor edges; call targets are named.
+/// (Intel syntax; Motorola syntax for m68k), its end and its successor edges; call targets are
+/// named.
 pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<(), String> {
     let mut graph = FuncGraph::new();
     session
@@ -552,6 +553,7 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
         .map_err(|e| format!("discovery produced an invalid graph: {e}"))?;
     let names = session.names();
     let image = session.image();
+    let m68k = image.arch() == fd_image::Arch::M68k;
     let mut formatter = IntelFormatter::new();
     formatter.options_mut().set_first_operand_char_index(8);
     let mut instruction = Instruction::default();
@@ -567,20 +569,43 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
                 &[]
             }
         };
+        // One instruction of the block: its address, its bytes and its text.
+        let mut at = 0usize;
         let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
-        while decoder.can_decode() {
-            decoder.decode_out(&mut instruction);
-            line.clear();
-            formatter.format(&instruction, &mut line);
-            let at = (instruction.ip() - block.start.0) as usize;
-            let raw = bytes.get(at..at + instruction.len()).unwrap_or(&[]);
-            let _ = write!(out, "  {:#x}  ", instruction.ip());
+        loop {
+            let (ip, len) = if m68k {
+                let Some(rest) = bytes.get(at..).filter(|r| !r.is_empty()) else { break };
+                let ip = block.start.0 + at as u64;
+                line.clear();
+                let len = match fd_m68k::decode(rest, ip as u32) {
+                    Ok(insn) => {
+                        fd_m68k::write_insn(&mut line, &insn);
+                        usize::from(insn.len)
+                    }
+                    Err(_) => {
+                        line.push_str("(bad)");
+                        2.min(rest.len())
+                    }
+                };
+                (ip, len)
+            } else {
+                if !decoder.can_decode() {
+                    break;
+                }
+                decoder.decode_out(&mut instruction);
+                line.clear();
+                formatter.format(&instruction, &mut line);
+                (instruction.ip(), instruction.len())
+            };
+            let raw = bytes.get(at..at + len).unwrap_or(&[]);
+            at += len;
+            let _ = write!(out, "  {ip:#x}  ");
             for b in raw {
                 let _ = write!(out, "{b:02x}");
             }
             let pad = 24usize.saturating_sub(raw.len() * 2);
             let _ = write!(out, "{:pad$}{line}", "");
-            let va = Va(instruction.ip());
+            let va = Va(ip);
             if let Some(import) = names.import_at(va) {
                 let _ = write!(out, "    ; {import}");
             } else if let Some(name) = graph
@@ -722,8 +747,52 @@ pub fn image_info(image: &Image, out: &mut String) {
         let _ = writeln!(out, "uuid         {uuid}");
     }
     let _ = writeln!(out, "dwarf        {}", if debug.has_dwarf { "yes" } else { "no" });
+    resident_tags(image, out);
     for warning in image.warnings() {
         let _ = writeln!(out, "warning      {warning}");
+    }
+}
+
+/// The Amiga resident tags of an image, one line each; nothing when it has none.
+fn resident_tags(image: &Image, out: &mut String) {
+    let tags = image.resident_tags();
+    if tags.len() == 0 {
+        return;
+    }
+    let _ = writeln!(out, "\nresident tags ({}):", tags.len());
+    let _ = writeln!(
+        out,
+        "  {:<10} {:<24} {:>4} {:<9} {:>4} {:<5} init",
+        "address", "name", "ver", "type", "pri", "flags"
+    );
+    for tag in tags {
+        let node = match tag.node_type {
+            fd_image::ResidentTag::NT_LIBRARY => "library".to_string(),
+            fd_image::ResidentTag::NT_DEVICE => "device".to_string(),
+            fd_image::ResidentTag::NT_RESOURCE => "resource".to_string(),
+            1 => "task".to_string(),
+            n => format!("type {n}"),
+        };
+        let init = match tag.auto_init {
+            Some(a) => format!(
+                "auto-init: {}, {} vectors ({} table at {:#x})",
+                if a.init_fn == 0 { "no routine".to_string() } else { format!("routine {:#x}", a.init_fn) },
+                a.functions.len(),
+                if a.relative { "relative" } else { "absolute" },
+                a.vectors
+            ),
+            None => format!("{:#x}", tag.init),
+        };
+        let _ = writeln!(
+            out,
+            "  {:<#10x} {:<24} {:>4} {:<9} {:>4} {:<#5x} {init}",
+            tag.va,
+            tag.name.escape_debug().to_string(),
+            tag.version,
+            node,
+            tag.pri,
+            tag.flags
+        );
     }
 }
 

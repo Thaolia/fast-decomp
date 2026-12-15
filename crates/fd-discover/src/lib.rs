@@ -13,6 +13,7 @@ mod driver;
 mod explore;
 mod finalize;
 mod isa;
+mod m68k;
 mod program;
 mod x86;
 mod x86_tables;
@@ -123,7 +124,7 @@ pub fn default_noreturn_import(name: &str, _library: Option<&str>) -> bool {
 /// Why an image cannot be analysed at all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DiscoverError {
-    /// Only x86-64 images are supported so far.
+    /// Only x86-64 and m68k images are supported so far.
     UnsupportedArch(Arch),
 }
 
@@ -133,7 +134,7 @@ impl fmt::Display for DiscoverError {
             DiscoverError::UnsupportedArch(arch) => {
                 write!(
                     f,
-                    "unsupported architecture: function discovery handles x86-64 only, the image is {arch:?}"
+                    "unsupported architecture: function discovery handles x86-64 and m68k only, the image is {arch:?}"
                 )
             }
         }
@@ -157,6 +158,11 @@ pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, 
     match image.arch() {
         Arch::X86_64 => {
             let mut driver = driver::Driver::<x86::X86>::new(image, options);
+            driver.run(options);
+            Ok(driver.finish())
+        }
+        Arch::M68k => {
+            let mut driver = driver::Driver::<m68k::M68k>::new(image, options);
             driver.run(options);
             Ok(driver.finish())
         }

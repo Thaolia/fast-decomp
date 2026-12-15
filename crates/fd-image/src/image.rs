@@ -9,7 +9,7 @@ use crate::build::{
     SymbolRow, Tables,
 };
 use crate::types::*;
-use crate::{elf, macho, pe};
+use crate::{amigarom, elf, hunk, macho, pe};
 
 enum Data {
     Mapped(memmap2::Mmap),
@@ -25,13 +25,16 @@ impl Data {
     }
 }
 
-/// A loaded PE, ELF or Mach-O file: its bytes and the tables built from them once, at load.
+/// A loaded PE, ELF, Mach-O, Amiga Hunk or Kickstart ROM file: its bytes and the tables built
+/// from them once, at load.
 ///
 /// Every address is a virtual address at the preferred image base; nothing is relocated or
 /// executed. All accessors are read-only and cheap (slices, or binary searches over sorted tables),
 /// so an `Image` can be shared freely between threads.
 pub struct Image {
     data: Data,
+    /// The loaded hunks of an Amiga Hunk file, see [`Image::memory`].
+    mem: Option<Vec<u8>>,
     t: Tables,
 }
 
@@ -59,8 +62,8 @@ impl Image {
     }
 
     fn load(data: Data) -> Result<Image, LoadError> {
-        let t = load_tables(data.bytes())?;
-        Ok(Image { data, t })
+        let (t, mem) = load_tables(data.bytes())?;
+        Ok(Image { data, mem, t })
     }
 
     // ---- identity --------------------------------------------------------------------------
@@ -68,6 +71,14 @@ impl Image {
     /// The whole file. File offsets reported by this crate index this slice.
     pub fn data(&self) -> &[u8] {
         self.data.bytes()
+    }
+
+    /// The bytes the [mappings](Image::mappings) index: [`Image::data`] for every format except
+    /// an Amiga Hunk file, whose hunks are laid out at their load addresses with their
+    /// relocations applied in a buffer of their own. Mapping offsets and
+    /// [`Image::va_to_file_offset`] are offsets into this slice.
+    pub fn memory(&self) -> &[u8] {
+        self.mem.as_deref().unwrap_or_else(|| self.data.bytes())
     }
 
     pub fn format(&self) -> Format {
@@ -127,32 +138,38 @@ impl Image {
     /// Reads `len` bytes at `va`. See [`Bytes`] for the possible outcomes and `docs/internals/IMAGE.md` for
     /// the exact rules at mapping boundaries.
     pub fn bytes_at(&self, va: u64, len: u64) -> Bytes<'_> {
-        self.t.map.bytes(self.data(), va, len)
+        self.t.map.bytes(self.memory(), va, len)
     }
 
     /// The file-backed bytes from `va` to the end of the file-backed part of its mapping: what a
     /// decoder can consume starting at `va`, never empty. `None` when `va` is unmapped, zero-fill
     /// or past the end of a truncated file.
     pub fn bytes_from(&self, va: u64) -> Option<&[u8]> {
-        self.t.map.tail(self.data(), va)
+        self.t.map.tail(self.memory(), va)
     }
 
     pub fn read_u8(&self, va: u64) -> Option<u8> {
-        self.t.map.read::<1>(self.data(), va).map(|[b]| b)
+        self.t.map.read::<1>(self.memory(), va).map(|[b]| b)
     }
 
+    /// The 2 bytes at `va` in the image's byte order ([`Arch::big_endian`]); zero-fill reads as 0.
     pub fn read_u16(&self, va: u64) -> Option<u16> {
-        self.t.map.read(self.data(), va).map(u16::from_le_bytes)
+        let bytes = self.t.map.read(self.memory(), va)?;
+        Some(if self.t.arch.big_endian() { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
     }
 
+    /// The 4 bytes at `va` in the image's byte order.
     pub fn read_u32(&self, va: u64) -> Option<u32> {
-        self.t.map.u32(self.data(), va)
+        let bytes = self.t.map.read(self.memory(), va)?;
+        Some(if self.t.arch.big_endian() { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
     }
 
-    /// The raw 8 bytes at `va` (zero-fill reads as 0). For a value that may be a pointer use
-    /// [`Image::read_pointer`]: raw bytes of a relocated slot are not always its target.
+    /// The raw 8 bytes at `va` in the image's byte order (zero-fill reads as 0). For a value that
+    /// may be a pointer use [`Image::read_pointer`]: raw bytes of a relocated slot are not always
+    /// its target.
     pub fn read_u64(&self, va: u64) -> Option<u64> {
-        self.t.map.u64(self.data(), va)
+        let bytes = self.t.map.read(self.memory(), va)?;
+        Some(if self.t.arch.big_endian() { u64::from_be_bytes(bytes) } else { u64::from_le_bytes(bytes) })
     }
 
     /// The pointer stored at `va` once the image is loaded at its preferred base.
@@ -160,7 +177,8 @@ impl Image {
     /// A [pointer slot](Image::pointer_slots) yields its resolved target (the relocation addend of
     /// an ELF, the decoded target of a Mach-O chained fixup). An import slot and an ifunc slot
     /// yield `None`: their value exists only at run time, see [`Image::import_by_slot`] and
-    /// [`Image::ifunc_slots`]. Any other mapped address yields its raw 8 bytes.
+    /// [`Image::ifunc_slots`]. Any other mapped address yields its raw bytes: 8, or 4 on a
+    /// 32-bit architecture ([`Arch::pointer_size`]), in the image's byte order.
     pub fn read_pointer(&self, va: u64) -> Option<u64> {
         // The import test comes first: a lazily bound slot is also rebased (it starts out
         // pointing at the binding helper), but what it holds when code reads it is the import.
@@ -170,24 +188,28 @@ impl Image {
         if self.t.ifunc_slots.binary_search_by_key(&va, |p| p.slot).is_ok() {
             return None;
         }
-        self.t.pointer_slot(va).or_else(|| self.read_u64(va))
+        if let Some(target) = self.t.pointer_slot(va) {
+            return Some(target);
+        }
+        if self.t.arch.pointer_size() == 4 { self.read_u32(va).map(u64::from) } else { self.read_u64(va) }
     }
 
     /// The file-backed parts of the executable mappings, in address order.
     pub fn executable_ranges(&self) -> impl Iterator<Item = ExecRange<'_>> {
         self.mappings().iter().filter(|m| m.perm.executable() && m.file_size > 0).filter_map(|m| {
-            let bytes = self.t.map.tail(self.data(), m.va)?;
+            let bytes = self.t.map.tail(self.memory(), m.va)?;
             Some(ExecRange { va: m.va, bytes })
         })
     }
 
-    /// File offset of a file-backed address.
+    /// Offset in [`Image::memory`] of a file-backed address: a file offset, except for an Amiga
+    /// Hunk file.
     pub fn va_to_file_offset(&self, va: u64) -> Option<u64> {
         self.t.map.file_offset(va)
     }
 
-    /// Address a file offset is mapped at (the lowest one if it is mapped twice). Linear in the
-    /// number of mappings.
+    /// Address an offset of [`Image::memory`] is mapped at (the lowest one if it is mapped twice).
+    /// Linear in the number of mappings.
     pub fn file_offset_to_va(&self, off: u64) -> Option<u64> {
         self.mappings()
             .iter()
@@ -452,6 +474,39 @@ impl Image {
     pub fn security_cookie(&self) -> Option<u64> {
         self.t.security_cookie
     }
+
+    // ---- Amiga -----------------------------------------------------------------------------
+
+    /// Amiga: the resident tags found in the image (every ROM module; the tag of a disk library,
+    /// device or resource), sorted by address.
+    pub fn resident_tags(&self) -> impl ExactSizeIterator<Item = ResidentTag<'_>> + Clone {
+        self.t.residents.iter().map(|row| ResidentTag {
+            va: row.va,
+            end_skip: row.end_skip,
+            flags: row.flags,
+            version: row.version,
+            node_type: row.node_type,
+            pri: row.pri,
+            name: self.name(row.name),
+            id_string: self.name(row.id_string),
+            init: row.init,
+            auto_init: row.auto_init.as_ref().map(|a| AutoInit {
+                data_size: a.data_size,
+                vectors: a.vectors,
+                relative: a.relative,
+                struct_init: a.struct_init,
+                init_fn: a.init_fn,
+                functions: self
+                    .t
+                    .resident_functions
+                    .get(
+                        a.functions_at as usize
+                            ..(a.functions_at as usize).saturating_add(a.functions_len as usize),
+                    )
+                    .unwrap_or(&[]),
+            }),
+        })
+    }
 }
 
 impl std::fmt::Debug for Image {
@@ -465,16 +520,19 @@ impl std::fmt::Debug for Image {
     }
 }
 
-/// Picks the loader from the magic number.
-fn load_tables(data: &[u8]) -> Result<Tables, LoadError> {
+/// Picks the loader from the magic number. The second value is the loaded memory of a format
+/// whose mappings do not index the file ([`Image::memory`]).
+fn load_tables(data: &[u8]) -> Result<(Tables, Option<Vec<u8>>), LoadError> {
     let magic = crate::read::u32(data, 0);
     let builder: Builder<'_> = match (magic, data) {
         (_, [b'M', b'Z', ..]) => pe::load(data)?,
         (_, [0x7f, b'E', b'L', b'F', ..]) => elf::load(data)?,
         (Some(m), _) if macho::is_macho_magic(m) => macho::load(data)?,
+        _ if hunk::is_hunk(data) => return hunk::load(data).map(|(t, mem)| (t, Some(mem))),
+        _ if amigarom::is_rom(data) => amigarom::load(data)?,
         _ => return Err(LoadError::Unsupported { found: describe_unknown(data) }),
     };
-    Ok(builder.finish())
+    Ok((builder.finish(), None))
 }
 
 fn describe_unknown(data: &[u8]) -> String {
@@ -487,9 +545,15 @@ fn describe_unknown(data: &[u8]) -> String {
         (b"#!", "script"),
         (b"dex\n", "Android DEX file"),
         (b"\x64\x86", "COFF object file (x86-64), not a linked image"),
+        (b"\0\0\x03\xe7", "Amiga object file (HUNK_UNIT), not a linked load file"),
+        (b"\0\0\x03\xfa", "Amiga link library (HUNK_LIB)"),
+        (b"AMIROMTYPE1", "encrypted Amiga ROM (decrypt it with its rom.key first)"),
     ];
     if let Some((_, what)) = known.iter().find(|(magic, _)| data.starts_with(magic)) {
         return (*what).to_string();
+    }
+    if amigarom::is_byte_swapped_rom(data) {
+        return "byte-swapped Amiga Kickstart ROM (swap the bytes of each 16-bit word first)".to_string();
     }
     match data {
         [] => "empty file".to_string(),

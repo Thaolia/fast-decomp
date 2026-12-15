@@ -1,4 +1,4 @@
-//! Bounds-checked little-endian readers over file bytes.
+//! Bounds-checked readers over file bytes, little-endian unless the name ends in `_be`.
 //!
 //! Two layers. The `Option`-returning functions take an offset that comes from the file and never
 //! panic. The `leNN` functions read a field at a constant offset inside a record whose length the
@@ -26,6 +26,11 @@ pub(crate) fn u32(d: &[u8], off: u64) -> Option<u32> {
 #[inline]
 pub(crate) fn u64(d: &[u8], off: u64) -> Option<u64> {
     array(d, off).map(u64::from_le_bytes)
+}
+
+#[inline]
+pub(crate) fn u16_be(d: &[u8], off: u64) -> Option<u16> {
+    array(d, off).map(u16::from_be_bytes)
 }
 
 #[inline]

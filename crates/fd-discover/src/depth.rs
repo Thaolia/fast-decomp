@@ -50,6 +50,11 @@ impl State {
                 let pushed = grow(self.sp, 8);
                 (self.sp, self.fp) = (grow(pushed, n), pushed);
             }
+            StackOp::Link(n) => {
+                let pushed = grow(self.sp, 4);
+                (self.sp, self.fp) = (grow(pushed, n), pushed);
+            }
+            StackOp::Unlink => (self.sp, self.fp) = (shrink(self.fp, 4), UNKNOWN),
             StackOp::ClobberFrame => self.fp = UNKNOWN,
             StackOp::SetScratch(n) => self.scratch = shrink(self.sp, n),
             StackOp::FromScratch => self.sp = self.scratch,
@@ -186,6 +191,13 @@ mod tests {
         // push rbx; sub rsp, 0x20 | add rsp, 0x20; pop rbx
         let ops = [(0, Grow(8)), (1, Grow(0x20)), (10, Grow(-0x20)), (14, Grow(-8))];
         assert_eq!(depths(&[(0, 10), (10, 20)], &[(0, 1)], &ops), (vec![0x28, 0], false));
+    }
+
+    #[test]
+    fn link_and_unlink_use_a_four_byte_frame_register() {
+        // link a5,#-0x10; move.l d2,-(sp) | unlk a5
+        let ops = [(0, Link(0x10)), (4, Grow(4)), (10, Unlink)];
+        assert_eq!(depths(&[(0, 10), (10, 12)], &[(0, 1)], &ops), (vec![0x18, 0], false));
     }
 
     #[test]

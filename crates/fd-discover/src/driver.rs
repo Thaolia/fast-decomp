@@ -362,9 +362,11 @@ impl<'a, I: Isa> Driver<'a, I> {
                 HintSource::EhFrame if hint.flags.contains(HintFlags::STUBS) => continue,
                 HintSource::Pdata | HintSource::EhFrame if fragment => Evidence::Weak,
                 HintSource::Pdata | HintSource::EhFrame => Evidence::Hinted,
-                HintSource::FunctionStarts | HintSource::CfGuard | HintSource::IfuncResolver => {
-                    Evidence::Strong
-                }
+                // exec calls a resident tag's routines and installs its function table.
+                HintSource::FunctionStarts
+                | HintSource::CfGuard
+                | HintSource::IfuncResolver
+                | HintSource::RomTag => Evidence::Strong,
                 HintSource::Symbol => continue,
             };
             self.add_function(rva, Source::UnwindHint, evidence);

@@ -2999,7 +2999,7 @@ fn variadic_start(func: &Function, abi: &AbiDesc) -> Option<(usize, i64)> {
         if data.op != Op::Add || func.args(addr)[0] != sp {
             return None;
         }
-        func.const_u64(func.args(addr)[1]).map(|c| c as i64)
+        func.const_i64(func.args(addr)[1])
     };
     let mut stored: [Option<i64>; 8] = [None; 8];
     let mut vec_stored: [Option<i64>; 8] = [None; 8];
@@ -3111,7 +3111,7 @@ fn saves_argument(func: &Function, abi: &AbiDesc, sp: Option<Inst>, inst: Inst, 
     let offset = if addr == sp {
         Some(0)
     } else if func.op(addr) == Op::Add && func.args(addr)[0] == sp {
-        func.const_u64(func.args(addr)[1]).map(|c| c as i64)
+        func.const_i64(func.args(addr)[1])
     } else {
         None
     };
