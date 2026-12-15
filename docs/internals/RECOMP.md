@@ -34,6 +34,18 @@ startup and executing `rts`: the machine stack and the C stack unwind together, 
 return address it was. Limits: two frames of one recursion share a return address, so a non-local
 return stops at the innermost; `rtd` is not told apart from `rts`.
 
+**`setjmp` and `longjmp`.** `longjmp` restores the registers and the stack pointer of the buffer and
+returns to the address saved there: the instruction after the call of `setjmp`, in the middle of a
+function. A function that calls a function the image names `setjmp`, `_setjmp`, `__setjmp`,
+`___setjmp`, `sigsetjmp` or `_sigsetjmp` records its stack pointer before each such call (`spK`) and
+has a label after it (`r<address>`). The check after every call of that function is then
+`if (s->ra != RET) { if (s->ra == <address after a setjmp call> && s->r[sp] == spK) goto r<address>;
+return; }`: the C functions between the `longjmp` and that function return as for any non-local
+return, and it resumes after its `setjmp` call, with the registers `longjmp` set. The stack pointer
+tells the activation apart when the function is entered again by a deeper call. Lua's `pcall` and
+coroutines, which are `setjmp`/`longjmp`, run this way. Limit: values the IR keeps in C variables
+across a call are not restored, and the lifted code keeps none between machine instructions.
+
 ## What the embedder provides
 
 | Hook | Called for |
@@ -71,6 +83,15 @@ A library call is a call to `base - n`, an address no function starts at, so it 
 a program calls in a `switch` over the offset (a small Linux host did that for a 1995 freeware Hunk
 tool: its recompiled C, built with gcc, ran and produced the same bytes as `sed`; the program and the
 host are local and not part of the repository).
+
+Two larger freeware ports were recompiled the same way and compared with a native build of the same
+sources (programs, hosts and outputs are local): GNU `bc` 1.07.1 (318 functions; 400 random
+programs, 3,292 output lines, byte-identical with the system `bc`) and the amiport build of Lua 5.4.7
+(1,110 functions, 83 computed-goto handlers; scripts covering the standard libraries, coroutines,
+`pcall`, metamethods, file I/O and error messages print what the native build prints, apart from
+table and function addresses and the wrap of the 32-bit integer; `gcc -O2` is needed, as the
+handlers tail-call each other). Both programs' own behaviour is kept where it differs from the
+Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is not `k*2`).
 
 ## Not done
 

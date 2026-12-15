@@ -205,3 +205,21 @@ fn an_instruction_inside_another_runs_in_c() {
     }
     assert_eq!(text, "20 0 20 \n");
 }
+
+/// `longjmp` returns into the middle of the function that called `setjmp`: the C functions between
+/// them return, and that one resumes after the call, with the value `longjmp` gave (`jmp.s`).
+#[test]
+fn a_longjmp_resumes_the_function_that_called_setjmp() {
+    let c = open("jmp").recompile().expect("recompile").c;
+    let text = run(
+        &c,
+        r#"
+        for (int i = 0; i < 4; i++) printf("%d ", (int)CALL(0x200044, i * 3));
+        printf("\n");
+        "#,
+    );
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "0 103 106 109 \n");
+}

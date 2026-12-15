@@ -83,6 +83,10 @@ pub(crate) struct Explorer<'c, 'a, I: Isa> {
     candidate_behind_fill: bool,
     /// Stop at the first sign that the candidate is not code (see [`Explorer::probe`]).
     probing: bool,
+    /// Whether a conditional jump that leaves the function both ways is no reason to reject the
+    /// candidate being probed (`Isa::DETACHED_CODE_IS_CODE`, for the candidates found through a
+    /// pointer: a handler that runs on into the next entry of its table).
+    pub lenient_exits: bool,
     failed: bool,
     /// Instructions after which a probe stops.
     budget: u32,
@@ -104,6 +108,8 @@ pub(crate) struct Explorer<'c, 'a, I: Isa> {
     table_targets: Vec<u32>,
     refs: Vec<u32>,
     blocked: Vec<u32>,
+    /// Entries of other functions inside the instruction that the last boundary cut off.
+    straddled: Vec<u32>,
     import_jumps: Vec<(u32, u32)>,
     /// Calls and jumps through an import slot that do not return because of an argument
     /// (`ByArgument`): `(the instruction the argument's constant comes from, the call or jump,
@@ -147,6 +153,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             candidate: false,
             candidate_behind_fill: false,
             probing: false,
+            lenient_exits: false,
             failed: false,
             budget: u32::MAX,
             tables_off: false,
@@ -161,6 +168,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             table_targets: Vec::new(),
             refs: Vec::new(),
             blocked: Vec::new(),
+            straddled: Vec::new(),
             import_jumps: Vec::new(),
             argument_cuts: Vec::new(),
             stack_ops: Vec::new(),
@@ -280,6 +288,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         self.table_targets.clear();
         self.refs.clear();
         self.blocked.clear();
+        self.straddled.clear();
         self.import_jumps.clear();
         self.argument_cuts.clear();
         self.stack_ops.clear();
@@ -363,6 +372,10 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             self.diag(DiagCode::FunctionBoundary, at, "jump to an address outside executable memory");
             return (Kind::Unknown, NONE);
         };
+        if !I::ODD_ADDRESSES && self.candidate && !target.is_multiple_of(2) {
+            self.diag(DiagCode::FunctionBoundary, at, "a jump to an odd address");
+            return (Kind::Unknown, NONE);
+        }
         if rva != self.entry && self.ctx.entries.get(rva) {
             return (Kind::TailCall, rva);
         }
@@ -442,6 +455,10 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             let next = ip + step.len;
             if next > limit.0 && limit.1 {
                 // The instruction would overlap a boundary: it is not part of this function.
+                if I::DETACHED_CODE_IS_CODE {
+                    let inside = (ip + 1..next).filter(|&at| ctx.entries.get(at));
+                    self.straddled.extend(inside);
+                }
                 self.diag(DiagCode::FunctionBoundary, ip, "instruction overlaps other code or data");
                 break (Kind::Unknown, NONE);
             }
@@ -1310,6 +1327,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             table_targets: self.table_targets.clone(),
             refs: std::mem::take(&mut self.refs),
             blocked: std::mem::take(&mut self.blocked),
+            straddled: std::mem::take(&mut self.straddled),
             import_jumps: std::mem::take(&mut self.import_jumps),
             noreturn_tails: Vec::new(),
             diags: Vec::new(),
@@ -1383,7 +1401,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                 Kind::Invalid => data.flags |= flag::INVALID,
                 Kind::Unknown => data.flags |= flag::UNKNOWN,
                 // Both ways of the last jump leave: a handler that runs on into the next entry.
-                Kind::CondOut if I::DETACHED_CODE_IS_CODE => data.flags |= flag::DANGLING,
+                Kind::CondOut if self.lenient_exits => data.flags |= flag::DANGLING,
                 Kind::CondOut => data.flags |= flag::UNKNOWN,
                 _ => {}
             }

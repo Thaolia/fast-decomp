@@ -47,13 +47,6 @@ impl Cursor for M68kCursor<'_> {
             return Step { len: len as u32, flow: Flow::Trap(Trap::Break) };
         }
         let Ok(insn) = fd_m68k::decode(rest, pc) else { return self.invalid() };
-        // Instructions are word-aligned: a branch to an odd address is not a branch, the bytes are
-        // data that decodes by chance (a string kept in the code hunk).
-        if let MFlow::Jump(t) | MFlow::CondJump(t) | MFlow::Call(t) = insn.flow
-            && t % 2 != 0
-        {
-            return self.invalid();
-        }
         self.pos = at + usize::from(insn.len);
         self.insn = Some(insn);
         let flow = match insn.flow {
@@ -223,6 +216,7 @@ impl Isa for M68k {
     type Cursor<'a> = M68kCursor<'a>;
     const OVERLAPPING_ENTRIES: bool = true;
     const DETACHED_CODE_IS_CODE: bool = true;
+    const ODD_ADDRESSES: bool = false;
 
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> M68kCursor<'a> {
         M68kCursor { bytes, va, pos: 0, insn: None }
@@ -919,15 +913,6 @@ mod tests {
         // Without the `clr.l` the upper bytes of the cell are not known.
         let dirty = path(&[0x1f, 0x40, 0x00, 0x07, 0x20, 0x2f, 0x00, 0x04, 0xd0, 0x80]);
         assert_eq!(multiple_after(&dirty, r0, Size::Byte, 0), None);
-    }
-
-    #[test]
-    fn a_branch_to_an_odd_address_is_not_code() {
-        // `bcc.b +$65` from 0x1000 lands on 0x1067: instructions are word-aligned.
-        let odd = flows(&[0x64, 0x65], 0x1000);
-        assert_eq!(odd[0].1, Flow::Invalid);
-        let even = flows(&[0x64, 0x64], 0x1000);
-        assert_eq!(even[0].1, Flow::CondJump(0x1066));
     }
 
     #[test]

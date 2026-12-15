@@ -233,6 +233,9 @@ pub(crate) struct FuncData {
     /// stack depth at the jump: entries of code that overlaps this function's
     /// (`Isa::OVERLAPPING_ENTRIES`).
     pub overlap_targets: Vec<(u32, i32)>,
+    /// Entries of other functions inside the instruction where the exploration stopped, one that
+    /// would run across them (`Isa::DETACHED_CODE_IS_CODE`).
+    pub straddled: Vec<u32>,
     /// Blocks that leave the function (exits, tail calls through pointers, unresolved indirect
     /// jumps) at an unknown depth, and at a known depth other than zero.
     pub exits_depth_unknown: u32,

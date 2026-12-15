@@ -237,6 +237,11 @@ pub(crate) trait Isa {
     /// ends in a call whose callee is not yet known to never return decodes into data after it).
     const DETACHED_CODE_IS_CODE: bool = false;
 
+    /// Whether an instruction of this set may start at an odd address (m68k: never). A candidate
+    /// function, found from a stored or loaded address and not from a call, that jumps to such an
+    /// address is data that decodes by chance (a string kept in the code hunk).
+    const ODD_ADDRESSES: bool = true;
+
     /// A cursor over `bytes`, which are loaded at `va`.
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> Self::Cursor<'a>;
 

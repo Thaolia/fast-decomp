@@ -43,18 +43,23 @@ pub struct Context<'a> {
     /// Whether a function was emitted for an address: a direct call of one is a C call, any
     /// other goes through `fd_dispatch`.
     pub has_function: &'a dyn Fn(u64) -> bool,
+    /// Whether the function at an address returns a second time, into the code after the call,
+    /// when its caller's callees `longjmp` (`setjmp`).
+    pub returns_twice: &'a dyn Fn(u64) -> bool,
 }
 
 struct Emitter<'a> {
     func: &'a Function,
     ctx: &'a Context<'a>,
+    /// The return addresses of the calls of `returns_twice` functions in the function, in order.
+    resumes: Vec<u64>,
     out: &'a mut String,
     report: &'a mut Report,
 }
 
 /// Appends the C function `name` for `func`, which must be in register form.
 pub fn emit_function(func: &Function, name: &str, ctx: &Context<'_>, out: &mut String, report: &mut Report) {
-    let mut e = Emitter { func, ctx, out, report };
+    let mut e = Emitter { func, ctx, resumes: Vec::new(), out, report };
     e.function(name);
 }
 
@@ -82,6 +87,9 @@ impl Emitter<'_> {
         let mut decls: Vec<String> = Vec::new();
         for block in func.blocks() {
             for inst in func.block_insts(block) {
+                if let Some(ret) = self.resume_point(inst) {
+                    self.resumes.push(ret);
+                }
                 if !func.inst(inst).ty.is_void() || matches!(func.inst(inst).op, Op::Call | Op::Unknown) {
                     decls.push(v(inst));
                 }
@@ -89,6 +97,9 @@ impl Emitter<'_> {
         }
         for chunk in decls.chunks(16) {
             let _ = writeln!(self.out, "    uint64_t {};", chunk.join(", "));
+        }
+        for k in 0..self.resumes.len() {
+            let _ = writeln!(self.out, "    uint64_t sp{k};");
         }
         let first = func.blocks().next();
         if let Some(entry) = func.entry().expand()
@@ -103,6 +114,20 @@ impl Emitter<'_> {
             }
         }
         self.out.push_str("}\n\n");
+    }
+
+    /// The return address of `inst` when it calls a function that returns twice.
+    fn resume_point(&self, inst: Inst) -> Option<u64> {
+        let data = self.func.inst(inst);
+        if data.op != Op::Call {
+            return None;
+        }
+        let target = self.func.site(data.site()).target?;
+        if !(self.ctx.returns_twice)(target.0) {
+            return None;
+        }
+        let va = self.func.inst_va(inst).0;
+        (self.ctx.insn_len)(va).map(|len| va + u64::from(len))
     }
 
     fn unsupported(&mut self, inst: Inst, what: String) {
@@ -348,6 +373,10 @@ impl Emitter<'_> {
             }
         };
         let m = lit(mask(u32::from(ptr_bits)));
+        let resume = self.resume_point(inst).and_then(|r| self.resumes.iter().position(|&x| x == r));
+        if let Some(k) = resume {
+            let _ = writeln!(self.out, "    sp{k} = s->r[{sp}];");
+        }
         let _ = writeln!(self.out, "    s->r[{sp}] = (s->r[{sp}] - {bytes}) & {m};");
         let _ = writeln!(self.out, "    fd_store(s, s->r[{sp}], {bytes}, {});", lit(ret));
         match site.target {
@@ -362,8 +391,23 @@ impl Emitter<'_> {
                 let _ = writeln!(self.out, "    fd_dispatch(s, {target});");
             }
         }
-        if ret != 0 {
+        if ret != 0 && self.resumes.is_empty() {
             let _ = writeln!(self.out, "    if (s->ra != {}) return;", lit(ret));
+        } else if ret != 0 {
+            // A `longjmp` below came back to a `setjmp` of this activation (its stack pointer is
+            // the one the call left): the code after that call runs again.
+            let _ = writeln!(self.out, "    if (s->ra != {}) {{", lit(ret));
+            for (k, r) in self.resumes.iter().enumerate() {
+                let _ = writeln!(
+                    self.out,
+                    "        if (s->ra == {} && s->r[{sp}] == sp{k}) goto r{r:x};",
+                    lit(*r)
+                );
+            }
+            self.out.push_str("        return;\n    }\n");
+        }
+        if let Some(k) = resume {
+            let _ = writeln!(self.out, "r{:x}:;", self.resumes[k]);
         }
     }
 }

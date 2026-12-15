@@ -44,7 +44,22 @@ impl Session {
             fd_m68k::decode(bytes, va as u32).ok().map(|i| u32::from(i.len))
         };
         let has_function = |va: u64| known.contains(&va);
-        let ctx = fd_recomp::Context { sp: abi.sp, insn_len: &insn_len, has_function: &has_function };
+        // libnix and libc name their `setjmp` like this: the call returns again when a `longjmp` comes
+        // back to it.
+        let setjmps: std::collections::HashSet<u64> = image
+            .symbols()
+            .filter(|s| {
+                matches!(s.name, "setjmp" | "_setjmp" | "__setjmp" | "___setjmp" | "sigsetjmp" | "_sigsetjmp")
+            })
+            .map(|s| s.va)
+            .collect();
+        let returns_twice = |va: u64| setjmps.contains(&va);
+        let ctx = fd_recomp::Context {
+            sp: abi.sp,
+            insn_len: &insn_len,
+            has_function: &has_function,
+            returns_twice: &returns_twice,
+        };
         let mut c = fd_recomp::file_prologue(
             abi.isa.regs.len(),
             abi.sp.0 as usize,

@@ -509,6 +509,7 @@ impl<'a, I: Isa> Driver<'a, I> {
         let mut tail_targets = Vec::new();
         let mut overlap_targets: Vec<(u32, i32)> = Vec::new();
         let mut shared_exits: Vec<(u32, i32)> = Vec::new();
+        let mut straddled: Vec<(u32, u32)> = Vec::new();
         for (&id, data) in ids.iter().zip(results) {
             self.work.explorations += 1;
             self.work.instructions_decoded += u64::from(data.insns);
@@ -516,8 +517,15 @@ impl<'a, I: Isa> Driver<'a, I> {
                 .extend(data.calls.iter().filter_map(|c| c.direct()).filter(|&t| self.ctx.space.is_code(t)));
             tail_targets.extend_from_slice(&data.tail_targets);
             overlap_targets.extend_from_slice(&data.overlap_targets);
+            straddled.extend(data.straddled.iter().map(|&entry| (id, entry)));
             if I::DETACHED_CODE_IS_CODE && self.stage > 1 {
-                shared_exits.extend(data.exits.iter().filter(|e| self.ctx.frozen.get(e.0)));
+                // Only from a jump at the entry depth or at an unknown one: at another depth the
+                // code runs on a frame the code that runs into it may not have.
+                shared_exits.extend(
+                    data.exits
+                        .iter()
+                        .filter(|e| self.ctx.frozen.get(e.0) && (e.1 == 0 || e.1 == depth::UNKNOWN)),
+                );
             }
             self.code_refs.extend(data.refs.iter().copied());
             self.release(id);
@@ -526,6 +534,24 @@ impl<'a, I: Isa> Driver<'a, I> {
             func.explored = true;
             self.unclaimed.push(id);
             self.unchecked.push(id);
+        }
+        // A function that is called or named runs through the entry of code that two functions
+        // were found to share, when that was decoded from data (a string in the code hunk): the
+        // shared code was no such thing.
+        for (id, entry) in straddled {
+            let Some(&other) = self.by_entry.get(&entry) else { continue };
+            let strong = self.funcs[id as usize].evidence == Evidence::Strong;
+            let stale = {
+                let f = &self.funcs[other as usize];
+                f.alive && f.source == Source::SharedTail && f.evidence != Evidence::Strong
+            };
+            if strong && stale {
+                self.release(other);
+                self.funcs[other as usize].alive = false;
+                self.ctx.entries.clear(entry);
+                self.dirty.push(id);
+                self.work.merged_fragments += 1;
+            }
         }
         called.sort_unstable();
         called.dedup();
@@ -536,7 +562,7 @@ impl<'a, I: Isa> Driver<'a, I> {
                 self.add_function(target, Source::CallTarget, Evidence::Strong);
             } else if self.stage > 1 && self.ctx.frozen.get(target) {
                 let index = index.get_or_insert_with(|| self.split_index());
-                if let Some(owner) = self.split_owner(index, target) {
+                if let Some(owner) = self.split_owner(index, target, true) {
                     self.unfreeze(owner);
                     self.add_function(target, Source::CallTarget, Evidence::Strong);
                 } else {
@@ -586,7 +612,7 @@ impl<'a, I: Isa> Driver<'a, I> {
             if self.ctx.entries.get(target) || self.junk.get(target) {
                 continue;
             }
-            if let Some(owner) = self.split_owner(index, target) {
+            if let Some(owner) = self.split_owner(index, target, false) {
                 self.unfreeze(owner);
                 self.add_function(target, Source::TailTarget, Evidence::Hinted);
                 self.ctx.entry_depth.insert(target, depth);
@@ -609,26 +635,56 @@ impl<'a, I: Isa> Driver<'a, I> {
         blocks
     }
 
-    /// The function whose code a direct call to `target` splits: `target` starts an instruction of
-    /// it, and is not its entry. A call is a function entry whatever the code around it is: the
-    /// bytes were taken for the middle of the caller's function because nothing had called them
-    /// (libnix's `__modsi3` calls the second instruction of `__divsi3`, which they share).
-    fn split_owner(&self, blocks: &[(u32, u32, u32)], target: u32) -> Option<u32> {
+    /// The function whose code `target` splits: `target` starts an instruction of it. For a call
+    /// (`by_call`) it must be a block that only jumps reach (a tail call explored as part of the
+    /// jumper before anything called it), or follow padding, or be in the entry block, after
+    /// instructions that leave the stack as it was
+    /// (libnix's `__modsi3` calls the second instruction of `__divsi3`, which they share): a split
+    /// anywhere else, below a frame, would make the function run into the new one at another stack
+    /// depth than a call enters it, as a string in the code hunk that decodes as a `bsr` would
+    /// do.
+    fn split_owner(&self, blocks: &[(u32, u32, u32)], target: u32, by_call: bool) -> Option<u32> {
         let at = blocks.partition_point(|b| b.0 <= target).checked_sub(1)?;
         let &(start, end, id) = blocks.get(at)?;
         if target >= end || self.funcs[id as usize].entry == target {
             return None;
         }
+        // A block no other block of the function runs into was reached by jumps alone.
+        let detached =
+            target == start && !self.funcs[id as usize].data.blocks.iter().any(|b| b.end() == target);
+        let in_entry_block = self.funcs[id as usize].entry == start;
         let mut cursor = I::cursor(self.ctx.space.bytes_from(start)?, self.ctx.space.va(start));
-        let mut pc = start;
+        let (mut pc, mut leaves_stack, mut only_junk, mut after_call) = (start, true, true, false);
         while pc < target {
             let step = cursor.step();
             if step.len == 0 {
                 return None;
             }
+            leaves_stack &= cursor.stack_op().is_none();
+            only_junk &= cursor.suspicious(false);
+            after_call = matches!(step.flow, Flow::Call(_) | Flow::CallIndirect);
             pc += step.len;
         }
-        (pc == target).then_some(id)
+        // What a call enters starts as a function does, with a `link` or a `movem` of the
+        // registers it saves.
+        let prologue = self.ctx.space.bytes_from(target).and_then(|b| b.get(..2));
+        let starts_function =
+            I::DETACHED_CODE_IS_CODE && matches!(prologue, Some([0x4e, 0x55] | [0x48, 0xe7]));
+        if pc != target {
+            // In the middle of an instruction of the owner: the bytes before it are data that
+            // decoded as code (the end of a string kept in the code hunk).
+            return (by_call && starts_function).then_some(id);
+        }
+        // A split in the middle of a function, below a frame, would make it run into the new one at
+        // another stack depth than a call enters it; unless what precedes is padding or data that
+        // decoded as instructions (a string kept in the code hunk, in front of the next function),
+        // or a call that does not return (not known to yet) in front of a function.
+        let ok = !by_call
+            || detached
+            || (in_entry_block && leaves_stack)
+            || (pc > start && only_junk)
+            || (after_call && starts_function);
+        ok.then_some(id)
     }
 
     /// The blocks that no block of their function runs into, with that function: code reached by
@@ -768,6 +824,9 @@ impl<'a, I: Isa> Driver<'a, I> {
             })
             .map(|(id, _)| id)
             .collect();
+        if I::DETACHED_CODE_IS_CODE {
+            stale.iter().for_each(|&id| self.unfreeze(id));
+        }
         self.dirty.extend(&stale);
         !stale.is_empty()
     }
@@ -1164,6 +1223,7 @@ impl<'a, I: Isa> Driver<'a, I> {
             .map_init(
                 || Explorer::<I>::new(ctx),
                 |explorer, &rva| {
+                    explorer.lenient_exits = I::DETACHED_CODE_IS_CODE;
                     let clean = explorer.looks_like_code(rva, CANDIDATE_BUDGET);
                     (clean, explorer.decoded())
                 },
