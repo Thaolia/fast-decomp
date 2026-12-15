@@ -549,6 +549,8 @@ impl<'a, I: Isa> Driver<'a, I> {
                 self.release(other);
                 self.funcs[other as usize].alive = false;
                 self.ctx.entries.clear(entry);
+                // It overlapped the entry that is gone.
+                self.funcs[id as usize].overlap = false;
                 self.dirty.push(id);
                 self.work.merged_fragments += 1;
             }
