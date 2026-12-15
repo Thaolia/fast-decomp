@@ -111,6 +111,13 @@ impl Simplifier<'_> {
                     } else if at == 0 {
                         // The low part reaches into the extension: a narrower extension.
                         return Self::un(data.op, ty, args[0]);
+                    } else if at < inner && w == inner {
+                        // The top of the operand and the extension's fill, as wide as the operand:
+                        // the operand shifted right, by zeros (zext) or by copies of its sign (sext).
+                        let operand = args[0];
+                        let count = self.make_const(inst, ty, u64::from(at));
+                        let op = if data.op == Op::ZExt { Op::LShr } else { Op::AShr };
+                        return Self::bin(op, ty, operand, count);
                     } else {
                         break;
                     }

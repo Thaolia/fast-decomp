@@ -150,9 +150,9 @@ fn frames_verify_with_a_32_bit_stack_pointer() {
 #[test]
 fn a_switch_compiled_to_a_jump_table_is_recovered() {
     let session = open("switch");
-    assert_eq!(session.program().stats().jump_tables, 2, "one table in each of `pick` and `pick2`");
+    assert_eq!(session.program().stats().jump_tables, 4, "one table in each of the four `pick`s");
     assert_eq!(session.program().stats().jump_tables_unproven, 0, "their bounds are proven by the guards");
-    assert_eq!(session.program().functions().count(), 2, "the cases are part of `pick` and `pick2`");
+    assert_eq!(session.program().functions().count(), 4, "the cases are part of the `pick`s");
     let c = text(&session, "_pick");
     assert!(c.contains("switch"), "{c}");
     for value in ["10", "20", "30", "40"] {
@@ -179,4 +179,31 @@ fn a_branch_into_an_immediate_enters_a_function_of_its_own() {
     let session = open("skip");
     let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
     assert_eq!(entries, [0x200008, 0x200012], "check, and the `moveq #0,d0` inside its `cmpi.w`");
+}
+
+/// A function entered by a jump from another one is code of the jumper until something calls it
+/// or takes its address: `_t` is called by `_b`, found later, and `_u` is loaded by `_e`
+/// (`tail.s`).
+#[test]
+fn code_that_is_jumped_to_and_later_called_or_loaded_is_a_function() {
+    let session = open("tail");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x20000e, 0x20001a, 0x20001e, 0x200022, 0x20002e, 0x200032]);
+}
+
+/// A right shift of a 32-bit register is a 32-bit shift in the text: the lifter widens the
+/// operand to get the bit shifted out into the carry, and the widening does not show (`bits.s`).
+#[test]
+fn right_shifts_of_a_long_are_not_widened_in_the_text() {
+    let session = open("bits");
+    for (name, expected) in [
+        ("_hi24", "return a1 >> 8;"),
+        ("_top", "return a1 >> 31;"),
+        ("_lo", "return a1 << 4;"),
+        ("_sar", "return (int32_t)a1 >> 3;"),
+    ] {
+        let text = text(&session, name);
+        assert!(text.contains(expected), "{name}: {text}");
+        assert!(!text.contains("uint64_t"), "{name}: {text}");
+    }
 }

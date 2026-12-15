@@ -163,12 +163,19 @@ fn a_jump_table_switch_runs_in_c() {
         printf("\n");
         for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x200038, i));
         printf("\n");
+        for (int i = 96; i < 102; i++) printf("%d ", (int)CALL(0x20006c, i));
+        printf("\n");
+        for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x2000a6, i));
+        printf("\n");
         "#,
     );
     if text.is_empty() {
         return;
     }
-    assert_eq!(text, "-1 10 20 30 40 -1 -1 \n-2 11 22 33 44 -2 -2 \n");
+    assert_eq!(
+        text,
+        "-1 10 20 30 40 -1 -1 \n-2 11 22 33 44 -2 -2 \n-3 51 52 53 54 -3 \n-4 61 62 63 64 -4 -4 \n"
+    );
 }
 
 /// The same code runs: the path that skips `moveq #0,d0` and the path that lands on it.

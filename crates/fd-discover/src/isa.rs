@@ -230,6 +230,11 @@ pub(crate) trait Isa {
     /// instruction): such a jump target is a function entry of its own, overlapping the first.
     const OVERLAPPING_ENTRIES: bool = false;
 
+    /// Whether code that only jumps reach, far from the rest of the jumper's code, is a function
+    /// once something calls it or takes its address (m68k: no unwind records say where functions
+    /// start, and a linker script puts a library routine anywhere, tail-called by its user).
+    const DETACHED_CODE_IS_CODE: bool = false;
+
     /// A cursor over `bytes`, which are loaded at `va`.
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> Self::Cursor<'a>;
 

@@ -525,12 +525,19 @@ impl<'a, I: Isa> Driver<'a, I> {
         }
         called.sort_unstable();
         called.dedup();
+        let mut detached = None;
         for target in called {
             if self.ctx.entries.get(target) {
                 // A direct call makes a weakly evidenced fragment a function.
                 self.add_function(target, Source::CallTarget, Evidence::Strong);
             } else if self.stage > 1 && self.ctx.frozen.get(target) {
-                self.work.interior_calls += 1;
+                let detached = detached.get_or_insert_with(|| self.detached_blocks());
+                if let Some(&owner) = detached.get(&target) {
+                    self.unfreeze(owner);
+                    self.add_function(target, Source::CallTarget, Evidence::Strong);
+                } else {
+                    self.work.interior_calls += 1;
+                }
             } else if !self.junk.get(target) || self.stage == 1 {
                 self.add_function(target, Source::CallTarget, Evidence::Strong);
             }
@@ -568,6 +575,31 @@ impl<'a, I: Isa> Driver<'a, I> {
         }
         self.weak_dirty = true;
         self.shared_dirty = true;
+    }
+
+    /// The blocks that no block of their function runs into, with that function: code reached by
+    /// jumps alone, as a tail call is when nothing has called it yet. Empty for instruction sets
+    /// whose tail calls are not told from jumps inside a function ([`Isa::DETACHED_CODE_IS_CODE`]).
+    fn detached_blocks(&self) -> AddrMap<u32> {
+        let mut found = AddrMap::default();
+        if !I::DETACHED_CODE_IS_CODE {
+            return found;
+        }
+        for (id, f) in self.funcs.iter().enumerate().filter(|(_, f)| f.alive && f.explored) {
+            let ends: AddrSet = f.data.blocks.iter().map(|b| b.end()).collect();
+            for b in f.data.blocks.iter().filter(|b| b.start != f.entry && !ends.contains(&b.start)) {
+                found.insert(b.start, id as u32);
+            }
+        }
+        found
+    }
+
+    /// Opens the bytes of function `id` to its own exploration again, before one of its blocks
+    /// becomes a function: the function is explored again, up to the new one.
+    fn unfreeze(&mut self, id: u32) {
+        for b in &self.funcs[id as usize].data.blocks {
+            (b.start..b.end()).for_each(|rva| self.ctx.frozen.clear(rva));
+        }
     }
 
     /// Takes the blocks of function `id` out of `owned` (before they change or go away).
@@ -1102,6 +1134,34 @@ impl<'a, I: Isa> Driver<'a, I> {
     fn pointer_stage(&mut self) {
         for _ in 0..MAX_CANDIDATE_ROUNDS {
             self.timed("discover.freeze", Self::freeze);
+            if I::DETACHED_CODE_IS_CODE {
+                // A stored or loaded address of code only jumps reach is the address of a function.
+                let detached = self.detached_blocks();
+                let mut taken: Vec<u32> = self
+                    .pointer_targets
+                    .iter()
+                    .chain(self.code_refs.iter())
+                    .copied()
+                    .filter(|rva| detached.contains_key(rva) && !self.ctx.entries.get(*rva))
+                    .collect();
+                taken.sort_unstable();
+                taken.dedup();
+                for rva in taken {
+                    self.unfreeze(detached[&rva]);
+                    let source = if self.pointer_targets.binary_search(&rva).is_ok() {
+                        Source::Pointer
+                    } else {
+                        Source::CodeRef
+                    };
+                    self.add_function(rva, source, Evidence::Weak);
+                    let at = self.entry_depth_outside_records(rva);
+                    self.ctx.entry_depth.insert(rva, at);
+                }
+                if !self.dirty.is_empty() {
+                    self.settle();
+                    self.timed("discover.freeze", Self::freeze);
+                }
+            }
             let ctx = &self.ctx;
             let open = |rva: &u32| {
                 ctx.space.is_code(*rva)

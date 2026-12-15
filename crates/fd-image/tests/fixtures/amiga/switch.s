@@ -56,3 +56,58 @@ _pick2:
         rts
 .dflt2: moveq   #-2,d0
         rts
+
+; libnix's vfprintf: the selector is a character, guarded as a byte (`cmpi.b`) and widened by
+; `moveq #0,d0 ; move.b d1,d0`.
+;
+;   long pick3(char c) { switch (c) { case 'a': return 51; case 'b': return 52;
+;                                      case 'c': return 53; case 'd': return 54; default: return -3; } }
+
+        xdef    _pick3
+_pick3:
+        move.l  4(sp),d0
+        move.b  d0,d1
+        subi.b  #97,d1
+        cmpi.b  #3,d1
+        bhi.s   .dflt3
+        moveq   #0,d0
+        move.b  d1,d0
+        add.l   d0,d0
+        move.w  .tbl3(pc,d0.l),d0
+        jmp     .tbl3(pc,d0.w)
+.tbl3:  dc.w    .e0-.tbl3,.e1-.tbl3,.e2-.tbl3,.e3-.tbl3
+.e0:    moveq   #51,d0
+        rts
+.e1:    moveq   #52,d0
+        rts
+.e2:    moveq   #53,d0
+        rts
+.e3:    moveq   #54,d0
+        rts
+.dflt3: moveq   #-3,d0
+        rts
+
+; The entry loaded into an address register: `movea.w tbl(pc,d0.l),a1 ; jmp tbl(pc,a1.w)`.
+;
+;   long pick4(long n)   as pick, with the values 61 to 64 and -4
+
+        xdef    _pick4
+_pick4:
+        move.l  4(sp),d0
+        moveq   #3,d1
+        cmp.l   d0,d1
+        bcs.s   .dflt4
+        add.l   d0,d0
+        movea.w .tbl4(pc,d0.l),a1
+        jmp     .tbl4(pc,a1.w)
+.tbl4:  dc.w    .f0-.tbl4,.f1-.tbl4,.f2-.tbl4,.f3-.tbl4
+.f0:    moveq   #61,d0
+        rts
+.f1:    moveq   #62,d0
+        rts
+.f2:    moveq   #63,d0
+        rts
+.f3:    moveq   #64,d0
+        rts
+.dflt4: moveq   #-4,d0
+        rts
