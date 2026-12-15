@@ -5,6 +5,7 @@
 ;   long sum(const long *p, long n)    { long s = 0; while (n-- > 0) s += *p++; return s; }
 ;   long fact(long n)                  { return n <= 1 ? 1 : n * fact(n - 1); }
 ;   long clamp(long v)                 { return max(0, v); }
+;   void store_fact(long *out, long n) { *out = fact(n); }
 
         section code,code
 
@@ -54,4 +55,14 @@ _clamp:
         clr.l   -(sp)
         bsr.s   _max
         addq.l  #8,sp
+        rts
+
+;   void store_fact(long *out, long n) { *out = fact(n); }
+        xdef    _store_fact
+_store_fact:
+        move.l  8(sp),-(sp)
+        bsr.s   _fact
+        addq.l  #4,sp
+        move.l  4(sp),a0
+        move.l  d0,(a0)
         rts

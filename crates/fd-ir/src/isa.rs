@@ -223,6 +223,11 @@ pub struct AbiDesc {
     /// Argument `i` uses `int_args[i]` or `vec_args[i]` and consumes both positions (Win64).
     /// Otherwise the two sequences are consumed independently (SysV, AAPCS64).
     pub args_share_positions: bool,
+    /// A stack argument comes after every register argument: a function that reads one has taken
+    /// the registers before it (x86-64). Otherwise the stack arguments are a list of their own
+    /// and the registers are the arguments of the callee that names them (AmigaOS: C code passes
+    /// everything on the stack, library functions everything in registers).
+    pub stack_follows_registers: bool,
     /// Integer result registers, in order (low part first).
     pub int_results: &'static [RegId],
     /// Floating-point/vector result registers, in order.
@@ -251,6 +256,13 @@ pub struct AbiDesc {
 }
 
 impl AbiDesc {
+    /// The width of a stack argument slot, in bytes: the pointer width (8 on x86-64, 4 on m68k).
+    /// Arguments narrower than a slot are widened to it by the caller, and a wider one takes
+    /// several.
+    pub const fn stack_slot(&self) -> i64 {
+        (self.isa.ptr_bits / 8) as i64
+    }
+
     /// The result registers, integer and vector: what a call to an unknown callee writes.
     pub const fn call_results(&self) -> RegSet {
         RegSet::from_regs(self.int_results).union(RegSet::from_regs(self.vec_results))
@@ -338,6 +350,7 @@ pub mod test_isa {
         int_args: &[R1, R2, R3],
         vec_args: &[V0, V1],
         args_share_positions: false,
+        stack_follows_registers: true,
         int_results: &[R0],
         vec_results: &[V0],
         callee_saved: RegSet::from_regs(&[R4, R5, R6, R7]),

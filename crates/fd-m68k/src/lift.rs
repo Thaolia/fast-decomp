@@ -10,7 +10,7 @@ use fd_ir::{
 };
 
 use crate::decode::decode;
-use crate::insn::{Flow, Insn, Op};
+use crate::insn::{Ea, Flow, Indexed, Insn, Op, Operand};
 use crate::regs::{self, CCR_SET, ISA};
 
 /// Lifting options.
@@ -117,7 +117,8 @@ pub fn lift<'c>(
     abi.tail_call_reads(&mut scratch.tail_reads);
     (scratch.call_writes, scratch.call_clobbers) = crate::abi::call_sets(abi);
     let mut stats = LiftStats::default();
-    let mut lifter = Lifter { b: Builder::new(out), abi, scratch, resolver: options.resolver, insn: None };
+    let mut lifter =
+        Lifter { b: Builder::new(out), abi, scratch, resolver: options.resolver, insn: None, selector: None };
     for _ in graph.blocks().ids() {
         lifter.b.new_block();
     }
@@ -173,6 +174,8 @@ pub(crate) struct Lifter<'f, 's, 'r> {
     pub(crate) resolver: Option<&'r dyn CallResolver>,
     /// The instruction being lifted.
     pub(crate) insn: Option<Insn>,
+    /// The selector of the block's jump table, captured at the instruction that loads the entry.
+    pub(crate) selector: Option<Inst>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,11 +188,19 @@ fn lift_block(lifter: &mut Lifter<'_, '_, '_>, graph: &FuncGraph, id: FgBlock, s
     let data = *graph.block(id);
     let (first, count, stop) = lifter.scratch.blocks[id.index()];
     lifter.b.switch_to(ir_block(id));
+    lifter.selector = None;
+    let table = match data.end_kind {
+        BlockEnd::Switch { table } => Some(graph.table(table)),
+        _ => None,
+    };
     let mut calls = graph.calls(id).iter().peekable();
     for k in 0..count {
         let insn = lifter.scratch.insts[(first + k) as usize];
         lifter.insn = Some(insn);
         lifter.b.set_va(Va(u64::from(insn.pc)));
+        if let Some(table) = table.filter(|t| t.load_va.0 == u64::from(insn.pc)) {
+            lifter.capture_selector(insn, table.entry.size);
+        }
         stats.machine_insts += 1;
         while calls.next_if(|site| site.va.0 < u64::from(insn.pc)).is_some() {}
         let call = match insn.flow {
@@ -343,6 +354,27 @@ fn lift_last(
             lifter.tail_call(value, direct);
             Outcome::Terminated
         }
+        BlockEnd::Switch { table } if insn.flow == Flow::JumpIndirect && !succs.is_empty() => {
+            let Some(selector) = lifter.selector else {
+                lifter.diag(
+                    Diagnostic::warning(DiagCode::UnresolvedIndirectJump, Some(Va(u64::from(insn.pc))))
+                        .with_message("jump table without a selector in the block"),
+                );
+                lifter.unresolved_jump_undef();
+                return Outcome::Terminated;
+            };
+            let cases: Vec<(u64, _)> =
+                succs.iter().enumerate().map(|(i, edge)| (i as u64, ir_block(edge.target))).collect();
+            let default = lifter.b.new_block();
+            lifter.b.switch(selector, &cases, default);
+            lifter.b.switch_to(default);
+            if graph.table(table).bound_proven {
+                lifter.b.unreachable();
+            } else {
+                lifter.unresolved_jump_undef();
+            }
+            Outcome::Terminated
+        }
         BlockEnd::IndirectJump if is_jump => {
             lifter.diag(Diagnostic::warning(DiagCode::UnresolvedIndirectJump, Some(Va(u64::from(insn.pc)))));
             let target = lifter.jump_target();
@@ -461,6 +493,17 @@ impl Lifter<'_, '_, '_> {
     fn unresolved_jump_to(&mut self, target: u64) {
         let target = self.c32(target as u32);
         self.b.indirect_jump(target, &INDIRECT_JUMP_READS, &[]);
+    }
+
+    /// Names the selector of the jump table the block ends in: the index register of the
+    /// instruction that loads the entry (`move.w tbl(pc,d0.l),d0`), scaled to entries of `size`
+    /// bytes. Taken before the instruction runs, which overwrites the register.
+    fn capture_selector(&mut self, insn: Insn, size: u8) {
+        if let Operand::Ea(Ea::Indexed(Indexed { index: Some(ix), .. })) = insn.ops[0] {
+            let offset = self.index_offset(ix);
+            let shift = self.c32(u32::from(size.max(1)).trailing_zeros());
+            self.selector = Some(self.b.lshr(offset, shift));
+        }
     }
 
     fn unresolved_jump_undef(&mut self) {

@@ -4,7 +4,7 @@
 
 use fd_ir::{Inst, IntCC, MemEffect, RegId, SiteData, TrapKind, Ty, UndefReason, UnknownReason};
 
-use crate::insn::{Base, Cond, Ea, Indexed, Insn, Op, Operand, Size};
+use crate::insn::{Base, Cond, Ea, Index, Indexed, Insn, Op, Operand, Size};
 use crate::lift::Lifter;
 use crate::regs::{self, CCR_SET, FPU_SET, GPR_SET, SYSTEM_SET, gpr};
 
@@ -196,6 +196,25 @@ impl Lifter<'_, '_, '_> {
         }
     }
 
+    /// The byte offset an index register contributes to an indexed mode: the register (its low word
+    /// sign-extended unless `.l`) times the scale.
+    pub(crate) fn index_offset(&mut self, ix: Index) -> Inst {
+        let reg = self.get(gpr(ix.reg));
+        let value = if ix.long {
+            reg
+        } else {
+            let low = self.b.trunc(Ty::I16, reg);
+            self.b.sext(Ty::I32, low)
+        };
+        match ix.scale {
+            1 => value,
+            s => {
+                let shift = self.c32(s.trailing_zeros());
+                self.b.shl(value, shift)
+            }
+        }
+    }
+
     /// The address an indexed mode designates.
     fn indexed_addr(&mut self, x: Indexed) -> Inst {
         let base = match x.base {
@@ -203,22 +222,7 @@ impl Lifter<'_, '_, '_> {
             Base::Pc(at) => Some(self.c32(at)),
             Base::None | Base::ZPc => None,
         };
-        let index = x.index.map(|ix| {
-            let reg = self.get(gpr(ix.reg));
-            let value = if ix.long {
-                reg
-            } else {
-                let low = self.b.trunc(Ty::I16, reg);
-                self.b.sext(Ty::I32, low)
-            };
-            match ix.scale {
-                1 => value,
-                s => {
-                    let shift = self.c32(s.trailing_zeros());
-                    self.b.shl(value, shift)
-                }
-            }
-        });
+        let index = x.index.map(|ix| self.index_offset(ix));
         let disp = self.c32(x.disp as u32);
         let mut addr = match base {
             Some(base) => self.b.add(base, disp),

@@ -1,16 +1,17 @@
 //! Motorola 68000 family: instruction classification over `fd-m68k`'s decoder, padding, the
 //! stack effect of an instruction, and the shapes discovery recognises.
 //!
-//! Not done yet: jump tables (`jmp d(pc,dn.w)`), so an indirect jump stays unresolved, and
-//! the library-call pattern `jsr -n(a6)`, which stays an indirect call until `.fd` files name
-//! it.
+//! Jump tables are recovered for the one shape compilers for the Amiga emit (`move.w
+//! tbl(pc,dn.l),dm` then `jmp tbl(pc,dm.w)`, see [`prove_table`]). Not done yet: the
+//! library-call pattern `jsr -n(a6)`, which stays an indirect call until `.fd` files name it.
 
-use fd_core::Va;
+use fd_core::{EntryEncoding, Va};
 use fd_image::{FuncHint, Image};
-use fd_m68k::{Ea, Flow as MFlow, Insn, Op, Operand, Size};
+use fd_m68k::{Base, Cond, Ea, Flow as MFlow, Insn, Op, Operand, Size};
 
 use crate::isa::{
-    ChainBlock, Cursor, Flow, Isa, JumpProof, RegEffect, RegFact, StackOp, Step, TargetCheck, Trap,
+    ChainBlock, ChainExit, Cursor, Flow, Isa, JumpProof, RegEffect, RegFact, StackOp, Step, TableProof,
+    TargetCheck, Trap,
 };
 use crate::program::Thunk;
 
@@ -233,13 +234,21 @@ impl Isa for M68k {
     fn scan_slot_jumps(_: &[u8], _: u64, _: usize, _: usize, _: &mut dyn FnMut(usize, u64)) {}
 
     fn resolve_jump<'a>(
-        _image: &Image,
-        _code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
-        _chain: &[ChainBlock],
+        image: &Image,
+        code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
+        chain: &[ChainBlock],
         _facts: &dyn Fn(u8) -> RegFact,
-        _check: &mut dyn TargetCheck,
+        check: &mut dyn TargetCheck,
     ) -> JumpProof {
-        JumpProof::Unresolved { table_like: false, needs: 0, settled: true, pointer: false }
+        match prove_table(image, code, chain, check) {
+            Ok(table) => JumpProof::Table(table),
+            // The shape of a table's jump, but the guard that bounds it may be in an earlier
+            // block of the chain than the one tried first.
+            Err(true) => JumpProof::Unresolved { table_like: true, needs: 0, settled: false, pointer: false },
+            Err(false) => {
+                JumpProof::Unresolved { table_like: false, needs: 0, settled: true, pointer: false }
+            }
+        }
     }
 
     fn block_effect(_bytes: &[u8], _va: u64, _reg: u8, _win64: bool) -> RegEffect {
@@ -260,6 +269,251 @@ impl Isa for M68k {
             _ => None,
         }
     }
+}
+
+/// The instructions of the straight-line `bytes`, loaded at `va`, up to the first that does not
+/// decode.
+fn decode_block(bytes: &[u8], va: u64) -> Vec<Insn> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(rest) = bytes.get(at..).filter(|r| !r.is_empty()) {
+        let Ok(insn) = fd_m68k::decode(rest, va.wrapping_add(at as u64) as u32) else { break };
+        at += usize::from(insn.len);
+        out.push(insn);
+    }
+    out
+}
+
+/// The most entries a table is taken to have when the code does not bound them.
+const MAX_UNPROVEN_ENTRIES: u64 = 512;
+
+/// A switch compiled to a table of 16-bit offsets from the table's own address:
+///
+/// ```text
+///   cmp.l  d0,d3 ; bcs default      the guard: d0 is at most the constant in d3
+///   add.l  d0,d0                    the selector scaled to a byte offset
+///   move.w tbl(pc,d0.l),d0          the entry
+///   jmp    tbl(pc,d0.w)             the target is tbl + entry
+/// ```
+///
+/// The bound is proven when the guard is a long unsigned comparison of the selector with a
+/// constant, on the path the chain follows, and nothing between it and the load but a doubling
+/// changes the selector. Otherwise the table ends at its first implausible entry (heuristic).
+///
+/// `Err(true)` says the jump has the shape but the table could not be proven from this chain.
+fn prove_table<'a>(
+    image: &Image,
+    code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
+    chain: &[ChainBlock],
+    check: &mut dyn TargetCheck,
+) -> Result<TableProof, bool> {
+    let (last, earlier) = chain.split_last().ok_or(false)?;
+    let (bytes, va) = code(last.start, last.end).ok_or(false)?;
+    let tail = decode_block(bytes, va);
+    let shape = table_shape(&tail).ok_or(false)?;
+    prove_shaped(image, code, earlier, &tail, shape, check).ok_or(true)
+}
+
+/// What the last two instructions of a block say about a jump table.
+struct Shape {
+    table_va: u64,
+    load: Insn,
+    /// The index register of the load.
+    lx: fd_m68k::Index,
+}
+
+/// The `move.w tbl(pc,dn.l),dm ; jmp tbl(pc,dm.w)` that ends `tail`.
+fn table_shape(tail: &[Insn]) -> Option<Shape> {
+    let jmp = *tail.last()?;
+    let Operand::Ea(Ea::Indexed(j)) = jmp.ops[0] else { return None };
+    let (Base::Pc(pc), Some(jx), None) = (j.base, j.index, j.mem) else { return None };
+    if jmp.op != Op::Jmp || jx.long || jx.scale != 1 || jx.reg >= 8 {
+        return None;
+    }
+    let table_va = u64::from(pc.wrapping_add(j.disp as u32));
+    let load = *tail.get(tail.len().checked_sub(2)?)?;
+    let (Operand::Ea(Ea::Indexed(l)), Operand::Ea(Ea::D(dst))) = (load.ops[0], load.ops[1]) else {
+        return None;
+    };
+    let (Base::Pc(q), Some(lx), None) = (l.base, l.index, l.mem) else { return None };
+    if load.op != Op::Move
+        || load.size != Size::Word
+        || dst != jx.reg
+        || lx.reg >= 8
+        || u64::from(q.wrapping_add(l.disp as u32)) != table_va
+    {
+        return None;
+    }
+    Some(Shape { table_va, load, lx })
+}
+
+fn prove_shaped<'a>(
+    image: &Image,
+    code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
+    earlier: &[ChainBlock],
+    tail: &[Insn],
+    shape: Shape,
+    check: &mut dyn TargetCheck,
+) -> Option<TableProof> {
+    let Shape { table_va, load, lx } = shape;
+    // The instructions before the load, in order, each with the block it is in and how the chain
+    // leaves that block.
+    let mut before: Vec<(Insn, Option<ChainExit>)> = Vec::new();
+    for block in earlier {
+        let (bytes, va) = code(block.start, block.end)?;
+        let insns = decode_block(bytes, va);
+        let n = insns.len();
+        before.extend(
+            insns.into_iter().enumerate().map(|(i, insn)| (insn, (i + 1 == n).then_some(block.exit))),
+        );
+    }
+    let tail_len = tail.len() - 2;
+    before.extend(tail[..tail_len].iter().map(|&insn| (insn, None)));
+    let entries = guard_entries(&before, lx.reg, lx.long, lx.scale);
+    let entry = EntryEncoding::relative(2, Va(table_va));
+    let at = |i: u64| image.read_u16(table_va + 2 * i).map(|raw| entry.decode(u64::from(raw)).0);
+    let (targets, truncated) = match entries {
+        Some(n) => {
+            let targets: Option<Vec<u64>> = (0..n).map(at).collect();
+            let targets = targets?;
+            if !targets.iter().all(|&t| check.plausible_target(t, false)) {
+                return None;
+            }
+            (targets, false)
+        }
+        None => {
+            if !check.unproven_tables() {
+                return None;
+            }
+            let end =
+                check.next_table(table_va).map_or(MAX_UNPROVEN_ENTRIES, |n| (n.saturating_sub(table_va)) / 2);
+            let mut targets = Vec::new();
+            for i in 0..end.min(MAX_UNPROVEN_ENTRIES) {
+                match at(i) {
+                    Some(t) if check.plausible_target(t, true) => targets.push(t),
+                    _ => break,
+                }
+            }
+            if targets.is_empty() {
+                return None;
+            }
+            (targets, true)
+        }
+    };
+    let len = 2 * targets.len() as u64;
+    Some(TableProof {
+        table_va,
+        entry,
+        load_va: u64::from(load.pc),
+        targets,
+        truncated,
+        extent: [(table_va, len), (0, 0)],
+        needs: 0,
+    })
+}
+
+/// The number of entries the guard on the path to the table leaves reachable, when the code proves
+/// it: `before` is the straight path up to the table load, which indexes with `reg` (`long`: the
+/// whole register) scaled by `scale`, and reads 2-byte entries.
+fn guard_entries(before: &[(Insn, Option<ChainExit>)], reg: u8, long: bool, scale: u8) -> Option<u64> {
+    if !long {
+        return None;
+    }
+    let mut factor = u64::from(scale);
+    let mut i = before.len();
+    while i > 0 {
+        i -= 1;
+        let (insn, exit) = before[i];
+        if let (Op::Bcc, Some(exit @ (ChainExit::Taken | ChainExit::NotTaken))) = (insn.op, exit)
+            && i > 0
+            && factor == 2
+            && let Some(max) = guard_max(&before[..i], reg, insn.cond, exit == ChainExit::Taken)
+        {
+            return Some(u64::from(max) + 1);
+        }
+        match insn.op {
+            Op::Add
+                if insn.size == Size::Long
+                    && insn.ops[0] == Operand::Ea(Ea::D(reg))
+                    && insn.ops[1] == Operand::Ea(Ea::D(reg)) =>
+            {
+                factor = factor.checked_mul(2)?;
+                continue;
+            }
+            Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Bcc => continue,
+            _ => {}
+        }
+        if clobbers(&insn, reg) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether `insn` may write the data register `reg`.
+fn clobbers(insn: &Insn, reg: u8) -> bool {
+    if matches!(insn.flow, MFlow::Call(_) | MFlow::CallIndirect) && reg < 2 {
+        return true;
+    }
+    insn.operands().any(|op| match *op {
+        Operand::Ea(Ea::D(r)) => r == reg && !matches!(insn.op, Op::Tst | Op::Btst),
+        Operand::RegList(mask) => mask & (1 << reg) != 0,
+        _ => false,
+    }) || matches!(insn.op, Op::Mulu | Op::Muls | Op::Divu | Op::Divs | Op::Exg | Op::Swap)
+}
+
+/// The largest value of `reg` (unsigned) the path allows, from the comparison that precedes the
+/// branch `cond` (taken or not) at the end of `before`.
+fn guard_max(before: &[(Insn, Option<ChainExit>)], reg: u8, cond: Cond, taken: bool) -> Option<u32> {
+    let (cmp, _) = *before.last()?;
+    if cmp.size != Size::Long {
+        return None;
+    }
+    // Flags are those of `a - b`; (`a` is the destination, `b` the source).
+    let (rs_is_a, n) = match (cmp.op, cmp.ops[0], cmp.ops[1]) {
+        (Op::Cmpi | Op::Cmp, Operand::Ea(Ea::Imm(imm)), Operand::Ea(Ea::D(d))) if d == reg => {
+            (true, imm.value as u32)
+        }
+        (Op::Cmp, Operand::Ea(Ea::D(s)), Operand::Ea(Ea::D(d))) if s == reg && d != reg => {
+            (false, constant_in(&before[..before.len() - 1], d)?)
+        }
+        _ => return None,
+    };
+    let cond = if taken {
+        cond
+    } else {
+        match cond {
+            Cond::Hi => Cond::Ls,
+            Cond::Ls => Cond::Hi,
+            Cond::Cc => Cond::Cs,
+            Cond::Cs => Cond::Cc,
+            _ => return None,
+        }
+    };
+    // `a > b`, `a >= b`, `a < b`, `a <= b` on unsigned values, as the path leaves them true.
+    match (cond, rs_is_a) {
+        (Cond::Ls, true) | (Cond::Cc, false) => Some(n),
+        (Cond::Cs, true) | (Cond::Hi, false) => n.checked_sub(1),
+        _ => None,
+    }
+}
+
+/// The constant the data register `reg` holds after `before`: set by the nearest write, which
+/// must be `moveq #n` or `move.l #n`.
+fn constant_in(before: &[(Insn, Option<ChainExit>)], reg: u8) -> Option<u32> {
+    for &(insn, _) in before.iter().rev() {
+        match (insn.op, insn.ops[0], insn.ops[1]) {
+            (Op::Moveq, Operand::Quick(v), Operand::Ea(Ea::D(d))) if d == reg => return Some(v as u32),
+            (Op::Move, Operand::Ea(Ea::Imm(imm)), Operand::Ea(Ea::D(d)))
+                if d == reg && insn.size == Size::Long =>
+            {
+                return Some(imm.value as u32);
+            }
+            _ if clobbers(&insn, reg) => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

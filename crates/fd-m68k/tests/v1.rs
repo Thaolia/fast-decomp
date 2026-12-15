@@ -54,6 +54,7 @@ static TRANSPARENT: AbiDesc = AbiDesc {
     int_args: &[],
     vec_args: &[],
     args_share_positions: false,
+    stack_follows_registers: false,
     int_results: &[],
     vec_results: &[],
     callee_saved: RegSet::new(),

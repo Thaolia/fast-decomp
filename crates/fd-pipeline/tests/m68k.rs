@@ -93,6 +93,38 @@ fn a_32_bit_stack_pointer_moves_down_by_signed_offsets() {
     assert!(sum.contains("*(uint32_u *)"), "{sum}");
 }
 
+/// What the C compilers for the Amiga emit: arguments pushed on the stack, one long each, and
+/// the scratch registers `d0 d1 a0 a1` no part of the parameter list (a library function names
+/// its register arguments, a C function has none).
+#[test]
+fn stacked_arguments_are_four_bytes_each_and_registers_are_not_parameters() {
+    let session = open("calc");
+    let max = text(&session, "_max");
+    assert!(max.contains("signature: i32@d0 _max(i32 a0@stack+0x4, i32 a1@stack+0x8)"), "{max}");
+    assert!(!max.contains("unused"), "{max}");
+    assert!(body(&max).contains("uint32_t _max(uint32_t a1, uint32_t a2)\n{"), "{max}");
+    let sum = text(&session, "_sum");
+    assert!(sum.contains("_sum(i32 a0@stack+0x4, i32 a1@stack+0x8)"), "{sum}");
+    assert!(body(&sum).contains("uint32_t _sum(uint32_t a1, uint32_t a2)"), "{sum}");
+}
+
+/// The arguments a caller pushes before `bsr` are the callee's parameters, in order.
+#[test]
+fn pushed_arguments_become_the_arguments_of_the_call() {
+    let session = open("calc");
+    let clamp = text(&session, "_clamp");
+    assert!(body(&clamp).contains("return _max(0, a1);"), "{clamp}");
+    let store = text(&session, "_store_fact");
+    let store = body(&store);
+    assert!(store.contains("v2 = _fact(a2);"), "{store}");
+    assert!(store.contains("*(uint32_u *)v1 = v2;"), "{store}");
+    // `mulu.w d2,d0` after a recursive call: the callee's result, read as a word.
+    let fact = text(&session, "_fact");
+    let fact = body(&fact);
+    assert!(fact.contains("uint32_t _fact(uint32_t a1)"), "{fact}");
+    assert!(fact.contains("(uint16_t)v1 * (uint32_t)(uint16_t)_fact(v1 - 1)"), "{fact}");
+}
+
 /// The frame-aware equivalence check runs in the address space of the ISA: with a 32-bit stack
 /// pointer its stack window must not wrap around address 0, or the stores the analysis removes
 /// (saved registers, `link` frames) are compared and reported as differences.
@@ -109,5 +141,22 @@ fn frames_verify_with_a_32_bit_stack_pointer() {
     let mut sink = MemorySink::default();
     let stats = session.run(&verify, &mut sink).expect("run");
     assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
-    assert_eq!(sink.texts().count(), 4);
+    assert_eq!(sink.texts().count(), 5);
+}
+
+/// `pick` is a switch compiled to a table of 16-bit offsets behind an unsigned guard
+/// (`switch.s`): discovery must find the table and its four cases, which no instruction reaches
+/// but through the `jmp`.
+#[test]
+fn a_switch_compiled_to_a_jump_table_is_recovered() {
+    let session = open("switch");
+    assert_eq!(session.program().stats().jump_tables, 1, "one table");
+    assert_eq!(session.program().stats().jump_tables_unproven, 0, "its bound is proven by the guard");
+    assert_eq!(session.program().functions().count(), 1, "the cases are part of `pick`");
+    let c = text(&session, "_pick");
+    assert!(c.contains("switch"), "{c}");
+    for value in ["10", "20", "30", "40"] {
+        assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
+    }
+    assert!(!c.contains("unresolved"), "{c}");
 }

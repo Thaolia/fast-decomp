@@ -120,7 +120,7 @@ the width of an address (`ptr_bits`) and the byte order of memory (`endian`: `En
 `Endian::Big`), which fixes how `load` and `store` map a value to bytes.
 
 `AbiDesc` is plain data over the same register ids, with a reference to the `IsaDesc` they index (`isa`): `int_args`, `vec_args` (in argument order),
-`args_share_positions` (Win64), `int_results`, `vec_results`, `callee_saved`, `sp`, `shadow_space`,
+`args_share_positions` (Win64), `stack_follows_registers` (a stack argument comes after every register argument: x86-64; false on AmigaOS, where C passes everything on the stack and a library function everything in registers), `stack_slot()` (the width of a stack argument slot: the pointer width, 8 on x86-64 and 4 on m68k), `int_results`, `vec_results`, `callee_saved`, `sp`, `shadow_space`,
 `red_zone`, `call_clobbers`, `stack_align`, `return_address_bytes`, `link`, and `entry_values`: the
 registers the convention fixes at entry and at every call, with their value (x86-64: `df` = 0, premise
 P3), which SSA construction reads as constants (OPT.md section 1). `call_reads`, `return_reads` and

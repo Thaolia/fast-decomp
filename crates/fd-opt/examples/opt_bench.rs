@@ -100,6 +100,7 @@ static ABI: AbiDesc = AbiDesc {
     int_args: &[RegId(7), RegId(6), RegId(2), RegId(1), RegId(8), RegId(9)],
     vec_args: &reg_range::<8>(23),
     args_share_positions: false,
+    stack_follows_registers: true,
     int_results: &[RegId(0), RegId(2)],
     vec_results: &[RegId(23), RegId(24)],
     callee_saved: RegSet::from_regs(&[RegId(3), RegId(5), RegId(12), RegId(13), RegId(14), RegId(15)]),

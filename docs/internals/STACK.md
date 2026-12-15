@@ -499,9 +499,8 @@ not the default (section 2).
 - The asynchronous zone below the stack pointer is checked only at calls (compiled code keeps nothing
   below `rsp - red_zone`).
 - Liveness has a size cut-off (section 3); `holds_entry` looks at 64 values at most.
-- Stack arguments are sized in 8-byte slots (`8 * k` in `exits.rs` and the interface stage): on a
-  32-bit ISA (m68k) two stacked longs read as one `i64` argument, and the arguments of a call that
-  pushes its operands are not recovered (M68K.md, *Discovery and the pipeline*).
+- A stack argument slot is the pointer width (`AbiDesc::stack_slot`). A pushed word (`move.w d0,-(sp)`)
+  takes two bytes on the m68k, not a slot: the positions after it are off by two (M68K.md).
 - On godot, 2,966 functions have a tail call whose stack pointer is not `entry_sp` (and so are not
   fully proven): on inspection (`0x140021850`) a jump from a cold fragment into the middle of the
   fragment region, still on the caller's frame, which discovery made a separate function: a
