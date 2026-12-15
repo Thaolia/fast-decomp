@@ -1381,7 +1381,10 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         for block in &data.blocks {
             match block.kind() {
                 Kind::Invalid => data.flags |= flag::INVALID,
-                Kind::Unknown | Kind::CondOut => data.flags |= flag::UNKNOWN,
+                Kind::Unknown => data.flags |= flag::UNKNOWN,
+                // Both ways of the last jump leave: a handler that runs on into the next entry.
+                Kind::CondOut if I::DETACHED_CODE_IS_CODE => data.flags |= flag::DANGLING,
+                Kind::CondOut => data.flags |= flag::UNKNOWN,
                 _ => {}
             }
         }

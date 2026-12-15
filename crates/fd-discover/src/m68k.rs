@@ -47,6 +47,13 @@ impl Cursor for M68kCursor<'_> {
             return Step { len: len as u32, flow: Flow::Trap(Trap::Break) };
         }
         let Ok(insn) = fd_m68k::decode(rest, pc) else { return self.invalid() };
+        // Instructions are word-aligned: a branch to an odd address is not a branch, the bytes are
+        // data that decodes by chance (a string kept in the code hunk).
+        if let MFlow::Jump(t) | MFlow::CondJump(t) | MFlow::Call(t) = insn.flow
+            && t % 2 != 0
+        {
+            return self.invalid();
+        }
         self.pos = at + usize::from(insn.len);
         self.insn = Some(insn);
         let flow = match insn.flow {
@@ -496,6 +503,22 @@ fn reg_of(op: Operand) -> Option<usize> {
     }
 }
 
+/// What a guard bounds: a register, or a memory cell (`cmpi.b #3,7(sp)`).
+#[derive(Clone, Copy)]
+enum Guarded {
+    Reg(usize),
+    Mem(Ea),
+}
+
+/// Whether `ea` names a memory cell whose address does not change by being read.
+fn is_cell(ea: Ea) -> bool {
+    match ea {
+        Ea::Ind(_) | Ea::Disp(..) | Ea::AbsW(_) | Ea::AbsL(_) => true,
+        Ea::Indexed(ix) => ix.mem.is_none() && !matches!(ix.base, Base::Pc(_)),
+        _ => false,
+    }
+}
+
 /// What is known of a register while following a guarded value.
 #[derive(Clone, Copy, Default)]
 struct Track {
@@ -511,48 +534,152 @@ struct Track {
 /// the instructions only copy, add and shift registers (`None` when it is not a whole multiple).
 /// `size` is the width of the guarded value: a narrower one bounds the low bits of `from` only, and
 /// reaches a whole register through a `move` of that size into a register known to be zero.
-fn multiple_after(insns: &[(Insn, Option<ChainExit>)], from: usize, size: Size, to: usize) -> Option<u64> {
+fn multiple_after(insns: &[(Insn, Option<ChainExit>)], from: Guarded, size: Size, to: usize) -> Option<u64> {
     let mut regs = [Track::default(); 16];
-    if size == Size::Long {
-        regs[from].times = Some(1);
-    } else {
-        regs[from].low = Some(1);
+    match from {
+        Guarded::Reg(r) if size == Size::Long => regs[r].times = Some(1),
+        Guarded::Reg(r) => regs[r].low = Some(1),
+        Guarded::Mem(_) => {}
     }
+    // The memory cell of a guard in memory still holds the guarded value.
+    let mut cell_intact = matches!(from, Guarded::Mem(_));
+    // Long cells of the stack frame (register, displacement) the path has built, with their value.
+    let mut cells: Vec<(u8, i16, Track)> = Vec::new();
     for &(insn, _) in insns {
         let long = insn.size == Size::Long;
-        match (insn.op, reg_of(insn.ops[0]), reg_of(insn.ops[1])) {
-            (Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Bcc | Op::Tst, ..) => {}
-            (Op::Move | Op::Movea, Some(s), Some(d)) if long => {
-                regs[d] = Track { zero: false, ..regs[s] };
+        if let (Guarded::Mem(cell), true) = (from, cell_intact) {
+            let load = match (insn.op, insn.ops[0], reg_of(insn.ops[1])) {
+                (Op::Move, Operand::Ea(src), Some(d)) if src == cell => Some(d),
+                _ => None,
+            };
+            if let Some(d) = load
+                && ((size == Size::Long && long) || (insn.size == size && regs[d].zero))
+            {
+                regs[d] = Track { times: Some(1), ..Track::default() };
+                continue;
             }
-            (Op::Move, Some(s), Some(d)) if size != Size::Long && insn.size == size => {
-                let (low, zero) = (regs[s].low, regs[d].zero);
-                regs[d] = Track { times: low.filter(|_| zero), low, zero: false };
+            cell_intact = !may_write_memory(&insn) && !ea_registers(cell).any(|r| clobbers(&insn, r));
+        }
+        if !multiple_cells(&mut cells, &mut regs, &insn, size) {
+            multiple_step(&mut regs, &insn, size, long);
+        }
+    }
+    regs[to].times
+}
+
+/// The long memory cells `clr.l d(an)`, `move.b dn,d+3(an)` and `move.l d(an),dm` pass a value
+/// through (a byte zero-extended in the stack frame): applies `insn` to them. Returns whether the
+/// instruction was one of these, and so needs no other handling.
+fn multiple_cells(
+    cells: &mut Vec<(u8, i16, Track)>,
+    regs: &mut [Track; 16],
+    insn: &Insn,
+    size: Size,
+) -> bool {
+    let cell_of = |r: u8, d: i16| cells.iter().position(|c| (c.0, c.1) == (r, d));
+    match (insn.op, insn.ops[0], insn.ops[1]) {
+        (Op::Clr, Operand::Ea(Ea::Disp(r, d)), Operand::None) if insn.size == Size::Long => {
+            match cell_of(r, d) {
+                Some(i) => cells[i].2 = Track { zero: true, ..Track::default() },
+                None => cells.push((r, d, Track { zero: true, ..Track::default() })),
             }
-            (Op::Moveq, None, Some(d)) if matches!(insn.ops[0], Operand::Quick(0)) => {
-                regs[d] = Track { zero: true, ..Track::default() };
+            true
+        }
+        (Op::Move, Operand::Ea(Ea::D(s)), Operand::Ea(Ea::Disp(r, d)))
+            if insn.size == size && size != Size::Long =>
+        {
+            let base = d - 4 + size.bytes() as i16;
+            let zeroed = cell_of(r, base).filter(|&i| cells[i].2.zero);
+            match (zeroed, regs[usize::from(s)].low) {
+                (Some(i), Some(k)) => cells[i].2 = Track { times: Some(k), ..Track::default() },
+                _ => cells.retain(|c| c.0 != r || c.1 + 4 <= d || d + size.bytes() as i16 <= c.1),
             }
-            (Op::Add | Op::Adda, Some(s), Some(d)) if long => {
-                let times = regs[d].times.zip(regs[s].times).and_then(|(a, b)| a.checked_add(b));
-                regs[d] = Track { times, ..Track::default() };
+            true
+        }
+        (Op::Move, Operand::Ea(Ea::Disp(r, d)), Operand::Ea(Ea::D(dst)))
+            if insn.size == Size::Long && cell_of(r, d).is_some() =>
+        {
+            let known = cells[cell_of(r, d).unwrap_or(0)].2;
+            regs[usize::from(dst)] = Track { times: known.times, ..Track::default() };
+            true
+        }
+        _ => {
+            if may_write_memory(insn) {
+                cells.clear();
+            } else {
+                cells.retain(|c| !clobbers(insn, usize::from(c.0)));
             }
-            (Op::Lsl | Op::Asl, None, Some(d)) if long => {
-                let times = match (regs[d].times, insn.ops[0]) {
-                    (Some(k), Operand::Quick(n)) if (0..32).contains(&n) => k.checked_shl(n as u32),
-                    _ => None,
-                };
-                regs[d] = Track { times, ..Track::default() };
-            }
-            _ => {
-                for (r, slot) in regs.iter_mut().enumerate() {
-                    if clobbers(&insn, r) {
-                        *slot = Track::default();
-                    }
+            false
+        }
+    }
+}
+
+/// How one instruction changes what is known of the registers (see [`multiple_after`]).
+fn multiple_step(regs: &mut [Track; 16], insn: &Insn, size: Size, long: bool) {
+    let insn = *insn;
+    match (insn.op, reg_of(insn.ops[0]), reg_of(insn.ops[1])) {
+        (Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Bcc | Op::Tst, ..) => {}
+        (Op::Move | Op::Movea, Some(s), Some(d)) if long => {
+            regs[d] = Track { zero: false, ..regs[s] };
+        }
+        (Op::Move, Some(s), Some(d)) if size != Size::Long && insn.size == size => {
+            let (low, zero) = (regs[s].low, regs[d].zero);
+            regs[d] = Track { times: low.filter(|_| zero), low, zero: false };
+        }
+        (Op::Moveq, None, Some(d)) if matches!(insn.ops[0], Operand::Quick(0)) => {
+            regs[d] = Track { zero: true, ..Track::default() };
+        }
+        (Op::Add | Op::Adda, Some(s), Some(d)) if long => {
+            let times = regs[d].times.zip(regs[s].times).and_then(|(a, b)| a.checked_add(b));
+            regs[d] = Track { times, ..Track::default() };
+        }
+        (Op::Lsl | Op::Asl, None, Some(d)) if long => {
+            let times = match (regs[d].times, insn.ops[0]) {
+                (Some(k), Operand::Quick(n)) if (0..32).contains(&n) => k.checked_shl(n as u32),
+                _ => None,
+            };
+            regs[d] = Track { times, ..Track::default() };
+        }
+        _ => {
+            for (r, slot) in regs.iter_mut().enumerate() {
+                if clobbers(&insn, r) {
+                    *slot = Track::default();
                 }
             }
         }
     }
-    regs[to].times
+}
+
+/// The registers an effective address reads (`d0..a7` as `0..16`).
+fn ea_registers(ea: Ea) -> impl Iterator<Item = usize> {
+    let (first, second) = match ea {
+        Ea::Ind(r) | Ea::PostInc(r) | Ea::PreDec(r) | Ea::Disp(r, _) => (Some(usize::from(r)), None),
+        Ea::Indexed(ix) => (
+            match ix.base {
+                Base::A(r) => Some(usize::from(r)),
+                _ => None,
+            },
+            ix.index.map(|i| usize::from(i.reg)),
+        ),
+        _ => (None, None),
+    };
+    first.into_iter().chain(second)
+}
+
+/// Whether `insn` may write memory: it does not, for a comparison, a branch or an instruction whose
+/// result goes to a register.
+fn may_write_memory(insn: &Insn) -> bool {
+    if matches!(insn.flow, MFlow::Call(_) | MFlow::CallIndirect) {
+        return true;
+    }
+    if matches!(insn.op, Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Tst | Op::Bcc | Op::Btst | Op::Lea | Op::Moveq) {
+        return false;
+    }
+    !matches!(insn.ops[1], Operand::Ea(Ea::D(_) | Ea::A(_)))
+        && !matches!(
+            (insn.ops[0], insn.ops[1]),
+            (Operand::Ea(Ea::D(_) | Ea::A(_)) | Operand::Quick(_), Operand::None)
+        )
 }
 
 /// Whether `insn` may write the register `reg` (`d0..a7` as `0..16`).
@@ -571,7 +698,7 @@ fn clobbers(insn: &Insn, reg: usize) -> bool {
 /// The register an unsigned comparison guards, the width it compares (the whole register for a
 /// long comparison, else its low byte or word) and the largest value the path allows it, from the
 /// comparison that ends `before` and the branch `cond` (taken or not) after it.
-fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> Option<(usize, Size, u32)> {
+fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> Option<(Guarded, Size, u32)> {
     let (cmp, _) = *before.last()?;
     let mask = match cmp.size {
         Size::Long => u32::MAX,
@@ -582,13 +709,25 @@ fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> O
     // Flags are those of `a - b` (`a` the destination, `b` the source): the guarded register is
     // `a` or `b`, the other is a constant.
     let (guarded, rs_is_a, n) = match (cmp.op, cmp.ops[0], cmp.ops[1]) {
-        (Op::Cmpi | Op::Cmp, Operand::Ea(Ea::Imm(imm)), dst) => (reg_of(dst)?, true, imm.value as u32 & mask),
+        (Op::Cmpi | Op::Cmp, Operand::Ea(Ea::Imm(imm)), dst) => {
+            let guarded = match (reg_of(dst), dst) {
+                (Some(r), _) => Guarded::Reg(r),
+                (None, Operand::Ea(cell)) if is_cell(cell) => Guarded::Mem(cell),
+                _ => return None,
+            };
+            (guarded, true, imm.value as u32 & mask)
+        }
+        // `cmp.l (a0),d0` with `d0` a constant: the cell is the guarded value.
+        (Op::Cmp, Operand::Ea(cell), dst) if reg_of(Operand::Ea(cell)).is_none() && is_cell(cell) => {
+            let n = constant_in(&before[..before.len() - 1], reg_of(dst)?)?;
+            (Guarded::Mem(cell), false, n & mask)
+        }
         (Op::Cmp | Op::Cmpa, src, dst) => {
             let (s, d) = (reg_of(src)?, reg_of(dst)?);
             let rest = &before[..before.len() - 1];
             match (constant_in(rest, d), constant_in(rest, s)) {
-                (Some(n), _) => (s, false, n & mask),
-                (None, Some(n)) => (d, true, n & mask),
+                (Some(n), _) => (Guarded::Reg(s), false, n & mask),
+                (None, Some(n)) => (Guarded::Reg(d), true, n & mask),
                 _ => return None,
             }
         }
@@ -751,19 +890,60 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_on_a_memory_cell_holds_until_something_may_write_it() {
+        let cell = Guarded::Mem(Ea::Disp(15, 7));
+        // moveq #0,d0 ; move.b 7(a7),d0 ; add.l d0,d0
+        let clean = path(&[0x70, 0x00, 0x10, 0x2f, 0x00, 0x07, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&clean, cell, Size::Byte, 0), Some(2));
+        // The same after `clr.l (a1)`, which may be the cell.
+        let stored = path(&[0x70, 0x00, 0x42, 0x91, 0x10, 0x2f, 0x00, 0x07, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&stored, cell, Size::Byte, 0), None);
+        // And after a change of the stack pointer the cell is another one.
+        let moved = path(&[0x70, 0x00, 0x59, 0x8f, 0x10, 0x2f, 0x00, 0x07, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&moved, cell, Size::Byte, 0), None);
+    }
+
+    #[test]
+    fn a_byte_zero_extended_through_the_stack_stays_the_guarded_value() {
+        let r0 = Guarded::Reg(0);
+        // clr.l 4(a7) ; move.b d0,7(a7) ; move.l 4(a7),d0 ; add.l d0,d0
+        let through =
+            path(&[0x42, 0xaf, 0x00, 0x04, 0x1f, 0x40, 0x00, 0x07, 0x20, 0x2f, 0x00, 0x04, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&through, r0, Size::Byte, 0), Some(2));
+        // Another byte of the cell is written in between: it is no longer the guarded byte alone.
+        let spoiled = path(&[
+            0x42, 0xaf, 0x00, 0x04, 0x1f, 0x42, 0x00, 0x05, 0x1f, 0x40, 0x00, 0x07, 0x20, 0x2f, 0x00, 0x04,
+            0xd0, 0x80,
+        ]);
+        assert_eq!(multiple_after(&spoiled, r0, Size::Byte, 0), None);
+        // Without the `clr.l` the upper bytes of the cell are not known.
+        let dirty = path(&[0x1f, 0x40, 0x00, 0x07, 0x20, 0x2f, 0x00, 0x04, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&dirty, r0, Size::Byte, 0), None);
+    }
+
+    #[test]
+    fn a_branch_to_an_odd_address_is_not_code() {
+        // `bcc.b +$65` from 0x1000 lands on 0x1067: instructions are word-aligned.
+        let odd = flows(&[0x64, 0x65], 0x1000);
+        assert_eq!(odd[0].1, Flow::Invalid);
+        let even = flows(&[0x64, 0x64], 0x1000);
+        assert_eq!(even[0].1, Flow::CondJump(0x1066));
+    }
+
+    #[test]
     fn a_byte_guard_bounds_a_register_only_through_a_zeroed_one() {
         // moveq #0,d0 ; move.b d1,d0 ; add.l d0,d0: d0 = d1.b, doubled.
         let zeroed = path(&[0x70, 0x00, 0x10, 0x01, 0xd0, 0x80]);
-        assert_eq!(multiple_after(&zeroed, 1, Size::Byte, 0), Some(2));
+        assert_eq!(multiple_after(&zeroed, Guarded::Reg(1), Size::Byte, 0), Some(2));
         // The same without the `moveq`: the upper bits of d0 are unknown.
         let dirty = path(&[0x10, 0x01, 0xd0, 0x80]);
-        assert_eq!(multiple_after(&dirty, 1, Size::Byte, 0), None);
+        assert_eq!(multiple_after(&dirty, Guarded::Reg(1), Size::Byte, 0), None);
         // A word copy takes more than the guarded byte.
         let wide = path(&[0x70, 0x00, 0x30, 0x01, 0xd0, 0x80]);
-        assert_eq!(multiple_after(&wide, 1, Size::Byte, 0), None);
+        assert_eq!(multiple_after(&wide, Guarded::Reg(1), Size::Byte, 0), None);
         // A long guard follows whole registers, as before.
         let long = path(&[0x20, 0x01, 0xd0, 0x80]);
-        assert_eq!(multiple_after(&long, 1, Size::Long, 0), Some(2));
+        assert_eq!(multiple_after(&long, Guarded::Reg(1), Size::Long, 0), Some(2));
     }
 
     #[test]

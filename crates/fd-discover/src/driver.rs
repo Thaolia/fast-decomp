@@ -508,6 +508,7 @@ impl<'a, I: Isa> Driver<'a, I> {
         let mut called = Vec::new();
         let mut tail_targets = Vec::new();
         let mut overlap_targets: Vec<(u32, i32)> = Vec::new();
+        let mut shared_exits: Vec<(u32, i32)> = Vec::new();
         for (&id, data) in ids.iter().zip(results) {
             self.work.explorations += 1;
             self.work.instructions_decoded += u64::from(data.insns);
@@ -515,6 +516,9 @@ impl<'a, I: Isa> Driver<'a, I> {
                 .extend(data.calls.iter().filter_map(|c| c.direct()).filter(|&t| self.ctx.space.is_code(t)));
             tail_targets.extend_from_slice(&data.tail_targets);
             overlap_targets.extend_from_slice(&data.overlap_targets);
+            if I::DETACHED_CODE_IS_CODE && self.stage > 1 {
+                shared_exits.extend(data.exits.iter().filter(|e| self.ctx.frozen.get(e.0)));
+            }
             self.code_refs.extend(data.refs.iter().copied());
             self.release(id);
             let func = &mut self.funcs[id as usize];
@@ -525,20 +529,20 @@ impl<'a, I: Isa> Driver<'a, I> {
         }
         called.sort_unstable();
         called.dedup();
-        let mut detached = None;
+        let mut index = None;
         for target in called {
             if self.ctx.entries.get(target) {
                 // A direct call makes a weakly evidenced fragment a function.
                 self.add_function(target, Source::CallTarget, Evidence::Strong);
             } else if self.stage > 1 && self.ctx.frozen.get(target) {
-                let detached = detached.get_or_insert_with(|| self.detached_blocks());
-                if let Some(&owner) = detached.get(&target) {
+                let index = index.get_or_insert_with(|| self.split_index());
+                if let Some(owner) = self.split_owner(index, target) {
                     self.unfreeze(owner);
                     self.add_function(target, Source::CallTarget, Evidence::Strong);
                 } else {
                     self.work.interior_calls += 1;
                 }
-            } else if !self.junk.get(target) || self.stage == 1 {
+            } else if !self.junk.get(target) || self.stage == 1 || I::DETACHED_CODE_IS_CODE {
                 self.add_function(target, Source::CallTarget, Evidence::Strong);
             }
         }
@@ -573,8 +577,58 @@ impl<'a, I: Isa> Driver<'a, I> {
                 self.new_entries.push(target);
             }
         }
+        // A routine found after the others jumps into code that one of them runs through: that
+        // code is a function entered at the depth of the jump, whatever the jumper is.
+        shared_exits.sort_unstable();
+        shared_exits.dedup();
+        for (target, depth) in shared_exits {
+            let index = index.get_or_insert_with(|| self.split_index());
+            if self.ctx.entries.get(target) || self.junk.get(target) {
+                continue;
+            }
+            if let Some(owner) = self.split_owner(index, target) {
+                self.unfreeze(owner);
+                self.add_function(target, Source::TailTarget, Evidence::Hinted);
+                self.ctx.entry_depth.insert(target, depth);
+            }
+        }
         self.weak_dirty = true;
         self.shared_dirty = true;
+    }
+
+    /// The blocks of the live functions in address order (start, end, function), for the
+    /// instruction sets with `Isa::DETACHED_CODE_IS_CODE`; empty for the others.
+    fn split_index(&self) -> Vec<(u32, u32, u32)> {
+        let mut blocks = Vec::new();
+        if I::DETACHED_CODE_IS_CODE {
+            for (id, f) in self.funcs.iter().enumerate().filter(|(_, f)| f.alive && f.explored) {
+                blocks.extend(f.data.blocks.iter().map(|b| (b.start, b.end(), id as u32)));
+            }
+            blocks.sort_unstable();
+        }
+        blocks
+    }
+
+    /// The function whose code a direct call to `target` splits: `target` starts an instruction of
+    /// it, and is not its entry. A call is a function entry whatever the code around it is: the
+    /// bytes were taken for the middle of the caller's function because nothing had called them
+    /// (libnix's `__modsi3` calls the second instruction of `__divsi3`, which they share).
+    fn split_owner(&self, blocks: &[(u32, u32, u32)], target: u32) -> Option<u32> {
+        let at = blocks.partition_point(|b| b.0 <= target).checked_sub(1)?;
+        let &(start, end, id) = blocks.get(at)?;
+        if target >= end || self.funcs[id as usize].entry == target {
+            return None;
+        }
+        let mut cursor = I::cursor(self.ctx.space.bytes_from(start)?, self.ctx.space.va(start));
+        let mut pc = start;
+        while pc < target {
+            let step = cursor.step();
+            if step.len == 0 {
+                return None;
+            }
+            pc += step.len;
+        }
+        (pc == target).then_some(id)
     }
 
     /// The blocks that no block of their function runs into, with that function: code reached by

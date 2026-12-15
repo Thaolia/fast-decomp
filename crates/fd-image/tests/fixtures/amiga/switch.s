@@ -111,3 +111,82 @@ _pick4:
         rts
 .dflt4: moveq   #-4,d0
         rts
+
+; The guard is on a byte in memory (`cmpi.b #3,7(sp)`), which the selector is then loaded from:
+;
+;   long pick5(char n)   as pick, with the values 71 to 74 and -5
+
+        xdef    _pick5
+_pick5:
+        cmpi.b  #3,7(sp)
+        bhi.s   .dflt5
+        moveq   #0,d0
+        move.b  7(sp),d0
+        add.l   d0,d0
+        move.w  .tbl5(pc,d0.l),d0
+        jmp     .tbl5(pc,d0.w)
+.tbl5:  dc.w    .g0-.tbl5,.g1-.tbl5,.g2-.tbl5,.g3-.tbl5
+.g0:    moveq   #71,d0
+        rts
+.g1:    moveq   #72,d0
+        rts
+.g2:    moveq   #73,d0
+        rts
+.g3:    moveq   #74,d0
+        rts
+.dflt5: moveq   #-5,d0
+        rts
+
+; The guard compares a constant register with a memory cell (`cmp.l 4(sp),d0`), which the selector
+; is then loaded from:
+;
+;   long pick6(long n)   as pick, with the values 81 to 84 and -6
+
+        xdef    _pick6
+_pick6:
+        moveq   #3,d0
+        cmp.l   4(sp),d0
+        bcs.s   .dflt6
+        move.l  4(sp),d0
+        add.l   d0,d0
+        move.w  .tbl6(pc,d0.l),d0
+        jmp     .tbl6(pc,d0.w)
+.tbl6:  dc.w    .h0-.tbl6,.h1-.tbl6,.h2-.tbl6,.h3-.tbl6
+.h0:    moveq   #81,d0
+        rts
+.h1:    moveq   #82,d0
+        rts
+.h2:    moveq   #83,d0
+        rts
+.h3:    moveq   #84,d0
+        rts
+.dflt6: moveq   #-6,d0
+        rts
+
+; The byte selector is zero-extended through the stack, as libnix's vfprintf does:
+; `clr.l 4(sp) ; move.b d0,7(sp) ; move.l 4(sp),d0`.
+;
+;   long pick7(long n)   as pick, with the values 91 to 94 and -7
+
+        xdef    _pick7
+_pick7:
+        move.l  4(sp),d0
+        cmpi.b  #3,d0
+        bhi.s   .dflt7
+        clr.l   4(sp)
+        move.b  d0,7(sp)
+        move.l  4(sp),d0
+        add.l   d0,d0
+        move.w  .tbl7(pc,d0.l),d0
+        jmp     .tbl7(pc,d0.w)
+.tbl7:  dc.w    .i0-.tbl7,.i1-.tbl7,.i2-.tbl7,.i3-.tbl7
+.i0:    moveq   #91,d0
+        rts
+.i1:    moveq   #92,d0
+        rts
+.i2:    moveq   #93,d0
+        rts
+.i3:    moveq   #94,d0
+        rts
+.dflt7: moveq   #-7,d0
+        rts

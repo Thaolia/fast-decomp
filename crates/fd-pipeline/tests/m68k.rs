@@ -150,9 +150,9 @@ fn frames_verify_with_a_32_bit_stack_pointer() {
 #[test]
 fn a_switch_compiled_to_a_jump_table_is_recovered() {
     let session = open("switch");
-    assert_eq!(session.program().stats().jump_tables, 4, "one table in each of the four `pick`s");
+    assert_eq!(session.program().stats().jump_tables, 7, "one table in each of the seven `pick`s");
     assert_eq!(session.program().stats().jump_tables_unproven, 0, "their bounds are proven by the guards");
-    assert_eq!(session.program().functions().count(), 4, "the cases are part of the `pick`s");
+    assert_eq!(session.program().functions().count(), 7, "the cases are part of the `pick`s");
     let c = text(&session, "_pick");
     assert!(c.contains("switch"), "{c}");
     for value in ["10", "20", "30", "40"] {
@@ -231,4 +231,50 @@ fn the_second_result_register_is_a_result() {
     assert!(join.contains("_split(a1, /*out d1*/ &v2)"), "{join}");
     assert!(join.contains("return v1 + v2;"), "{join}");
     assert!(!join.contains("__clobbered"), "{join}");
+}
+
+/// A string in the code hunk whose address the code loads is not a function: its bytes decode as
+/// instructions whose branches land on odd addresses (`strcode.s`).
+#[test]
+fn a_string_in_the_code_hunk_is_not_a_function() {
+    let session = open("strcode");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert!(!entries.contains(&0x20001a), "the string is no function: {entries:x?}");
+    assert!(entries.contains(&0x200008) && entries.contains(&0x200022), "main and run: {entries:x?}");
+}
+
+/// A routine that calls the second instruction of another one, the end they share: that address is
+/// a function, and the routine it was part of stops there (`shared.s`).
+#[test]
+fn a_call_into_the_middle_of_a_routine_splits_it() {
+    let session = open("shared");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x20001e, 0x200024, 0x20002e], "main, div, the shared end, mod");
+}
+
+/// A routine that looked like data when it was found through a table, and that a function found in
+/// the same round calls, is a function (`junk.s`).
+#[test]
+fn a_call_overrides_the_verdict_of_a_pointer_candidate() {
+    let session = open("junk");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x20000c, 0x200016], "main, p, c");
+}
+
+/// Routines found later jump to the end of another one, which runs into it: the end is a function
+/// of its own (`tailshare.s`: the handlers of a computed-goto interpreter and their dispatch code).
+#[test]
+fn code_that_other_functions_jump_to_is_a_function() {
+    let session = open("tailshare");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x200018, 0x200022, 0x200026, 0x20002a], "main, go, d_, h0, h1");
+}
+
+/// A routine whose last conditional jump leaves the function both ways (to shared code, and on into
+/// the next entry) is still code: it is found only after the entry it runs into (`condout.s`).
+#[test]
+fn a_conditional_jump_that_leaves_both_ways_is_code() {
+    let session = open("condout");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x200018, 0x200022, 0x200026, 0x20002e, 0x200034], "h2 is 0x20002e");
 }

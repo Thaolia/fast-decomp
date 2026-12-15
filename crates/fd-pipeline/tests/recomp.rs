@@ -167,6 +167,12 @@ fn a_jump_table_switch_runs_in_c() {
         printf("\n");
         for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x2000a6, i));
         printf("\n");
+        for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x2000d6, i));
+        printf("\n");
+        for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x20010a, i));
+        printf("\n");
+        for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x20013c, i));
+        printf("\n");
         "#,
     );
     if text.is_empty() {
@@ -174,7 +180,7 @@ fn a_jump_table_switch_runs_in_c() {
     }
     assert_eq!(
         text,
-        "-1 10 20 30 40 -1 -1 \n-2 11 22 33 44 -2 -2 \n-3 51 52 53 54 -3 \n-4 61 62 63 64 -4 -4 \n"
+        "-1 10 20 30 40 -1 -1 \n-2 11 22 33 44 -2 -2 \n-3 51 52 53 54 -3 \n-4 61 62 63 64 -4 -4 \n-5 71 72 73 74 -5 -5 \n-6 81 82 83 84 -6 -6 \n-7 91 92 93 94 -7 -7 \n"
     );
 }
 

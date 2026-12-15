@@ -232,7 +232,9 @@ pub(crate) trait Isa {
 
     /// Whether code that only jumps reach, far from the rest of the jumper's code, is a function
     /// once something calls it or takes its address (m68k: no unwind records say where functions
-    /// start, and a linker script puts a library routine anywhere, tail-called by its user).
+    /// start, and a linker script puts a library routine anywhere, tail-called by its user), and
+    /// whether a direct call settles what an earlier candidate verdict said (a routine that
+    /// ends in a call whose callee is not yet known to never return decodes into data after it).
     const DETACHED_CODE_IS_CODE: bool = false;
 
     /// A cursor over `bytes`, which are loaded at `va`.
