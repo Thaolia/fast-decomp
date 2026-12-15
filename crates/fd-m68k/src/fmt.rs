@@ -21,7 +21,70 @@ pub fn write_insn(out: &mut String, insn: &Insn) {
 }
 
 fn write_mnemonic(out: &mut String, insn: &Insn) {
-    let base: &str = match insn.op {
+    if write_conditional(out, insn) {
+        return;
+    }
+    out.push_str(op_name(insn.op));
+    match insn.op {
+        // Sizes the syntax does not write.
+        Op::Lea
+        | Op::Pea
+        | Op::Jsr
+        | Op::Jmp
+        | Op::Exg
+        | Op::Moveq
+        | Op::Swap
+        | Op::Link
+        | Op::Unlk
+        | Op::Movec => {}
+        Op::Cinv | Op::Cpush => out.push_str(match insn.size {
+            Size::Word => "l",
+            Size::Long => "p",
+            _ => "a",
+        }),
+        Op::Fop(_) if matches!(insn.ops[0], Operand::Fp(_)) && insn.size == Size::Extended => {}
+        _ => push_size(out, insn),
+    }
+}
+
+/// Writes the mnemonic of a conditional operation (condition in the name); false for another.
+fn write_conditional(out: &mut String, insn: &Insn) -> bool {
+    match insn.op {
+        Op::Scc | Op::Dbcc | Op::Trapcc | Op::Bra | Op::Bsr | Op::Bcc => {
+            let (prefix, cond) = match insn.op {
+                Op::Scc => ("s", insn.cond.name()),
+                Op::Dbcc => ("db", if insn.cond == Cond::F { "ra" } else { insn.cond.name() }),
+                Op::Trapcc => ("trap", insn.cond.name()),
+                Op::Bra => ("bra", ""),
+                Op::Bsr => ("bsr", ""),
+                _ => ("b", insn.cond.name()),
+            };
+            out.push_str(prefix);
+            out.push_str(cond);
+            // dbcc has no size in the syntax (it counts a word).
+            if insn.op != Op::Dbcc {
+                push_size(out, insn);
+            }
+            true
+        }
+        Op::Fscc | Op::Fdbcc | Op::Ftrapcc | Op::Fbcc => {
+            out.push_str(match insn.op {
+                Op::Fscc => "fs",
+                Op::Fdbcc => "fdb",
+                Op::Ftrapcc => "ftrap",
+                _ => "fb",
+            });
+            out.push_str(fpu_cond_name(insn.fcond));
+            push_size(out, insn);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The name of an operation without its size or condition (`move`, `scc`, `fbcc`, `fadd`).
+pub fn op_name(op: Op) -> &'static str {
+    match op {
         Op::Ori => "ori",
         Op::Andi => "andi",
         Op::Subi => "subi",
@@ -153,55 +216,16 @@ fn write_mnemonic(out: &mut String, insn: &Insn) {
             }
         }
         Op::Move16 => "move16",
-        Op::Scc | Op::Dbcc | Op::Trapcc | Op::Bra | Op::Bsr | Op::Bcc => {
-            let (prefix, cond) = match insn.op {
-                Op::Scc => ("s", insn.cond.name()),
-                Op::Dbcc => ("db", if insn.cond == Cond::F { "ra" } else { insn.cond.name() }),
-                Op::Trapcc => ("trap", insn.cond.name()),
-                Op::Bra => ("bra", ""),
-                Op::Bsr => ("bsr", ""),
-                _ => ("b", insn.cond.name()),
-            };
-            out.push_str(prefix);
-            out.push_str(cond);
-            // dbcc has no size in the syntax (it counts a word).
-            if insn.op != Op::Dbcc {
-                push_size(out, insn);
-            }
-            return;
-        }
-        Op::Fscc | Op::Fdbcc | Op::Ftrapcc | Op::Fbcc => {
-            out.push_str(match insn.op {
-                Op::Fscc => "fs",
-                Op::Fdbcc => "fdb",
-                Op::Ftrapcc => "ftrap",
-                _ => "fb",
-            });
-            out.push_str(fpu_cond_name(insn.fcond));
-            push_size(out, insn);
-            return;
-        }
-    };
-    out.push_str(base);
-    match insn.op {
-        // Sizes the syntax does not write.
-        Op::Lea
-        | Op::Pea
-        | Op::Jsr
-        | Op::Jmp
-        | Op::Exg
-        | Op::Moveq
-        | Op::Swap
-        | Op::Link
-        | Op::Unlk
-        | Op::Movec => {}
-        Op::Cinv | Op::Cpush => out.push_str(match insn.size {
-            Size::Word => "l",
-            Size::Long => "p",
-            _ => "a",
-        }),
-        Op::Fop(_) if matches!(insn.ops[0], Operand::Fp(_)) && insn.size == Size::Extended => {}
-        _ => push_size(out, insn),
+        Op::Scc => "scc",
+        Op::Dbcc => "dbcc",
+        Op::Trapcc => "trapcc",
+        Op::Bra => "bra",
+        Op::Bsr => "bsr",
+        Op::Bcc => "bcc",
+        Op::Fscc => "fscc",
+        Op::Fdbcc => "fdbcc",
+        Op::Ftrapcc => "ftrapcc",
+        Op::Fbcc => "fbcc",
     }
 }
 

@@ -1,11 +1,20 @@
 //! The Motorola 68000 family for fast-decomp: a decoder for the 68000 to 68040 integer unit,
 //! the 68881/68882 and 68040 FPU, and the 68030/68040 MMU and cache instructions, with the
-//! text of an instruction in Motorola syntax. See `docs/internals/M68K.md`.
+//! text of an instruction in Motorola syntax; the register model, the AmigaOS convention and the
+//! lifter to the IR. See `docs/internals/M68K.md`.
 
+mod abi;
 mod decode;
 mod fmt;
 mod insn;
+mod lift;
+mod regs;
+mod sem;
 
+pub use abi::{AMIGAOS, call_sets};
 pub use decode::{Error, ctrl_name, decode};
-pub use fmt::write_insn;
+pub use fd_ir::lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
+pub use fmt::{op_name, write_insn};
 pub use insn::*;
+pub use lift::{LiftOptions, LiftScratch, lift};
+pub use regs::ISA;

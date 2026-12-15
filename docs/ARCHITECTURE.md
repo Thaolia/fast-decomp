@@ -64,7 +64,7 @@ crates/
   fd-project    the project directory: user names, types (C with offsets) and comments as assertions
   fd-discover   function discovery, CFG recovery, jump tables, noreturn, call graph  ->  Program
   fd-x86        x86-64 register model, ABIs (SysV, Win64), lifter: FuncGraph -> IR (register form)
-  fd-m68k       Motorola 68000 family: decoder and instruction text (not yet used by the pipeline)
+  fd-m68k       Motorola 68000 family: decoder, text, registers, AmigaOS convention, lifter (not yet used by the pipeline)
   fd-opt        SSA construction, simplification passes, CFG rewrites before structuring
   fd-analysis   stack frame, calls and summaries, types
   fd-structure  CFG -> region tree (loops, ifs, switches, labels)

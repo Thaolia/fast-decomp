@@ -49,7 +49,7 @@ validity arguments, what it measured, and its limits; the code follows them.
 | [MSVC.md](internals/MSVC.md) | several | what MSVC-built programs need: chained unwind records, funclets, thunks, the stack cookie |
 | [IR.md](internals/IR.md) | `fd-ir` | the intermediate representation: model, text form, verifier, interpreter |
 | [X86.md](internals/X86.md) | `fd-x86` | lifting x86-64 to the IR, flag liveness, the instruction coverage, validity check V1 |
-| [M68K.md](internals/M68K.md) | `fd-m68k` | the Motorola 68000 family (Amiga): the decoder, its text, the differential test against capstone; not yet in the pipeline |
+| [M68K.md](internals/M68K.md) | `fd-m68k` | the Motorola 68000 family (Amiga): the decoder and its test against capstone, the registers, the AmigaOS convention, the lifter and its V1 check against r68k; not yet in the pipeline |
 | [OPT.md](internals/OPT.md) | `fd-opt` | SSA construction, simplification rules, the rewrites that undo jump threading |
 | [STACK.md](internals/STACK.md) | `fd-analysis` | the stack frame: slots, promotion, the stack protector, premises P8 and P9 |
 | [INTERFACE.md](internals/INTERFACE.md) | `fd-analysis` | parameters, results, call arguments, summaries, return demand |

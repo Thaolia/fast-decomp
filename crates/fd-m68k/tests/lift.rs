@@ -1,0 +1,163 @@
+//! The lifter driver on hand-built graphs: what V1 (one instruction at a time) does not cover.
+
+use fd_core::{BlockEnd, EdgeKind, FuncGraph, FuncGraphBuilder, Va};
+use fd_ir::Function;
+use fd_m68k::{AMIGAOS, CodeSlice, ISA, LiftOptions, LiftScratch, lift};
+
+/// A loop whose entry is not its lowest block: `nop` at $1000, then `bra.s $1000` at $1002, with
+/// the function entered at $1002. The IR must start where the graph does.
+#[test]
+fn entry_is_the_graph_entry_not_the_lowest_block() {
+    let bytes = [0x4e, 0x71, 0x60, 0xfc];
+    let mut builder = FuncGraphBuilder::new();
+    builder.begin(Va(0x1002));
+    let nop = builder.block(Va(0x1000), Va(0x1002), BlockEnd::Fallthrough);
+    builder.edge(nop, EdgeKind::Fallthrough, Va(0x1002));
+    let bra = builder.block(Va(0x1002), Va(0x1004), BlockEnd::Jump);
+    builder.edge(bra, EdgeKind::Jump, Va(0x1000));
+    let mut graph = FuncGraph::new();
+    builder.finish(&mut graph).expect("a valid graph");
+
+    let mut func = Function::new(&ISA);
+    let mut scratch = LiftScratch::new();
+    let code = CodeSlice { base: Va(0x1000), bytes: &bytes };
+    lift(&graph, &code, &AMIGAOS, &LiftOptions::default(), &mut func, &mut scratch);
+    fd_ir::verify(&func).expect("the lifted IR verifies");
+
+    let first = func.first_inst(func.entry()).expect("the entry block has instructions");
+    assert_eq!(func.inst_va(first), Va(0x1002));
+}
+
+// ---- 68020 forms: V1 runs a 68000, so these are checked against values worked out by hand
+// from the PRM ----
+
+use fd_ir::{EventKind, HashOracle, Interp, Memory, RegId, RegState, Trace, TrapKind};
+
+const D0: RegId = RegId(0);
+const D1: RegId = RegId(1);
+const A0: RegId = RegId(8);
+const A6: RegId = RegId(14);
+const SP: RegId = RegId(15);
+const NF: RegId = RegId(17);
+const ZF: RegId = RegId(18);
+
+/// Lifts the one instruction `bytes` at $10000 (followed by `illegal`), runs it from `regs` over
+/// `mem`, and returns the registers, the memory, and how the run ended.
+fn run_one(bytes: &[u8], regs: &[(RegId, u32)], mem: &[(u32, u32)]) -> (RegState, Memory, EventKind) {
+    let pc = 0x10000u32;
+    let insn = fd_m68k::decode(bytes, pc).expect("the instruction decodes");
+    assert_eq!(usize::from(insn.len), bytes.len(), "the whole encoding is one instruction");
+    let end = pc + u32::from(insn.len);
+    let mut code = bytes.to_vec();
+    code.extend([0x4a, 0xfc]);
+    let mut builder = FuncGraphBuilder::new();
+    builder.begin(Va(u64::from(pc)));
+    let block = builder.block(Va(u64::from(pc)), Va(u64::from(end)), BlockEnd::Fallthrough);
+    builder.edge(block, EdgeKind::Fallthrough, Va(u64::from(end)));
+    builder.block(Va(u64::from(end)), Va(u64::from(end) + 2), BlockEnd::Trap);
+    let mut graph = FuncGraph::new();
+    builder.finish(&mut graph).expect("a valid graph");
+    let mut func = Function::new(&ISA);
+    let mut scratch = LiftScratch::new();
+    let code = CodeSlice { base: Va(u64::from(pc)), bytes: &code };
+    lift(&graph, &code, &AMIGAOS, &LiftOptions::default(), &mut func, &mut scratch);
+    fd_ir::verify(&func).expect("the lifted IR verifies");
+    assert!(scratch.unlifted().is_empty(), "lifted exactly: {:?}", scratch.unlifted());
+
+    let mut state = RegState::zeroed(&ISA);
+    for &(reg, value) in regs {
+        state.set_u64(reg, u64::from(value));
+    }
+    let mut memory = Memory::new(1);
+    for &(at, value) in mem {
+        memory.write(u64::from(at), &value.to_be_bytes());
+    }
+    let mut interp = Interp::new();
+    let mut trace = Trace::new();
+    interp.run(&func, &state, &mut memory, &mut HashOracle::new(1), 100, &mut trace);
+    let end_kind = *trace.end().expect("the run ended");
+    let mut out = RegState::zeroed(&ISA);
+    for (i, value) in interp.regs().iter().enumerate() {
+        out.set(RegId(i as u16), *value);
+    }
+    (out, memory, end_kind)
+}
+
+fn reg(state: &RegState, reg: RegId) -> u64 {
+    state.get(reg).low_u64()
+}
+
+fn long_at(memory: &mut Memory, at: u32) -> u32 {
+    let mut bytes = [0u8; 4];
+    memory.read(u64::from(at), &mut bytes);
+    u32::from_be_bytes(bytes)
+}
+
+/// `move.l (8,a0,d1.l*4),d0`: a brief extension word with a scale.
+#[test]
+fn scaled_index() {
+    let (out, _, end) =
+        run_one(&[0x20, 0x30, 0x1c, 0x08], &[(A0, 0x1000), (D1, 3)], &[(0x1000 + 8 + 12, 0xdead_beef)]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    assert_eq!(reg(&out, D0), 0xdead_beef);
+}
+
+/// `move.l ([4,a0,d1.l*2],8),d0`: memory indirect, preindexed: the pointer is read at
+/// a0 + 4 + d1 * 2, the operand at pointer + 8.
+#[test]
+fn memory_indirect_preindexed() {
+    let (out, _, _) = run_one(
+        &[0x20, 0x30, 0x1b, 0x22, 0x00, 0x04, 0x00, 0x08],
+        &[(A0, 0x1000), (D1, 2)],
+        &[(0x1008, 0x2000), (0x2008, 0x1122_3344)],
+    );
+    assert_eq!(reg(&out, D0), 0x1122_3344);
+}
+
+/// `move.l ([4,a0],d1.l*2,8),d0`: memory indirect, postindexed: the pointer is read at a0 + 4,
+/// the operand at pointer + d1 * 2 + 8.
+#[test]
+fn memory_indirect_postindexed() {
+    let (out, _, _) = run_one(
+        &[0x20, 0x30, 0x1b, 0x26, 0x00, 0x04, 0x00, 0x08],
+        &[(A0, 0x1000), (D1, 2)],
+        &[(0x1004, 0x3000), (0x300c, 0x5566_7788)],
+    );
+    assert_eq!(reg(&out, D0), 0x5566_7788);
+}
+
+/// `extb.l d0`: the low byte sign-extended to the long.
+#[test]
+fn extb() {
+    let (out, _, _) = run_one(&[0x49, 0xc0], &[(D0, 0x1234_5680)], &[]);
+    assert_eq!(reg(&out, D0), 0xffff_ff80);
+    assert_eq!((reg(&out, NF), reg(&out, ZF)), (1, 0));
+}
+
+/// `link.l a6,#-$10000`: a long displacement.
+#[test]
+fn link_long() {
+    let (out, mut memory, _) =
+        run_one(&[0x48, 0x0e, 0xff, 0xff, 0x00, 0x00], &[(A6, 0xaaaa), (SP, 0x8000)], &[]);
+    assert_eq!(reg(&out, A6), 0x7ffc);
+    assert_eq!(reg(&out, SP), 0xffff_7ffc);
+    assert_eq!(long_at(&mut memory, 0x7ffc), 0xaaaa);
+}
+
+/// `chk.l d1,d0`: traps below zero and above the bound, as signed longs.
+#[test]
+fn chk_long() {
+    let (_, _, end) = run_one(&[0x41, 0x01], &[(D0, 0x8000_0000), (D1, 10)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::BoundRange));
+    let (_, _, end) = run_one(&[0x41, 0x01], &[(D0, 0x7fff_ffff), (D1, 0x7fff_ffff)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode), "in bounds: runs on to the next instruction");
+    let (_, _, end) = run_one(&[0x41, 0x01], &[(D0, 0x1_0000), (D1, 0xffff)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::BoundRange));
+}
+
+/// `tst.l a0`: an address register operand.
+#[test]
+fn tst_address_register() {
+    let (out, _, _) = run_one(&[0x4a, 0x88], &[(A0, 0)], &[]);
+    assert_eq!((reg(&out, NF), reg(&out, ZF)), (0, 1));
+}

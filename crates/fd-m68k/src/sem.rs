@@ -1,0 +1,1182 @@
+//! Instruction semantics: effective addresses, condition codes and every lifted operation, from
+//! the M68000 Family Programmer's Reference Manual. Operations without semantics become one
+//! `Unknown` effect bounded by what the instruction can touch (`unknown`).
+
+use fd_ir::{Inst, IntCC, MemEffect, RegId, SiteData, TrapKind, Ty, UndefReason, UnknownReason};
+
+use crate::insn::{Base, Cond, Ea, Indexed, Insn, Op, Operand, Size};
+use crate::lift::Lifter;
+use crate::regs::{self, CCR_SET, FPU_SET, GPR_SET, SYSTEM_SET, gpr};
+
+/// Where an operand lives once its effective address is resolved (and its postincrement or
+/// predecrement done).
+#[derive(Clone, Copy)]
+pub(crate) enum Loc {
+    /// A register, `0..16`.
+    Reg(u8),
+    /// Memory at the address.
+    Mem(Inst),
+    /// A constant of the operand's size.
+    Imm(Inst),
+}
+
+pub(crate) fn ty_of(size: Size) -> Ty {
+    match size {
+        Size::Byte => Ty::I8,
+        Size::Word => Ty::I16,
+        _ => Ty::I32,
+    }
+}
+
+const fn bits(size: Size) -> u32 {
+    match size {
+        Size::Byte => 8,
+        Size::Word => 16,
+        _ => 32,
+    }
+}
+
+impl Lifter<'_, '_, '_> {
+    // ---- registers and flags ----
+
+    pub(crate) fn get(&mut self, reg: RegId) -> Inst {
+        self.b.get_reg(reg)
+    }
+
+    pub(crate) fn set(&mut self, reg: RegId, value: Inst) {
+        self.b.set_reg(reg, value);
+    }
+
+    fn c(&mut self, ty: Ty, value: u64) -> Inst {
+        self.b.iconst(ty, value)
+    }
+
+    fn bool_const(&mut self, value: bool) -> Inst {
+        self.b.iconst(Ty::I1, u64::from(value))
+    }
+
+    /// Register `reg` (`0..16`) read at `size`: the low byte, word or the whole register.
+    fn reg_read(&mut self, reg: u8, size: Size) -> Inst {
+        let whole = self.get(gpr(reg));
+        match size {
+            Size::Byte | Size::Word => self.b.trunc(ty_of(size), whole),
+            _ => whole,
+        }
+    }
+
+    /// Writes `value` (of `size`) to data register `reg`: a byte or word write keeps the rest.
+    fn d_write(&mut self, reg: u8, size: Size, value: Inst) {
+        let value = match size {
+            Size::Byte | Size::Word => {
+                let old = self.get(gpr(reg));
+                self.b.insert(old, value, 0)
+            }
+            _ => value,
+        };
+        self.set(gpr(reg), value);
+    }
+
+    fn set_flag(&mut self, reg: RegId, value: Inst) {
+        self.set(reg, value);
+    }
+
+    fn set_flag_const(&mut self, reg: RegId, value: bool) {
+        let v = self.bool_const(value);
+        self.set(reg, v);
+    }
+
+    fn sign(&mut self, value: Inst) -> Inst {
+        let zero = self.zero_like(value);
+        self.b.icmp(IntCC::Slt, value, zero)
+    }
+
+    fn is_zero(&mut self, value: Inst) -> Inst {
+        let zero = self.zero_like(value);
+        self.b.icmp(IntCC::Eq, value, zero)
+    }
+
+    fn zero_like(&mut self, value: Inst) -> Inst {
+        let ty = self.b.ty(value);
+        self.c(ty, 0)
+    }
+
+    /// N and Z from `value`.
+    fn set_nz(&mut self, value: Inst) {
+        let n = self.sign(value);
+        let z = self.is_zero(value);
+        self.set_flag(regs::NF, n);
+        self.set_flag(regs::ZF, z);
+    }
+
+    /// N and Z from `value`, V and C cleared (moves and logic operations).
+    fn set_logic_flags(&mut self, value: Inst) {
+        self.set_nz(value);
+        self.set_flag_const(regs::VF, false);
+        self.set_flag_const(regs::CF, false);
+    }
+
+    fn undef_flag(&mut self) -> Inst {
+        self.b.undef(Ty::I1, UndefReason::Flag)
+    }
+
+    /// The condition code register as a word: `X N Z V C` in bits 4 to 0.
+    pub(crate) fn get_ccr(&mut self) -> Inst {
+        let mut word = self.c(Ty::I16, 0);
+        for (bit, reg) in [(4u32, regs::XF), (3, regs::NF), (2, regs::ZF), (1, regs::VF), (0, regs::CF)] {
+            let flag = self.get(reg);
+            let wide = self.b.zext(Ty::I16, flag);
+            let at = self.c(Ty::I16, u64::from(bit));
+            let shifted = self.b.shl(wide, at);
+            word = self.b.or(word, shifted);
+        }
+        word
+    }
+
+    /// Sets the condition codes from bits 4 to 0 of `value` (a byte or word).
+    pub(crate) fn set_ccr(&mut self, value: Inst) {
+        for (bit, reg) in [(4u32, regs::XF), (3, regs::NF), (2, regs::ZF), (1, regs::VF), (0, regs::CF)] {
+            let flag = self.b.extract(Ty::I1, value, bit);
+            self.set(reg, flag);
+        }
+    }
+
+    /// The value of condition `cond`.
+    pub(crate) fn cond(&mut self, cond: Cond) -> Inst {
+        let flag = |s: &mut Self, reg| s.get(reg);
+        match cond {
+            Cond::T => self.bool_const(true),
+            Cond::F => self.bool_const(false),
+            Cond::Hi | Cond::Ls => {
+                let c = flag(self, regs::CF);
+                let z = flag(self, regs::ZF);
+                let ls = self.b.or(c, z);
+                if cond == Cond::Ls { ls } else { self.b.not(ls) }
+            }
+            Cond::Cc | Cond::Cs => {
+                let c = flag(self, regs::CF);
+                if cond == Cond::Cs { c } else { self.b.not(c) }
+            }
+            Cond::Ne | Cond::Eq => {
+                let z = flag(self, regs::ZF);
+                if cond == Cond::Eq { z } else { self.b.not(z) }
+            }
+            Cond::Vc | Cond::Vs => {
+                let v = flag(self, regs::VF);
+                if cond == Cond::Vs { v } else { self.b.not(v) }
+            }
+            Cond::Pl | Cond::Mi => {
+                let n = flag(self, regs::NF);
+                if cond == Cond::Mi { n } else { self.b.not(n) }
+            }
+            Cond::Ge | Cond::Lt => {
+                let n = flag(self, regs::NF);
+                let v = flag(self, regs::VF);
+                let lt = self.b.xor(n, v);
+                if cond == Cond::Lt { lt } else { self.b.not(lt) }
+            }
+            Cond::Gt | Cond::Le => {
+                let n = flag(self, regs::NF);
+                let v = flag(self, regs::VF);
+                let z = flag(self, regs::ZF);
+                let lt = self.b.xor(n, v);
+                let le = self.b.or(z, lt);
+                if cond == Cond::Le { le } else { self.b.not(le) }
+            }
+        }
+    }
+
+    // ---- effective addresses ----
+
+    /// How far `(An)+` / `-(An)` move for an operand of `size`: a byte on the stack pointer
+    /// moves it by two, to keep it even.
+    fn step(reg: u8, size: Size) -> u32 {
+        match size {
+            Size::Byte if reg == 15 => 2,
+            s => s.bytes(),
+        }
+    }
+
+    /// The address an indexed mode designates.
+    fn indexed_addr(&mut self, x: Indexed) -> Inst {
+        let base = match x.base {
+            Base::A(r) => Some(self.get(gpr(r))),
+            Base::Pc(at) => Some(self.c32(at)),
+            Base::None | Base::ZPc => None,
+        };
+        let index = x.index.map(|ix| {
+            let reg = self.get(gpr(ix.reg));
+            let value = if ix.long {
+                reg
+            } else {
+                let low = self.b.trunc(Ty::I16, reg);
+                self.b.sext(Ty::I32, low)
+            };
+            match ix.scale {
+                1 => value,
+                s => {
+                    let shift = self.c32(s.trailing_zeros());
+                    self.b.shl(value, shift)
+                }
+            }
+        });
+        let disp = self.c32(x.disp as u32);
+        let mut addr = match base {
+            Some(base) => self.b.add(base, disp),
+            None => disp,
+        };
+        match x.mem {
+            None => {
+                if let Some(index) = index {
+                    addr = self.b.add(addr, index);
+                }
+                addr
+            }
+            Some(mem) => {
+                if !mem.post_index
+                    && let Some(index) = index
+                {
+                    addr = self.b.add(addr, index);
+                }
+                let mut pointer = self.b.load(Ty::I32, addr);
+                if mem.post_index
+                    && let Some(index) = index
+                {
+                    pointer = self.b.add(pointer, index);
+                }
+                let outer = self.c32(mem.outer as u32);
+                self.b.add(pointer, outer)
+            }
+        }
+    }
+
+    /// Resolves `ea` for an operand of `size`: computes its address and does its postincrement
+    /// or predecrement.
+    pub(crate) fn resolve(&mut self, ea: Ea, size: Size) -> Loc {
+        match ea {
+            Ea::D(r) | Ea::A(r) => Loc::Reg(r),
+            Ea::Ind(r) => Loc::Mem(self.get(gpr(r))),
+            Ea::PostInc(r) => {
+                let addr = self.get(gpr(r));
+                let step = self.c32(Self::step(r, size));
+                let next = self.b.add(addr, step);
+                self.set(gpr(r), next);
+                Loc::Mem(addr)
+            }
+            Ea::PreDec(r) => {
+                let old = self.get(gpr(r));
+                let step = self.c32(Self::step(r, size));
+                let addr = self.b.sub(old, step);
+                self.set(gpr(r), addr);
+                Loc::Mem(addr)
+            }
+            Ea::Disp(r, d) => {
+                let base = self.get(gpr(r));
+                let disp = self.c32(d as i32 as u32);
+                Loc::Mem(self.b.add(base, disp))
+            }
+            Ea::Indexed(x) => Loc::Mem(self.indexed_addr(x)),
+            Ea::AbsW(a) | Ea::AbsL(a) | Ea::PcDisp(a) => Loc::Mem(self.c32(a)),
+            Ea::Imm(imm) => {
+                let ty = ty_of(size);
+                let mask = if bits(size) >= 64 { u64::MAX } else { (1u64 << bits(size)) - 1 };
+                Loc::Imm(self.c(ty, imm.value as u64 & mask))
+            }
+        }
+    }
+
+    /// The address of a control-mode operand (`lea`, `pea`, `jmp`, `jsr`): no side effect.
+    pub(crate) fn address_of(&mut self, ea: Ea) -> Inst {
+        match self.resolve(ea, Size::Long) {
+            Loc::Mem(addr) => addr,
+            // Control modes are memory modes; the decoder allows nothing else here.
+            Loc::Reg(_) | Loc::Imm(_) => self.b.undef(Ty::I32, UndefReason::Other),
+        }
+    }
+
+    pub(crate) fn read(&mut self, loc: Loc, size: Size) -> Inst {
+        match loc {
+            Loc::Reg(r) => self.reg_read(r, size),
+            Loc::Mem(addr) => self.b.load(ty_of(size), addr),
+            Loc::Imm(v) => v,
+        }
+    }
+
+    /// Writes an operand of `size`. An address register takes the whole long (its writers
+    /// extend first).
+    pub(crate) fn write(&mut self, loc: Loc, size: Size, value: Inst) {
+        match loc {
+            Loc::Reg(r) if r < 8 => self.d_write(r, size, value),
+            Loc::Reg(r) => self.set(gpr(r), value),
+            Loc::Mem(addr) => {
+                self.b.store(addr, value);
+            }
+            Loc::Imm(_) => {}
+        }
+    }
+
+    fn ea_of(op: Operand) -> Option<Ea> {
+        match op {
+            Operand::Ea(ea) => Some(ea),
+            _ => None,
+        }
+    }
+
+    // ---- control flow ----
+
+    /// The destination of `jmp`/`jsr`/`bra`/`bsr`: a constant or the computed address.
+    pub(crate) fn jump_target(&mut self) -> Inst {
+        let insn = self.cur();
+        match insn.ops[0] {
+            Operand::Target(t) => self.c32(t),
+            Operand::Ea(ea) => self.address_of(ea),
+            _ => self.b.undef(Ty::I32, UndefReason::Other),
+        }
+    }
+
+    /// The condition under which a conditional jump is taken; for `dbcc` also its counter
+    /// update.
+    pub(crate) fn branch_condition(&mut self) -> Inst {
+        let insn = self.cur();
+        match insn.op {
+            Op::Bcc => self.cond(insn.cond),
+            Op::Dbcc => {
+                // Not taken when the condition holds; otherwise the low word of Dn counts down
+                // and the jump is taken unless it reached -1.
+                let Operand::Ea(Ea::D(r)) = insn.ops[0] else { return self.bool_const(false) };
+                let holds = self.cond(insn.cond);
+                let old = self.get(gpr(r));
+                let count = self.b.trunc(Ty::I16, old);
+                let one = self.c(Ty::I16, 1);
+                let next = self.b.sub(count, one);
+                let updated = self.b.insert(old, next, 0);
+                let value = self.b.select(holds, old, updated);
+                self.set(gpr(r), value);
+                let minus_one = self.c(Ty::I16, 0xffff);
+                let more = self.b.icmp(IntCC::Ne, next, minus_one);
+                let fails = self.b.not(holds);
+                self.b.and(fails, more)
+            }
+            // FPU conditions depend on FPSR, which nothing lifted computes: the instruction is
+            // an unknown effect (counted as unlifted; it writes the counter of `fdbcc`), its
+            // direction undefined.
+            _ => {
+                self.unknown(insn);
+                self.b.undef(Ty::I1, UndefReason::Other)
+            }
+        }
+    }
+
+    // ---- the lifted operations ----
+
+    /// Lifts the current instruction as an ordinary effect: exact semantics, or a bounded
+    /// `Unknown`.
+    pub(crate) fn lift_plain(&mut self) {
+        let insn = self.cur();
+        if !self.exact(insn) {
+            self.unknown(insn);
+        }
+    }
+
+    /// The exact semantics of `insn`; false (before emitting anything) when it has none.
+    fn exact(&mut self, i: Insn) -> bool {
+        let [a, b, _, _] = i.ops;
+        let size = i.size;
+        match i.op {
+            Op::Nop => {}
+            Op::Move | Op::Movea | Op::Moveq => match (a, b) {
+                (Operand::Ccr, Operand::Ea(dst)) => {
+                    let ccr = self.get_ccr();
+                    let loc = self.resolve(dst, Size::Word);
+                    self.write(loc, Size::Word, ccr);
+                }
+                (Operand::Ea(src), Operand::Ccr) => {
+                    let loc = self.resolve(src, Size::Word);
+                    let v = self.read(loc, Size::Word);
+                    self.set_ccr(v);
+                }
+                (Operand::Sr, Operand::Ea(dst)) => {
+                    // move from SR is not privileged on the 68000.
+                    let sys = self.get(regs::SR_SYS);
+                    let high = self.b.zext(Ty::I16, sys);
+                    let eight = self.c(Ty::I16, 8);
+                    let high = self.b.shl(high, eight);
+                    let ccr = self.get_ccr();
+                    let sr = self.b.or(high, ccr);
+                    let loc = self.resolve(dst, Size::Word);
+                    self.write(loc, Size::Word, sr);
+                }
+                (Operand::Quick(q), Operand::Ea(Ea::D(r))) => {
+                    let v = self.c32(q as u32);
+                    self.set(gpr(r), v);
+                    self.set_logic_flags(v);
+                }
+                (Operand::Ea(src), Operand::Ea(dst)) => {
+                    let sloc = self.resolve(src, size);
+                    let v = self.read(sloc, size);
+                    if i.op == Op::Movea {
+                        let wide = self.widen(v);
+                        let dloc = self.resolve(dst, Size::Long);
+                        self.write(dloc, Size::Long, wide);
+                    } else {
+                        let dloc = self.resolve(dst, size);
+                        self.write(dloc, size, v);
+                        self.set_logic_flags(v);
+                    }
+                }
+                _ => return false,
+            },
+            Op::Lea => {
+                let (Some(src), Operand::Ea(Ea::A(r))) = (Self::ea_of(a), b) else { return false };
+                let addr = self.address_of(src);
+                self.set(gpr(r), addr);
+            }
+            Op::Pea => {
+                let Some(src) = Self::ea_of(a) else { return false };
+                let addr = self.address_of(src);
+                self.push(addr);
+            }
+            Op::Clr => {
+                let Some(dst) = Self::ea_of(a) else { return false };
+                let loc = self.resolve(dst, size);
+                let zero = self.c(ty_of(size), 0);
+                self.write(loc, size, zero);
+                self.set_logic_flags(zero);
+            }
+            Op::Tst => {
+                let Some(src) = Self::ea_of(a) else { return false };
+                let loc = self.resolve(src, size);
+                let v = self.read(loc, size);
+                self.set_logic_flags(v);
+            }
+            Op::Tas => {
+                let Some(dst) = Self::ea_of(a) else { return false };
+                let loc = self.resolve(dst, Size::Byte);
+                let v = self.read(loc, Size::Byte);
+                self.set_logic_flags(v);
+                let high = self.c(Ty::I8, 0x80);
+                let set = self.b.or(v, high);
+                self.write(loc, Size::Byte, set);
+            }
+            Op::Not => {
+                let Some(dst) = Self::ea_of(a) else { return false };
+                let loc = self.resolve(dst, size);
+                let v = self.read(loc, size);
+                let r = self.b.not(v);
+                self.write(loc, size, r);
+                self.set_logic_flags(r);
+            }
+            Op::Neg | Op::Negx => {
+                let Some(dst) = Self::ea_of(a) else { return false };
+                let loc = self.resolve(dst, size);
+                let v = self.read(loc, size);
+                let zero = self.c(ty_of(size), 0);
+                let x = if i.op == Op::Negx { self.get(regs::XF) } else { self.bool_const(false) };
+                self.sub_with(loc, size, zero, v, x, i.op == Op::Negx, true);
+            }
+            Op::Ext | Op::Extb => {
+                let Operand::Ea(Ea::D(r)) = a else { return false };
+                let reg = self.get(gpr(r));
+                let (from, to) = match (i.op, size) {
+                    (Op::Extb, _) => (Ty::I8, Size::Long),
+                    (_, Size::Word) => (Ty::I8, Size::Word),
+                    _ => (Ty::I16, Size::Long),
+                };
+                let low = self.b.trunc(from, reg);
+                let r_value = self.b.sext(ty_of(to), low);
+                self.d_write(r, to, r_value);
+                self.set_logic_flags(r_value);
+            }
+            Op::Swap => {
+                let Operand::Ea(Ea::D(r)) = a else { return false };
+                let v = self.get(gpr(r));
+                let sixteen = self.c32(16);
+                let r_value = self.b.rol(v, sixteen);
+                self.set(gpr(r), r_value);
+                self.set_logic_flags(r_value);
+            }
+            Op::Exg => {
+                let (Operand::Ea(x), Operand::Ea(y)) = (a, b) else { return false };
+                let (rx, ry) = (reg_of(x), reg_of(y));
+                let vx = self.get(gpr(rx));
+                let vy = self.get(gpr(ry));
+                self.set(gpr(rx), vy);
+                self.set(gpr(ry), vx);
+            }
+            Op::Link => {
+                let (Operand::Ea(Ea::A(r)), Operand::Quick(d)) = (a, b) else { return false };
+                // SP - 4 -> SP, then An -> (SP): `link a7` stores the decremented SP.
+                let sp = self.get(regs::SP);
+                let four = self.c32(4);
+                let sp = self.b.sub(sp, four);
+                self.set(regs::SP, sp);
+                let value = self.get(gpr(r));
+                self.b.store(sp, value);
+                self.set(gpr(r), sp);
+                let disp = self.c32(d as u32);
+                let sp = self.b.add(sp, disp);
+                self.set(regs::SP, sp);
+            }
+            Op::Unlk => {
+                let Operand::Ea(Ea::A(r)) = a else { return false };
+                let frame = self.get(gpr(r));
+                let saved = self.b.load(Ty::I32, frame);
+                let four = self.c32(4);
+                let sp = self.b.add(frame, four);
+                self.set(regs::SP, sp);
+                self.set(gpr(r), saved);
+            }
+            Op::Add | Op::Addi | Op::Addq | Op::Addx => {
+                let Some(dst) = Self::ea_of(b) else { return false };
+                let Some(src) = self.source(a, size) else { return false };
+                if let Ea::A(r) = dst {
+                    // addq to an address register: the whole register, no flags.
+                    let reg = self.get(gpr(r));
+                    let wide = self.widen(src);
+                    let sum = self.b.add(reg, wide);
+                    self.set(gpr(r), sum);
+                } else {
+                    let loc = self.resolve(dst, size);
+                    let d = self.read(loc, size);
+                    let x = if i.op == Op::Addx { self.get(regs::XF) } else { self.bool_const(false) };
+                    self.add_with(loc, size, d, src, x, i.op == Op::Addx);
+                }
+            }
+            Op::Sub | Op::Subi | Op::Subq | Op::Subx => {
+                let Some(dst) = Self::ea_of(b) else { return false };
+                let Some(src) = self.source(a, size) else { return false };
+                if let Ea::A(r) = dst {
+                    let reg = self.get(gpr(r));
+                    let wide = self.widen(src);
+                    let diff = self.b.sub(reg, wide);
+                    self.set(gpr(r), diff);
+                } else {
+                    let loc = self.resolve(dst, size);
+                    let d = self.read(loc, size);
+                    let x = if i.op == Op::Subx { self.get(regs::XF) } else { self.bool_const(false) };
+                    self.sub_with(loc, size, d, src, x, i.op == Op::Subx, true);
+                }
+            }
+            Op::Adda | Op::Suba | Op::Cmpa => {
+                let (Some(src), Operand::Ea(Ea::A(r))) = (Self::ea_of(a), b) else { return false };
+                let loc = self.resolve(src, size);
+                let v = self.read(loc, size);
+                let wide = self.widen(v);
+                let reg = self.get(gpr(r));
+                match i.op {
+                    Op::Adda => {
+                        let r_value = self.b.add(reg, wide);
+                        self.set(gpr(r), r_value);
+                    }
+                    Op::Suba => {
+                        let r_value = self.b.sub(reg, wide);
+                        self.set(gpr(r), r_value);
+                    }
+                    _ => self.compare(reg, wide),
+                }
+            }
+            Op::Cmp | Op::Cmpi | Op::Cmpm => {
+                let (Some(src), Some(dst)) = (Self::ea_of(a), Self::ea_of(b)) else { return false };
+                let sloc = self.resolve(src, size);
+                let s = self.read(sloc, size);
+                let dloc = self.resolve(dst, size);
+                let d = self.read(dloc, size);
+                self.compare(d, s);
+            }
+            Op::And | Op::Andi | Op::Or | Op::Ori | Op::Eor | Op::Eori => {
+                let combine = |l: &mut Self, x: Inst, y: Inst| match i.op {
+                    Op::And | Op::Andi => l.b.and(x, y),
+                    Op::Or | Op::Ori => l.b.or(x, y),
+                    _ => l.b.xor(x, y),
+                };
+                match b {
+                    Operand::Ccr => {
+                        let Some(src) = Self::ea_of(a) else { return false };
+                        let loc = self.resolve(src, Size::Byte);
+                        let v = self.read(loc, Size::Byte);
+                        let ccr = self.get_ccr();
+                        let ccr = self.b.trunc(Ty::I8, ccr);
+                        let r_value = combine(self, ccr, v);
+                        self.set_ccr(r_value);
+                    }
+                    Operand::Sr => return false,
+                    Operand::Ea(dst) => {
+                        let Some(src) = Self::ea_of(a) else { return false };
+                        let sloc = self.resolve(src, size);
+                        let s = self.read(sloc, size);
+                        let dloc = self.resolve(dst, size);
+                        let d = self.read(dloc, size);
+                        let r_value = combine(self, d, s);
+                        self.write(dloc, size, r_value);
+                        self.set_logic_flags(r_value);
+                    }
+                    _ => return false,
+                }
+            }
+            Op::Mulu | Op::Muls if size == Size::Word => {
+                let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
+                let loc = self.resolve(src, Size::Word);
+                let s = self.read(loc, Size::Word);
+                let reg = self.get(gpr(r));
+                let d = self.b.trunc(Ty::I16, reg);
+                let (s, d) = if i.op == Op::Muls {
+                    (self.b.sext(Ty::I32, s), self.b.sext(Ty::I32, d))
+                } else {
+                    (self.b.zext(Ty::I32, s), self.b.zext(Ty::I32, d))
+                };
+                let p = self.b.mul(s, d);
+                self.set(gpr(r), p);
+                self.set_logic_flags(p);
+            }
+            Op::Divu | Op::Divs if size == Size::Word => {
+                let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
+                self.divide_word(src, r, i.op == Op::Divs);
+            }
+            Op::Asl | Op::Asr | Op::Lsl | Op::Lsr | Op::Rol | Op::Ror | Op::Roxl | Op::Roxr => {
+                return self.shift(i);
+            }
+            Op::Btst | Op::Bchg | Op::Bclr | Op::Bset => {
+                let Some(dst) = Self::ea_of(b) else { return false };
+                let number = match a {
+                    Operand::Quick(n) => self.c32(n as u32),
+                    Operand::Ea(Ea::D(r)) => self.get(gpr(r)),
+                    _ => return false,
+                };
+                let (size, ty) =
+                    if matches!(dst, Ea::D(_)) { (Size::Long, Ty::I32) } else { (Size::Byte, Ty::I8) };
+                let modulo = self.c32(bits(size) - 1);
+                let n = self.b.and(number, modulo);
+                let n = self.b.zext_or_trunc(ty, n);
+                let loc = self.resolve(dst, size);
+                let v = self.read(loc, size);
+                let one = self.c(ty, 1);
+                let mask = self.b.shl(one, n);
+                let tested = self.b.and(v, mask);
+                let z = self.is_zero(tested);
+                self.set_flag(regs::ZF, z);
+                let r_value = match i.op {
+                    Op::Bchg => Some(self.b.xor(v, mask)),
+                    Op::Bclr => {
+                        let inv = self.b.not(mask);
+                        Some(self.b.and(v, inv))
+                    }
+                    Op::Bset => Some(self.b.or(v, mask)),
+                    _ => None,
+                };
+                if let Some(r_value) = r_value {
+                    self.write(loc, size, r_value);
+                }
+            }
+            Op::Scc => {
+                let Some(dst) = Self::ea_of(a) else { return false };
+                let holds = self.cond(i.cond);
+                let ones = self.c(Ty::I8, 0xff);
+                let zero = self.c(Ty::I8, 0);
+                let v = self.b.select(holds, ones, zero);
+                let loc = self.resolve(dst, Size::Byte);
+                self.write(loc, Size::Byte, v);
+            }
+            Op::Movem => return self.movem(i),
+            Op::Movep => return self.movep(i),
+            Op::Chk => {
+                let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
+                let loc = self.resolve(src, size);
+                let bound = self.read(loc, size);
+                let d = self.reg_read(r, size);
+                let zero = self.c(ty_of(size), 0);
+                let below = self.b.icmp(IntCC::Slt, d, zero);
+                let above = self.b.icmp(IntCC::Sgt, d, bound);
+                let out = self.b.or(below, above);
+                // N tells which bound failed (undefined when none did); Z, V and C are undefined.
+                let undef_n = self.undef_flag();
+                let n = self.b.select(out, below, undef_n);
+                self.set_flag(regs::NF, n);
+                for reg in [regs::ZF, regs::VF, regs::CF] {
+                    let u = self.undef_flag();
+                    self.set_flag(reg, u);
+                }
+                self.b.trap_if(out, TrapKind::BoundRange);
+            }
+            Op::Trapv => {
+                let v = self.get(regs::VF);
+                self.b.trap_if(v, TrapKind::Overflow);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The source of an arithmetic operation: an effective address read at `size`, or quick data
+    /// (as a constant of `size`).
+    fn source(&mut self, op: Operand, size: Size) -> Option<Inst> {
+        match op {
+            Operand::Quick(q) => Some(self.c(ty_of(size), q as u32 as u64 & mask_of(size))),
+            Operand::Ea(ea) => {
+                let loc = self.resolve(ea, size);
+                Some(self.read(loc, size))
+            }
+            _ => None,
+        }
+    }
+
+    /// A word sign-extended to a long, the way address registers take word operands; a long as
+    /// it is.
+    fn widen(&mut self, value: Inst) -> Inst {
+        if self.b.ty(value) == Ty::I32 { value } else { self.b.sext(Ty::I32, value) }
+    }
+
+    fn push(&mut self, value: Inst) {
+        let sp = self.get(regs::SP);
+        let four = self.c32(4);
+        let sp = self.b.sub(sp, four);
+        self.set(regs::SP, sp);
+        self.b.store(sp, value);
+    }
+
+    /// `d + s + x` into `loc`, with the flags of `add`/`addx` (`extended`: Z is only cleared).
+    fn add_with(&mut self, loc: Loc, size: Size, d: Inst, s: Inst, x: Inst, extended: bool) {
+        let ty = ty_of(size);
+        let xs = self.b.zext(ty, x);
+        let sum = self.b.add(d, s);
+        let r_value = self.b.add(sum, xs);
+        let carry = self.b.add_carry(d, s, x);
+        let overflow = self.b.add_overflow(d, s, x);
+        self.write(loc, size, r_value);
+        self.arith_flags(r_value, carry, overflow, extended, true);
+    }
+
+    /// `d - s - x` into `loc` (when `store`), with the flags of `sub`/`subx`/`neg`/`negx`.
+    #[allow(clippy::too_many_arguments)]
+    fn sub_with(&mut self, loc: Loc, size: Size, d: Inst, s: Inst, x: Inst, extended: bool, store: bool) {
+        let ty = ty_of(size);
+        let xs = self.b.zext(ty, x);
+        let diff = self.b.sub(d, s);
+        let r_value = self.b.sub(diff, xs);
+        let borrow = self.b.sub_borrow(d, s, x);
+        let overflow = self.b.sub_overflow(d, s, x);
+        if store {
+            self.write(loc, size, r_value);
+        }
+        self.arith_flags(r_value, borrow, overflow, extended, true);
+    }
+
+    /// N, Z, V, C (and X when `set_x`) of an addition or subtraction. With `extended`, Z is
+    /// cleared by a nonzero result and otherwise unchanged.
+    fn arith_flags(&mut self, r_value: Inst, carry: Inst, overflow: Inst, extended: bool, set_x: bool) {
+        let n = self.sign(r_value);
+        self.set_flag(regs::NF, n);
+        let zero = self.is_zero(r_value);
+        let z = if extended {
+            let old = self.get(regs::ZF);
+            self.b.and(old, zero)
+        } else {
+            zero
+        };
+        self.set_flag(regs::ZF, z);
+        self.set_flag(regs::VF, overflow);
+        self.set_flag(regs::CF, carry);
+        if set_x {
+            self.set_flag(regs::XF, carry);
+        }
+    }
+
+    /// The flags of `cmp d, s` (`d - s`); X is not changed.
+    fn compare(&mut self, d: Inst, s: Inst) {
+        let no = self.bool_const(false);
+        let r_value = self.b.sub(d, s);
+        let borrow = self.b.sub_borrow(d, s, no);
+        let overflow = self.b.sub_overflow(d, s, no);
+        self.arith_flags(r_value, borrow, overflow, false, false);
+    }
+
+    /// `divu.w`/`divs.w <ea>, Dn`: 32 by 16 bits; traps on a zero divisor; on overflow sets V
+    /// and leaves Dn alone (N and Z undefined).
+    fn divide_word(&mut self, src: Ea, r: u8, signed: bool) {
+        let loc = self.resolve(src, Size::Word);
+        let s = self.read(loc, Size::Word);
+        let zero16 = self.c(Ty::I16, 0);
+        let by_zero = self.b.icmp(IntCC::Eq, s, zero16);
+        // The condition codes on a zero divisor: C cleared, the rest undefined.
+        self.set_flag_const(regs::CF, false);
+        for reg in [regs::NF, regs::ZF, regs::VF] {
+            let u = self.undef_flag();
+            self.set_flag(reg, u);
+        }
+        self.b.trap_if(by_zero, TrapKind::DivideError);
+        let old = self.get(gpr(r));
+        // In 64 bits, so that the signed division of -2^31 by -1 does not trap in the IR.
+        let (dividend, divisor) = if signed {
+            (self.b.sext(Ty::I64, old), self.b.sext(Ty::I64, s))
+        } else {
+            (self.b.zext(Ty::I64, old), self.b.zext(Ty::I64, s))
+        };
+        let (q, rem) = if signed {
+            (self.b.sdiv(dividend, divisor), self.b.srem(dividend, divisor))
+        } else {
+            (self.b.udiv(dividend, divisor), self.b.urem(dividend, divisor))
+        };
+        let q16 = self.b.trunc(Ty::I16, q);
+        let back = if signed { self.b.sext(Ty::I64, q16) } else { self.b.zext(Ty::I64, q16) };
+        let overflow = self.b.icmp(IntCC::Ne, back, q);
+        let r16 = self.b.trunc(Ty::I16, rem);
+        let packed = self.b.concat(r16, q16);
+        let value = self.b.select(overflow, old, packed);
+        self.set(gpr(r), value);
+        let n = self.sign(q16);
+        let z = self.is_zero(q16);
+        let un = self.undef_flag();
+        let uz = self.undef_flag();
+        let n = self.b.select(overflow, un, n);
+        let z = self.b.select(overflow, uz, z);
+        self.set_flag(regs::NF, n);
+        self.set_flag(regs::ZF, z);
+        self.set_flag(regs::VF, overflow);
+        self.set_flag_const(regs::CF, false);
+    }
+
+    /// Shifts and rotates of a data register (by a constant or by a register modulo 64) and of a
+    /// memory word (by one).
+    fn shift(&mut self, i: Insn) -> bool {
+        let (count, loc, size) = match (i.ops[0], i.ops[1]) {
+            (Operand::Quick(n), Operand::Ea(Ea::D(r))) => (self.c(Ty::I64, n as u64), Loc::Reg(r), i.size),
+            (Operand::Ea(Ea::D(c)), Operand::Ea(Ea::D(r))) => {
+                let v = self.get(gpr(c));
+                let sixty_three = self.c32(63);
+                let n = self.b.and(v, sixty_three);
+                (self.b.zext(Ty::I64, n), Loc::Reg(r), i.size)
+            }
+            (Operand::Ea(ea), Operand::None) => {
+                let loc = self.resolve(ea, Size::Word);
+                (self.c(Ty::I64, 1), loc, Size::Word)
+            }
+            _ => return false,
+        };
+        let w = u64::from(bits(size));
+        let v = self.read(loc, size);
+        let v64 = self.b.zext(Ty::I64, v);
+        let x_old = self.get(regs::XF);
+        let zero64 = self.c(Ty::I64, 0);
+        let count_zero = self.b.icmp(IntCC::Eq, count, zero64);
+        let one64 = self.c(Ty::I64, 1);
+        let wc = self.c(Ty::I64, w);
+        let bit = |l: &mut Self, value: Inst, at: Inst| {
+            let shifted = l.b.lshr(value, at);
+            l.b.trunc(Ty::I1, shifted)
+        };
+        let (result, carry, overflow) = match i.op {
+            Op::Lsl | Op::Asl => {
+                let shifted = self.b.shl(v64, count);
+                let result = self.b.trunc(ty_of(size), shifted);
+                // The last bit out: bit w - count of the operand, none beyond w.
+                let pos = self.b.sub(wc, count);
+                let in_range = self.b.icmp(IntCC::Ule, count, wc);
+                let out_bit = bit(self, v64, pos);
+                let f = self.bool_const(false);
+                let carry = self.b.select(in_range, out_bit, f);
+                let overflow = if i.op == Op::Asl {
+                    // V: the sign changed at some point, that is the top count + 1 bits of the
+                    // operand are not all equal: shifting the result back does not give the
+                    // operand. Beyond w bits every operand but zero changes sign.
+                    let back = self.b.ashr(result, count);
+                    let changed = self.b.icmp(IntCC::Ne, back, v);
+                    let big = self.b.icmp(IntCC::Uge, count, wc);
+                    let nonzero = self.b.icmp(IntCC::Ne, v64, zero64);
+                    self.b.select(big, nonzero, changed)
+                } else {
+                    self.bool_const(false)
+                };
+                (result, carry, overflow)
+            }
+            Op::Lsr | Op::Asr => {
+                let arith = i.op == Op::Asr;
+                let base = if arith { self.b.sext(Ty::I64, v) } else { v64 };
+                // Counts are below 64, so the sign-extended operand shifts like the w-bit one.
+                let shifted = if arith { self.b.ashr(base, count) } else { self.b.lshr(base, count) };
+                let result = self.b.trunc(ty_of(size), shifted);
+                // The last bit out: bit count - 1 (of the sign-extended operand for asr).
+                let pos = self.b.sub(count, one64);
+                let out_bit = bit(self, base, pos);
+                let carry = if arith {
+                    out_bit
+                } else {
+                    let in_range = self.b.icmp(IntCC::Ule, count, wc);
+                    let f = self.bool_const(false);
+                    self.b.select(in_range, out_bit, f)
+                };
+                let f = self.bool_const(false);
+                (result, carry, f)
+            }
+            Op::Rol | Op::Ror => {
+                let ty = ty_of(size);
+                let wm = self.c(Ty::I64, w - 1);
+                let k = self.b.and(count, wm);
+                let k = self.b.trunc(ty, k);
+                let result = if i.op == Op::Rol { self.b.rol(v, k) } else { self.b.ror(v, k) };
+                // C: the last bit rotated, bit 0 of the result for rol, the sign for ror.
+                let carry = if i.op == Op::Rol { self.b.trunc(Ty::I1, result) } else { self.sign(result) };
+                let f = self.bool_const(false);
+                (result, carry, f)
+            }
+            _ => {
+                // roxl/roxr: rotate the w+1 bits X:operand by count modulo w+1.
+                let ext = self.b.zext(Ty::I64, x_old);
+                let xw = self.b.shl(ext, wc);
+                let wide = self.b.or(xw, v64);
+                let w1 = self.c(Ty::I64, w + 1);
+                let k = self.b.urem(count, w1);
+                let rest = self.b.sub(w1, k);
+                let (a, b) = if i.op == Op::Roxl {
+                    (self.b.shl(wide, k), self.b.lshr(wide, rest))
+                } else {
+                    (self.b.lshr(wide, k), self.b.shl(wide, rest))
+                };
+                let rotated = self.b.or(a, b);
+                let result = self.b.trunc(ty_of(size), rotated);
+                let x_new = bit(self, rotated, wc);
+                let k_zero = self.b.icmp(IntCC::Eq, k, zero64);
+                // A count that is a multiple of w+1 leaves the operand and X as they are.
+                let result = self.b.select(k_zero, v, result);
+                let x_new = self.b.select(k_zero, x_old, x_new);
+                let f = self.bool_const(false);
+                (result, x_new, f)
+            }
+        };
+        self.write(loc, size, result);
+        self.set_nz(result);
+        self.set_flag(regs::VF, overflow);
+        match i.op {
+            Op::Rol | Op::Ror => {
+                let f = self.bool_const(false);
+                let c = self.b.select(count_zero, f, carry);
+                self.set_flag(regs::CF, c);
+            }
+            Op::Roxl | Op::Roxr => {
+                // C is the new X; X is unchanged by a zero count.
+                let c = self.b.select(count_zero, x_old, carry);
+                self.set_flag(regs::CF, c);
+                self.set_flag(regs::XF, c);
+            }
+            _ => {
+                let f = self.bool_const(false);
+                let c = self.b.select(count_zero, f, carry);
+                self.set_flag(regs::CF, c);
+                let x = self.b.select(count_zero, x_old, carry);
+                self.set_flag(regs::XF, x);
+            }
+        }
+        true
+    }
+
+    /// `movem`: registers to memory (predecrement: from the last register down) and memory to
+    /// registers (a word sign-extended into the whole register).
+    fn movem(&mut self, i: Insn) -> bool {
+        let size = i.size;
+        let step = size.bytes();
+        let ty = ty_of(size);
+        match (i.ops[0], i.ops[1]) {
+            (Operand::RegList(list), Operand::Ea(Ea::PreDec(an))) => {
+                let start = self.get(gpr(an));
+                let mut addr = start;
+                for reg in (0..16u8).rev().filter(|r| list & (1 << r) != 0) {
+                    let s = self.c32(step);
+                    addr = self.b.sub(addr, s);
+                    // The 68000 stores the address register of the mode with its initial value.
+                    let v = if reg == an { start } else { self.get(gpr(reg)) };
+                    let v = if size == Size::Word { self.b.trunc(Ty::I16, v) } else { v };
+                    self.b.store(addr, v);
+                }
+                self.set(gpr(an), addr);
+            }
+            (Operand::RegList(list), Operand::Ea(dst)) => {
+                let mut addr = self.address_of(dst);
+                for reg in (0..16u8).filter(|r| list & (1 << r) != 0) {
+                    let v = self.get(gpr(reg));
+                    let v = if size == Size::Word { self.b.trunc(Ty::I16, v) } else { v };
+                    self.b.store(addr, v);
+                    let s = self.c32(step);
+                    addr = self.b.add(addr, s);
+                }
+            }
+            (Operand::Ea(src), Operand::RegList(list)) => {
+                let post = match src {
+                    Ea::PostInc(an) => Some(an),
+                    _ => None,
+                };
+                let mut addr = match post {
+                    Some(an) => self.get(gpr(an)),
+                    None => self.address_of(src),
+                };
+                let mut loaded = Vec::new();
+                for reg in (0..16u8).filter(|r| list & (1 << r) != 0) {
+                    let v = self.b.load(ty, addr);
+                    let v = if size == Size::Word { self.b.sext(Ty::I32, v) } else { v };
+                    loaded.push((reg, v));
+                    let s = self.c32(step);
+                    addr = self.b.add(addr, s);
+                }
+                for (reg, v) in loaded {
+                    self.set(gpr(reg), v);
+                }
+                // The address register of (An)+ ends past the last value, even when it is in
+                // the list.
+                if let Some(an) = post {
+                    self.set(gpr(an), addr);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `movep`: the bytes of a data register to or from every other byte of memory, high byte
+    /// first.
+    fn movep(&mut self, i: Insn) -> bool {
+        let count = if i.size == Size::Long { 4u32 } else { 2 };
+        match (i.ops[0], i.ops[1]) {
+            (Operand::Ea(Ea::Disp(an, d)), Operand::Ea(Ea::D(r))) => {
+                let base = self.get(gpr(an));
+                let disp = self.c32(d as i32 as u32);
+                let start = self.b.add(base, disp);
+                let mut value = self.c(if count == 4 { Ty::I32 } else { Ty::I16 }, 0);
+                for k in 0..count {
+                    let off = self.c32(2 * k);
+                    let addr = self.b.add(start, off);
+                    let byte = self.b.load(Ty::I8, addr);
+                    value = self.b.insert(value, byte, 8 * (count - 1 - k));
+                }
+                let size = if count == 4 { Size::Long } else { Size::Word };
+                self.d_write(r, size, value);
+            }
+            (Operand::Ea(Ea::D(r)), Operand::Ea(Ea::Disp(an, d))) => {
+                let base = self.get(gpr(an));
+                let disp = self.c32(d as i32 as u32);
+                let start = self.b.add(base, disp);
+                let value = self.get(gpr(r));
+                for k in 0..count {
+                    let off = self.c32(2 * k);
+                    let addr = self.b.add(start, off);
+                    let byte = self.b.extract(Ty::I8, value, 8 * (count - 1 - k));
+                    self.b.store(addr, byte);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ---- unknown effects ----
+
+    /// One `Unknown` effect for `insn`, bounded by what it can touch: every register it names,
+    /// the condition codes, the stack pointer for the operations that use the stack, the
+    /// system state for supervisor operations, the FPU state for FPU operations.
+    pub(crate) fn unknown(&mut self, insn: Insn) {
+        let name = crate::fmt::op_name(insn.op);
+        self.scratch.count_unlifted(name);
+        let mut writes = CCR_SET;
+        let mut memory = false;
+        for op in insn.ops {
+            match op {
+                Operand::Ea(ea) => match ea {
+                    Ea::D(r) | Ea::A(r) => {
+                        writes.insert(gpr(r));
+                    }
+                    Ea::PostInc(r) | Ea::PreDec(r) => {
+                        writes.insert(gpr(r));
+                        memory = true;
+                    }
+                    Ea::Imm(_) => {}
+                    _ => memory = true,
+                },
+                Operand::Pair(x, y) => {
+                    writes.insert(gpr(x));
+                    writes.insert(gpr(y));
+                }
+                Operand::IndPair(_, _) => memory = true,
+                Operand::RegList(list) => {
+                    for r in 0..16u8 {
+                        if list & (1 << r) != 0 {
+                            writes.insert(gpr(r));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fpu = matches!(
+            insn.op,
+            Op::Fop(_)
+                | Op::Fmovecr
+                | Op::Fmovem
+                | Op::FmoveCtl
+                | Op::Fscc
+                | Op::Fdbcc
+                | Op::Ftrapcc
+                | Op::Fbcc
+                | Op::Fnop
+                | Op::Fsave
+                | Op::Frestore
+        );
+        if fpu {
+            writes = writes.union(FPU_SET);
+        }
+        let system = matches!(
+            insn.op,
+            Op::Movec
+                | Op::Moves
+                | Op::Reset
+                | Op::Stop
+                | Op::Rte
+                | Op::Pmove(_)
+                | Op::Pflusha
+                | Op::Pflush
+                | Op::Pload(_)
+                | Op::Ptest(_)
+                | Op::Cinv
+                | Op::Cpush
+                | Op::Pflush040(_)
+                | Op::Ptest040(_)
+                | Op::Fsave
+                | Op::Frestore
+        ) || matches!(insn.ops[1], Operand::Sr)
+            || matches!(insn.ops[0], Operand::Usp)
+            || matches!(insn.ops[1], Operand::Usp);
+        if system {
+            writes = writes.union(SYSTEM_SET);
+        }
+        // Exceptions (trap, chk, trapv, division by zero) run a handler that returns here with
+        // the stack as it was; rte, rtr and the stack operations move it.
+        if matches!(
+            insn.op,
+            Op::Rte | Op::Rtr | Op::Rtd | Op::Link | Op::Unlk | Op::Pea | Op::Trap | Op::Trapcc
+        ) {
+            writes.insert(regs::SP);
+            memory = true;
+        }
+        if matches!(insn.op, Op::Cas | Op::Cas2 | Op::Tas | Op::Move16) {
+            memory = true;
+        }
+        let reason = if system { UnknownReason::Privileged } else { UnknownReason::Unlifted };
+        let mem = if memory { MemEffect::ReadWrite } else { MemEffect::None };
+        let mut reads = core::mem::take(&mut self.scratch.unknown_reads);
+        reads.clear();
+        let read_set = GPR_SET.union(CCR_SET).union(writes);
+        reads.extend(read_set.iter().filter(|&r| r != regs::SP));
+        reads.push(regs::SP);
+        self.b.unknown(SiteData::unknown(reason, mem, writes), &reads, &[]);
+        self.scratch.unknown_reads = reads;
+    }
+}
+
+fn mask_of(size: Size) -> u64 {
+    match size {
+        Size::Byte => 0xff,
+        Size::Word => 0xffff,
+        _ => 0xffff_ffff,
+    }
+}
+
+fn reg_of(ea: Ea) -> u8 {
+    match ea {
+        Ea::D(r) | Ea::A(r) => r,
+        _ => 0,
+    }
+}

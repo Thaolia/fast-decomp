@@ -41,6 +41,8 @@ rayon = "=1.12.0"
 # Patterns agents send to a long-lived session: linear-time matching, no dependencies (fd-cli).
 regex-lite = "=0.1.9"
 rustc-hash = "=2.1.3"
+# The 68000 the m68k lifter is checked against (fd-m68k tests only).
+r68k = "=0.2.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
