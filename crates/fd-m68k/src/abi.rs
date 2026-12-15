@@ -17,7 +17,7 @@ pub static AMIGAOS: AbiDesc = AbiDesc {
     vec_args: &[],
     args_share_positions: false,
     stack_follows_registers: false,
-    int_results: &[D0],
+    int_results: &[D0, D1],
     vec_results: &[],
     callee_saved: RegSet::from_regs(&[D2, D3, D4, D5, D6, D7, A2, A3, A4, A5, A6]),
     sp: SP,

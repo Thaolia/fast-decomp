@@ -207,3 +207,28 @@ fn right_shifts_of_a_long_are_not_widened_in_the_text() {
         assert!(!text.contains("uint64_t"), "{name}: {text}");
     }
 }
+
+/// A routine that ends in `jmp -n(a0)` through a library base is a tail call of the library
+/// function: it returns what that function returns, and its callers get the result as a value, not
+/// through an output parameter (`libjmp.s`).
+#[test]
+fn a_jump_through_a_library_vector_is_a_tail_call() {
+    let session = open("libjmp");
+    let mul = text(&session, "_mul");
+    assert!(mul.contains("return ((fn_t)(v1 - 138))(a1, a2, v1)"), "{mul}");
+    assert!(!mul.contains("__indirect_jump"), "{mul}");
+    let square = text(&session, "_square");
+    assert!(square.contains("return _mul(v1, v1);"), "{square}");
+    assert!(!square.contains("/*out"), "{square}");
+}
+
+/// A caller that reads `d1` after a call gets the value the callee left there (the second half of
+/// a `long long`), not a clobbered register (`pair.s`).
+#[test]
+fn the_second_result_register_is_a_result() {
+    let session = open("pair");
+    let join = text(&session, "_join");
+    assert!(join.contains("_split(a1, /*out d1*/ &v2)"), "{join}");
+    assert!(join.contains("return v1 + v2;"), "{join}");
+    assert!(!join.contains("__clobbered"), "{join}");
+}

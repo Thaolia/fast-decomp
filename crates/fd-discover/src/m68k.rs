@@ -255,9 +255,12 @@ impl Isa for M68k {
             // The shape of a table's jump, but the guard that bounds it may be in an earlier
             // block of the chain than the one tried first.
             Err(true) => JumpProof::Unresolved { table_like: true, needs: 0, settled: false, pointer: false },
-            Err(false) => {
-                JumpProof::Unresolved { table_like: false, needs: 0, settled: true, pointer: false }
-            }
+            Err(false) => JumpProof::Unresolved {
+                table_like: false,
+                needs: 0,
+                settled: true,
+                pointer: library_vector_jump(code, chain),
+            },
         }
     }
 
@@ -311,6 +314,19 @@ fn decode_block(bytes: &[u8], va: u64) -> Vec<Insn> {
         out.push(insn);
     }
     out
+}
+
+/// Whether the jump that ends `chain` is `jmp -n(an)` with `n` a library vector offset (a
+/// multiple of 6, at least 6): the routine runs a library function in place of its own return,
+/// a tail call through the library base held in `an`.
+fn library_vector_jump<'a>(code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>, chain: &[ChainBlock]) -> bool {
+    let Some(last) = chain.last() else { return false };
+    let Some((bytes, va)) = code(last.start, last.end) else { return false };
+    let Some(jmp) = decode_block(bytes, va).pop() else { return false };
+    matches!(
+        (jmp.op, jmp.ops[0]),
+        (Op::Jmp, Operand::Ea(Ea::Disp(_, d))) if d <= -6 && d % 6 == 0
+    )
 }
 
 /// The most entries a table is taken to have when the code does not bound them.
