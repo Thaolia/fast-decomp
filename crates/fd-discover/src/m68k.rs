@@ -38,6 +38,14 @@ impl Cursor for M68kCursor<'_> {
         let at = self.pos;
         let Some(rest) = self.bytes.get(at..) else { return self.invalid() };
         let pc = self.va.wrapping_add(at as u64) as u32;
+        if let Some(len) = alignment_filler(rest, pc) {
+            // What a compiler puts between a function that ends in a call that does not return
+            // and the next one: control does not go on into it (a `Break`: it proves nothing about
+            // the call).
+            self.pos = at + len;
+            self.insn = None;
+            return Step { len: len as u32, flow: Flow::Trap(Trap::Break) };
+        }
         let Ok(insn) = fd_m68k::decode(rest, pc) else { return self.invalid() };
         self.pos = at + usize::from(insn.len);
         self.insn = Some(insn);
@@ -271,6 +279,25 @@ impl Isa for M68k {
     }
 }
 
+/// The length of the run of `nop` and zero words at the start of `bytes` (at address `pc`) that
+/// fills up to a 4-byte boundary, when it is at least two words and has a `nop`: the alignment
+/// filler between two functions (`nop` then a zero word). A lone `nop`, a run that ends off the
+/// boundary is code, and a run of zero words alone is what data decodes to (`ori.b #0,d0`: see
+/// `Cursor::suspicious`), not filler.
+fn alignment_filler(bytes: &[u8], pc: u32) -> Option<usize> {
+    let mut len = 0;
+    let mut nops = 0;
+    while let Some(w) = bytes.get(len..len + 2) {
+        match w {
+            [0x4E, 0x71] => nops += 1,
+            [0, 0] => {}
+            _ => break,
+        }
+        len += 2;
+    }
+    (len >= 4 && nops > 0 && pc.wrapping_add(len as u32).is_multiple_of(4)).then_some(len)
+}
+
 /// The instructions of the straight-line `bytes`, loaded at `va`, up to the first that does not
 /// decode.
 fn decode_block(bytes: &[u8], va: u64) -> Vec<Insn> {
@@ -339,7 +366,6 @@ fn table_shape(tail: &[Insn]) -> Option<Shape> {
     if load.op != Op::Move
         || load.size != Size::Word
         || dst != jx.reg
-        || lx.reg >= 8
         || u64::from(q.wrapping_add(l.disp as u32)) != table_va
     {
         return None;
@@ -415,67 +441,102 @@ fn prove_shaped<'a>(
 /// The number of entries the guard on the path to the table leaves reachable, when the code proves
 /// it: `before` is the straight path up to the table load, which indexes with `reg` (`long`: the
 /// whole register) scaled by `scale`, and reads 2-byte entries.
+///
+/// The guard is a long unsigned comparison of a register with a constant followed by the branch
+/// that leaves the table's path when it fails. From there the value of every register that is a
+/// multiple of the guarded one is followed (`move.l a0,d0 ; add.l a0,d0`: twice `a0`), up to the
+/// load: the table index must be exactly twice the guarded value.
 fn guard_entries(before: &[(Insn, Option<ChainExit>)], reg: u8, long: bool, scale: u8) -> Option<u64> {
     if !long {
         return None;
     }
-    let mut factor = u64::from(scale);
-    let mut i = before.len();
-    while i > 0 {
-        i -= 1;
+    for i in (1..before.len()).rev() {
         let (insn, exit) = before[i];
-        if let (Op::Bcc, Some(exit @ (ChainExit::Taken | ChainExit::NotTaken))) = (insn.op, exit)
-            && i > 0
-            && factor == 2
-            && let Some(max) = guard_max(&before[..i], reg, insn.cond, exit == ChainExit::Taken)
-        {
+        let (Op::Bcc, Some(exit @ (ChainExit::Taken | ChainExit::NotTaken))) = (insn.op, exit) else {
+            continue;
+        };
+        let Some((guarded, max)) = guard_max(&before[..i], insn.cond, exit == ChainExit::Taken) else {
+            continue;
+        };
+        let factor = multiple_after(&before[i + 1..], guarded, usize::from(reg))?;
+        if factor.checked_mul(u64::from(scale)) == Some(2) {
             return Some(u64::from(max) + 1);
-        }
-        match insn.op {
-            Op::Add
-                if insn.size == Size::Long
-                    && insn.ops[0] == Operand::Ea(Ea::D(reg))
-                    && insn.ops[1] == Operand::Ea(Ea::D(reg)) =>
-            {
-                factor = factor.checked_mul(2)?;
-                continue;
-            }
-            Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Bcc => continue,
-            _ => {}
-        }
-        if clobbers(&insn, reg) {
-            return None;
         }
     }
     None
 }
 
-/// Whether `insn` may write the data register `reg`.
-fn clobbers(insn: &Insn, reg: u8) -> bool {
-    if matches!(insn.flow, MFlow::Call(_) | MFlow::CallIndirect) && reg < 2 {
+/// The register number (`d0..a7` as `0..16`) of a register operand.
+fn reg_of(op: Operand) -> Option<usize> {
+    match op {
+        Operand::Ea(Ea::D(r) | Ea::A(r)) => Some(usize::from(r)),
+        _ => None,
+    }
+}
+
+/// How many times the value the register `from` held holds the register `to` after `insns`, when
+/// the instructions only copy, add and shift registers (`None` when it is not a whole multiple).
+fn multiple_after(insns: &[(Insn, Option<ChainExit>)], from: usize, to: usize) -> Option<u64> {
+    let mut times: [Option<u64>; 16] = [None; 16];
+    times[from] = Some(1);
+    for &(insn, _) in insns {
+        let long = insn.size == Size::Long;
+        match (insn.op, reg_of(insn.ops[0]), reg_of(insn.ops[1])) {
+            (Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Bcc | Op::Tst, ..) => {}
+            (Op::Move | Op::Movea, Some(s), Some(d)) if long => times[d] = times[s],
+            (Op::Add | Op::Adda, Some(s), Some(d)) if long => {
+                times[d] = times[d].zip(times[s]).and_then(|(a, b)| a.checked_add(b));
+            }
+            (Op::Lsl | Op::Asl, None, Some(d)) if long => {
+                times[d] = match (times[d], insn.ops[0]) {
+                    (Some(k), Operand::Quick(n)) if (0..32).contains(&n) => k.checked_shl(n as u32),
+                    _ => None,
+                };
+            }
+            _ => {
+                for (r, slot) in times.iter_mut().enumerate() {
+                    if clobbers(&insn, r) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+    times[to]
+}
+
+/// Whether `insn` may write the register `reg` (`d0..a7` as `0..16`).
+fn clobbers(insn: &Insn, reg: usize) -> bool {
+    if matches!(insn.flow, MFlow::Call(_) | MFlow::CallIndirect) && matches!(reg, 0 | 1 | 8 | 9) {
         return true;
     }
     insn.operands().any(|op| match *op {
-        Operand::Ea(Ea::D(r)) => r == reg && !matches!(insn.op, Op::Tst | Op::Btst),
+        Operand::Ea(Ea::D(r) | Ea::A(r)) => usize::from(r) == reg && !matches!(insn.op, Op::Tst | Op::Btst),
+        Operand::Ea(Ea::PostInc(r) | Ea::PreDec(r)) => usize::from(r) == reg,
         Operand::RegList(mask) => mask & (1 << reg) != 0,
         _ => false,
     }) || matches!(insn.op, Op::Mulu | Op::Muls | Op::Divu | Op::Divs | Op::Exg | Op::Swap)
 }
 
-/// The largest value of `reg` (unsigned) the path allows, from the comparison that precedes the
-/// branch `cond` (taken or not) at the end of `before`.
-fn guard_max(before: &[(Insn, Option<ChainExit>)], reg: u8, cond: Cond, taken: bool) -> Option<u32> {
+/// The register a long unsigned comparison guards and the largest value the path allows it, from
+/// the comparison that ends `before` and the branch `cond` (taken or not) after it.
+fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> Option<(usize, u32)> {
     let (cmp, _) = *before.last()?;
     if cmp.size != Size::Long {
         return None;
     }
-    // Flags are those of `a - b`; (`a` is the destination, `b` the source).
-    let (rs_is_a, n) = match (cmp.op, cmp.ops[0], cmp.ops[1]) {
-        (Op::Cmpi | Op::Cmp, Operand::Ea(Ea::Imm(imm)), Operand::Ea(Ea::D(d))) if d == reg => {
-            (true, imm.value as u32)
-        }
-        (Op::Cmp, Operand::Ea(Ea::D(s)), Operand::Ea(Ea::D(d))) if s == reg && d != reg => {
-            (false, constant_in(&before[..before.len() - 1], d)?)
+    // Flags are those of `a - b` (`a` the destination, `b` the source): the guarded register is
+    // `a` or `b`, the other is a constant.
+    let (guarded, rs_is_a, n) = match (cmp.op, cmp.ops[0], cmp.ops[1]) {
+        (Op::Cmpi | Op::Cmp, Operand::Ea(Ea::Imm(imm)), dst) => (reg_of(dst)?, true, imm.value as u32),
+        (Op::Cmp | Op::Cmpa, src, dst) => {
+            let (s, d) = (reg_of(src)?, reg_of(dst)?);
+            let rest = &before[..before.len() - 1];
+            match (constant_in(rest, d), constant_in(rest, s)) {
+                (Some(n), _) => (s, false, n),
+                (None, Some(n)) => (d, true, n),
+                _ => return None,
+            }
         }
         _ => return None,
     };
@@ -491,20 +552,21 @@ fn guard_max(before: &[(Insn, Option<ChainExit>)], reg: u8, cond: Cond, taken: b
         }
     };
     // `a > b`, `a >= b`, `a < b`, `a <= b` on unsigned values, as the path leaves them true.
-    match (cond, rs_is_a) {
+    let max = match (cond, rs_is_a) {
         (Cond::Ls, true) | (Cond::Cc, false) => Some(n),
         (Cond::Cs, true) | (Cond::Hi, false) => n.checked_sub(1),
         _ => None,
-    }
+    }?;
+    Some((guarded, max))
 }
 
-/// The constant the data register `reg` holds after `before`: set by the nearest write, which
-/// must be `moveq #n` or `move.l #n`.
-fn constant_in(before: &[(Insn, Option<ChainExit>)], reg: u8) -> Option<u32> {
+/// The constant the register `reg` holds after `before`: set by the nearest write, which must be
+/// `moveq #n` or `move.l #n`.
+fn constant_in(before: &[(Insn, Option<ChainExit>)], reg: usize) -> Option<u32> {
     for &(insn, _) in before.iter().rev() {
-        match (insn.op, insn.ops[0], insn.ops[1]) {
-            (Op::Moveq, Operand::Quick(v), Operand::Ea(Ea::D(d))) if d == reg => return Some(v as u32),
-            (Op::Move, Operand::Ea(Ea::Imm(imm)), Operand::Ea(Ea::D(d)))
+        match (insn.op, insn.ops[0], reg_of(insn.ops[1])) {
+            (Op::Moveq, Operand::Quick(v), Some(d)) if d == reg => return Some(v as u32),
+            (Op::Move | Op::Movea, Operand::Ea(Ea::Imm(imm)), Some(d))
                 if d == reg && insn.size == Size::Long =>
             {
                 return Some(imm.value as u32);
@@ -628,6 +690,16 @@ mod tests {
             seen,
             [(Some(0x20_0010), Some(0x20_0010)), (Some(0x3010), Some(0x3010)), (None, Some(0x12345))]
         );
+    }
+
+    #[test]
+    fn a_nop_and_a_zero_word_up_to_the_boundary_are_filler_not_code() {
+        let mut cursor = M68k::cursor(&[0x4E, 0x71, 0x00, 0x00, 0x48, 0xE7], 0);
+        let step = cursor.step();
+        assert_eq!((step.len, step.flow), (4, Flow::Trap(Trap::Break)));
+        // A run that ends off the boundary is code.
+        let mut cursor = M68k::cursor(&[0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x71], 0);
+        assert_eq!(cursor.step().flow, Flow::Next);
     }
 
     #[test]

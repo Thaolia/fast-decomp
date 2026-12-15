@@ -161,10 +161,12 @@ fn a_jump_table_switch_runs_in_c() {
         r#"
         for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x200008, i));
         printf("\n");
+        for (int i = -1; i < 6; i++) printf("%d ", (int)CALL(0x200038, i));
+        printf("\n");
         "#,
     );
     if text.is_empty() {
         return;
     }
-    assert_eq!(text, "-1 10 20 30 40 -1 -1 \n");
+    assert_eq!(text, "-1 10 20 30 40 -1 -1 \n-2 11 22 33 44 -2 -2 \n");
 }

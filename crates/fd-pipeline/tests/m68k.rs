@@ -150,13 +150,23 @@ fn frames_verify_with_a_32_bit_stack_pointer() {
 #[test]
 fn a_switch_compiled_to_a_jump_table_is_recovered() {
     let session = open("switch");
-    assert_eq!(session.program().stats().jump_tables, 1, "one table");
-    assert_eq!(session.program().stats().jump_tables_unproven, 0, "its bound is proven by the guard");
-    assert_eq!(session.program().functions().count(), 1, "the cases are part of `pick`");
+    assert_eq!(session.program().stats().jump_tables, 2, "one table in each of `pick` and `pick2`");
+    assert_eq!(session.program().stats().jump_tables_unproven, 0, "their bounds are proven by the guards");
+    assert_eq!(session.program().functions().count(), 2, "the cases are part of `pick` and `pick2`");
     let c = text(&session, "_pick");
     assert!(c.contains("switch"), "{c}");
     for value in ["10", "20", "30", "40"] {
         assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
     }
     assert!(!c.contains("unresolved"), "{c}");
+}
+
+/// A function that ends in a call that does not return is followed by a `nop` and a zero word that
+/// fill up to the next function (GCC's layout); the next function, reached only through a pointer,
+/// is not part of the first (`filler.s`).
+#[test]
+fn alignment_filler_after_a_call_ends_the_function() {
+    let session = open("filler");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x200016, 0x200024, 0x200030], "start, usage, seven, exit");
 }
