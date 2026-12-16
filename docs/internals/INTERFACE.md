@@ -631,6 +631,11 @@ together by the demand of its head, which the forwarding edges carry down
   the result register by return type (none for `void`), `clobbers` = the rest of the ABI's
   volatile set, `noreturn`. A name-only prototype serves the presentation only (the call keeps the
   defaults);
+- an Amiga library call `jsr -n(a6)` that the user's `.fd` files name (M68K.md, "Library calls"),
+  by call instruction (no static target): `reads` = the registers its `.fd` entry lists (any
+  register, not only the ABI's argument list: `Loc::Reg` is explicit), `writes`/`clobbers` = the
+  defaults of an unknown call, `lifted`, `Likely` evidence, a 32-bit integer parameter per
+  register named by the `.fd` entry. The call is named through `Names::import_at`;
 - runtime helpers by import name (an assumption by name, `lifted` and marked `likely`):
   `__chkstk`, `___chkstk_ms`, `__chkstk_ms`, `_alloca_probe`, `__alloca_probe` (read `rax`, clobber
   `r10 r11` and the flags), `__security_check_cookie` (reads `rcx`, clobbers `rcx` and the flags),

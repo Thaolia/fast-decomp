@@ -390,6 +390,10 @@ pub(crate) fn write_header(
                         let _ = write!(out, "{target}");
                     }
                 }
+            } else if let Some(name) = session.imports.lvo_name_at(call.va) {
+                // The library function an `.fd` file names (likely).
+                out.push_str(name);
+                out.push_str(" (library call, likely)");
             } else {
                 out.push_str("(indirect)");
             }

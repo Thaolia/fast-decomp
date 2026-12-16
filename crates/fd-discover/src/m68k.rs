@@ -2,8 +2,8 @@
 //! stack effect of an instruction, and the shapes discovery recognises.
 //!
 //! Jump tables are recovered for the one shape compilers for the Amiga emit (`move.w
-//! tbl(pc,dn.l),dm` then `jmp tbl(pc,dm.w)`, see [`prove_table`]). Not done yet: the
-//! library-call pattern `jsr -n(a6)`, which stays an indirect call until `.fd` files name it.
+//! tbl(pc,dn.l),dm` then `jmp tbl(pc,dm.w)`, see [`prove_table`]). The library-call pattern
+//! `jsr -n(a6)` is an indirect call here; the pipeline names it from the user's `.fd` files.
 
 use fd_core::{EntryEncoding, Va};
 use fd_image::{FuncHint, Image};

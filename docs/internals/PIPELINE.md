@@ -149,7 +149,9 @@ table: the session's `ImportSpecs` (every import's prototype placed on the ABI, 
 call of an import with an identity-bound prototype reads its parameters' registers, writes its
 result register, clobbers the rest; runtime helpers by name) and, per function, the read lists of
 its direct callees whose summary is published and which are outside its own call-graph component
-(`ResolverBuffers::prepare`, before lifting, into the worker's buffers). The registers the lifted
+(`ResolverBuffers::prepare`, before lifting, into the worker's buffers). On an Amiga image opened
+with `Options::fd_dir`, `ImportSpecs` also holds the library calls the user's `.fd` files name,
+found at open by `amiga.rs` (M68K.md, "Library calls") and answered by call instruction. The registers the lifted
 function may write (`written_registers`) go to the interface stage too.
 
 `analyze` runs in two halves (`analyze_stack_stage`, `analyze_interface_stage`) with the

@@ -329,6 +329,15 @@ references such as `__gmon_start__` and Mach-O's `dyld_stub_binder` are not coun
 | `big/bun` | 403/408 (98.8%), data 3/3 | `__xstat`, `__fxstat`, `__cxa_at_quick_exit`, `__strtod_l`, `__strtof_l` |
 | `big/zig` | static, no imports | |
 
+## Amiga `.fd` files
+
+`fd_libdata::fd::parse(text) -> FdFile` reads the text of an Amiga `.fd` file: the `##base` name, and
+per function its name, its library vector offset (`lvo`, positive: the call is `jsr -lvo(a6)`), its
+arguments with the register each is passed in (decoder numbering: `d0`-`d7` are 0-7, `a0`-`a6` are
+8-14) and whether it sits in a `##private` section. Lines it cannot read are in `FdFile::warnings`.
+Unlike the rest of this crate it embeds no data: the files are the user's, read at run time, and the
+pipeline turns them into call prototypes (M68K.md, "Library calls"). Tests: `tests/fd.rs`.
+
 ## Limits
 
 - **Not declared by any header, so absent**: glibc's pre-2.33 `stat` entry points (`__xstat`,

@@ -66,6 +66,10 @@ pub struct Options {
     /// The compiler family, instead of what the image says (`Image::toolchain`): for an image
     /// whose marks are missing or wrong, and for measurements.
     pub compiler: Option<fd_image::Compiler>,
+    /// A directory of Amiga `.fd` files (`dos_lib.fd`, ...) the user supplies: the library
+    /// calls `jsr -n(a6)` of an Amiga image get the names and register arguments they give
+    /// (docs/internals/M68K.md, "Library calls"). Other images ignore it.
+    pub fd_dir: Option<PathBuf>,
 }
 
 /// Per-function processing options shared by `decompile_one` and `run`.
@@ -87,6 +91,8 @@ pub enum Error {
     Debug(String),
     /// The project cannot be read, or describes another binary.
     Project(String),
+    /// The directory of `.fd` files cannot be read.
+    FdDir(String),
 }
 
 impl fmt::Display for Error {
@@ -95,7 +101,7 @@ impl fmt::Display for Error {
             Error::Load(e) => e.fmt(f),
             Error::Discover(e) => e.fmt(f),
             Error::ThreadPool(e) => write!(f, "cannot start the worker threads: {e}"),
-            Error::Debug(e) | Error::Project(e) => f.write_str(e),
+            Error::Debug(e) | Error::Project(e) | Error::FdDir(e) => f.write_str(e),
         }
     }
 }
@@ -296,6 +302,11 @@ impl Session {
         };
         let mut imports = ImportSpecs::build(&image, library, abi);
         imports.recognise_helpers(&program, analysis.cookie_checks(), abi);
+        if let Some(dir) = options.fd_dir.as_deref().filter(|_| image.abi() == Abi::AmigaOs) {
+            let (set, messages) = crate::amiga::FdSet::load(dir).map_err(Error::FdDir)?;
+            debug_messages.extend(messages);
+            imports.add_library_calls(&set.find_calls(&image, &program), abi);
+        }
         let own_protos = imports.own_prototypes(&program, &image, library, abi, libsig.as_ref());
         let through_rax: Vec<Va> = program
             .functions()

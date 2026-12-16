@@ -3,6 +3,7 @@
 //! the call graph and in parallel, and delivers the results in address order.
 //! See `docs/internals/PIPELINE.md`.
 
+mod amiga;
 mod annotate;
 mod classdecl;
 mod classes;

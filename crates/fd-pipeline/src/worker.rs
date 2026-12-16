@@ -1159,6 +1159,7 @@ impl Worker {
             names: session.names(),
             image: session.image(),
             program: session.program(),
+            imports: &session.imports,
             classes: data.classes,
             mnemonics: &self.mnemonics,
             data,

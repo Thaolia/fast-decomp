@@ -310,3 +310,137 @@ fn a_conditional_jump_that_leaves_both_ways_is_code() {
     let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
     assert_eq!(entries, [0x200008, 0x200018, 0x200022, 0x200026, 0x20002e, 0x200034], "h2 is 0x20002e");
 }
+
+fn fixtures() -> String {
+    format!("{}/../fd-image/tests/fixtures/amiga", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn open_with_fd(name: &str) -> Session {
+    let fixtures = fixtures();
+    let options = Options { jobs: 2, fd_dir: Some(format!("{fixtures}/fd").into()), ..Options::default() };
+    fd_pipeline::open(format!("{fixtures}/{name}"), &options).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn text_at(session: &Session, address: u64) -> String {
+    let id = session.select(Selector::Address(fd_pipeline::Va(address))).expect("a function there");
+    let mut worker = session.new_worker();
+    let output = session.decompile_one(id, &mut worker, &FuncOptions::default());
+    assert_eq!(output.state, State::Ok, "{address:#x}");
+    output.text.to_string()
+}
+
+/// Without `.fd` files a library call is an indirect call to `a6 - n`: nothing says which
+/// library `a6` holds (`libcall.s`).
+#[test]
+fn a_library_call_without_fd_files_is_an_indirect_call() {
+    let session = open("libcall");
+    let work = text(&session, "_work");
+    assert!(work.contains("(fn_t)"), "{work}");
+    assert!(!work.contains("Open("), "{work}");
+}
+
+/// `jsr -30(a6)` with `a6` loaded from `_DOSBase` is dos.library's `Open`, whose arguments are in
+/// `d1` and `d2`; `Read` takes a third in `d3`, a register the convention's argument list does not
+/// have, and the registers of the other calls are not read: `d0` holds nothing the call uses. The
+/// calls stay `likely`: a name matched a file.
+#[test]
+fn a_library_call_through_a_named_global_gets_the_name_and_registers_of_its_fd_file() {
+    let session = open_with_fd("libcall");
+    let work = text(&session, "_work");
+    assert_eq!(
+        body(&work),
+        "// 0x200040 _work (70 bytes)\n// likely: the result (heuristic)\nuint32_t _work(void)\n{\n    \
+         uint32_t v1, v2;\n\n    v1 = Open(0x2000dc, 1005) /* likely */;\n    \
+         v2 = Read(v1, &g_2000f8, 64) /* likely */;\n    Close(v1) /* likely */;\n    return v2;\n}\n"
+    );
+    // The header names the calls too.
+    assert!(!work.contains("(indirect)"), "{work}");
+    let main = text(&session, "_main");
+    assert!(main.contains(" *   0x200014 OpenLibrary (library call, likely)\n"), "{main}");
+}
+
+/// `movea.l 4.w,a6` is exec's base: `OpenLibrary` takes its name in `a1` and the version in `d0`.
+#[test]
+fn the_base_pointer_at_address_4_is_exec() {
+    let session = open_with_fd("libcall");
+    let main = text(&session, "_main");
+    assert!(main.contains("OpenLibrary(0x2000be, 36) /* likely */"), "{main}");
+}
+
+/// A stripped program has no name for its globals: the string given to `OpenLibrary` says which
+/// library the result stored in one is (and a library that another file names stays unnamed).
+#[test]
+fn the_library_a_global_was_opened_as_names_the_calls_through_it() {
+    let session = open_with_fd("libcall-stripped");
+    let work = text_at(&session, 0x200040);
+    assert!(work.contains("v1 = Open(0x2000dc, 1005) /* likely */;"), "{work}");
+    assert!(work.contains("v2 = Read(v1, &g_2000f8, 64) /* likely */;"), "{work}");
+    // `_GfxBase` is opened as "intuition.library" and nothing else says otherwise.
+    let clash = text_at(&session, 0x2000ae);
+    assert!(clash.contains("return OpenIntuition() /* likely */;"), "{clash}");
+}
+
+/// A global whose name says graphics and that was opened as intuition.library could be either: no
+/// library is guessed, and the call stays an indirect one (`libcall.s`, `_clash`).
+#[test]
+fn a_global_that_two_sources_name_differently_is_not_resolved() {
+    let session = open_with_fd("libcall");
+    let clash = text(&session, "_clash");
+    assert!(clash.contains("(fn_t)") && !clash.contains("OpenIntuition"), "{clash}");
+    assert!(!clash.contains("BltBitMap"), "{clash}");
+}
+
+/// `a6` that the caller passes in says nothing about the library; and a routine that ends in
+/// `jmp -36(a6)` through `_DOSBase` is a tail call of `Close`.
+#[test]
+fn a_base_that_is_not_known_stays_indirect_and_a_jump_through_a_known_one_is_a_tail_call() {
+    let session = open_with_fd("libcall");
+    let pass = text(&session, "_pass");
+    assert!(pass.contains("(fn_t)") && !pass.contains("Open("), "{pass}");
+    let close = text(&session, "_closeit");
+    assert!(body(&close).contains("return Close(a1) /* likely */;"), "{close}");
+}
+
+/// The functions named by `.fd` files verify like any other (the frame and equivalence checks run
+/// on the lifted calls with their register lists).
+#[test]
+fn the_functions_with_named_library_calls_verify() {
+    let session = open_with_fd("libcall");
+    let verify = RunOptions {
+        func: FuncOptions {
+            verify: Some(VerifyOptions { equiv_runs: 8, ..VerifyOptions::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sink = MemorySink::default();
+    let stats = session.run(&verify, &mut sink).expect("run");
+    assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+    assert_eq!(sink.texts().count(), 5);
+}
+
+/// A directory that cannot be read is an error, and `.fd` lines that cannot be read are reported.
+#[test]
+fn an_unreadable_fd_directory_is_an_error_and_bad_lines_are_reported() {
+    let fixtures = fixtures();
+    let missing =
+        Options { fd_dir: Some(format!("{fixtures}/no-such-directory").into()), ..Options::default() };
+    let error = fd_pipeline::open(format!("{fixtures}/libcall"), &missing).err().expect("an error");
+    assert!(
+        error.to_string().contains("--fd-dir") && error.to_string().contains("no-such-directory"),
+        "{error}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("fd-pipeline-fd-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    std::fs::write(dir.join("dos_lib.fd"), "##bias 30\nOpen(name,accessMode)(d1)\nClose(file)(d1)\n")
+        .expect("write");
+    let options = Options { jobs: 2, fd_dir: Some(dir.clone()), ..Options::default() };
+    let session = fd_pipeline::open(format!("{fixtures}/libcall"), &options).expect("open");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(session.debug_messages(), ["dos_lib.fd: line 2: `Open` has 2 arguments and 1 registers"]);
+    // `Open` is lost and `Close` is where its file puts it: the call through -30 stays indirect.
+    let work = text(&session, "_work");
+    assert!(work.contains("(fn_t)") && !work.contains("Open("), "{work}");
+}

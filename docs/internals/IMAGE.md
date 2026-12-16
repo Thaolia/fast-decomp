@@ -120,8 +120,8 @@ and `Function` symbols:
 
 The entries of a library or device take their NDK names (`Open`, `Close`, `Expunge`, `Reserved`,
 then `BeginIO` and `AbortIO` for a device). The others are named by their offset from the base
-(`<stem>_lvo_30` for -30). `AutoInit::functions` lists them in table order. Names from `.fd` files are
-a later stage.
+(`<stem>_lvo_30` for -30). `AutoInit::functions` lists them in table order. The user's `.fd` files name
+the calls a program makes (M68K.md, *Library calls*), not these entries.
 
 ## Compiler family
 
