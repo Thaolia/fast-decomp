@@ -4,6 +4,8 @@
 //! - [`build_ssa`]: register form to SSA form.
 //! - [`simplify`]: SSA form to a fixpoint of the rewrite rules.
 //! - [`optimize`]: both, then compaction; what the pipeline calls per function.
+//! - [`fuse_zero_tests`]: a 64-bit zero test made of two 32-bit loads, as one load (run after the
+//!   stack analysis).
 //! - [`equiv`]: equivalence checking by execution (validity check V3), for this crate's tests
 //!   and for every other crate with a pass.
 //! - [`gen`](mod@r#gen): random lifter-shaped functions, for tests and benchmarks.
@@ -18,12 +20,14 @@ mod split;
 mod ssa;
 mod undo;
 mod unthread;
+mod wide;
 
 use fd_ir::{Function, RegId};
 
 pub use simplify::{ConstMemory, RuleKind, SimplifyScratch, SimplifyStats, simplify, simplify_with};
 pub use ssa::{SsaScratch, build_ssa, build_ssa_with};
 pub use unthread::{Copies, UnthreadScratch, UnthreadStats, unthread, unthread_structured};
+pub use wide::{WideScratch, fuse_zero_tests};
 
 /// Reusable state of [`optimize`]: one per worker thread serves every function, and in steady
 /// state nothing is allocated.

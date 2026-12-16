@@ -898,7 +898,10 @@ fn call_args(
                 }
             }
             semantic = semantic.union(sum.reads.difference(params).difference(arg_regs(abi)));
-            if shape.likely != 0 {
+            if shape.likely != 0
+                || shape.stack_likely
+                || narrow_stack_argument(abi, frame, call_frame, &shape)
+            {
                 evidence = Evidence::Likely;
             }
             if shape.variadic {
@@ -1162,6 +1165,28 @@ fn presented_args(
         push_stack_arg(abi, frame, call_frame, false, off, None, out);
         mark_unread(&shape, k, out);
     }
+}
+
+/// Whether the call pushes a word (or a byte) where the callee reads a stack slot: the store
+/// that prepares the position is narrower than a slot, so what the callee finds at the positions
+/// after it is not what the slot grid says (`AbiDesc::narrow_pushes`).
+fn narrow_stack_argument(
+    abi: &AbiDesc,
+    frame: &FrameInfo,
+    call_frame: Option<&crate::stack::CallFrame>,
+    shape: &ParamShape,
+) -> bool {
+    let Some(call) = call_frame.filter(|c| abi.narrow_pushes() && !c.relative && shape.stack_slots > 0)
+    else {
+        return false;
+    };
+    let Some(sp) = call.sp else { return false };
+    let start = sp + i64::from(abi.shadow_space);
+    let end = start + abi.stack_slot() * i64::from(shape.stack_slots);
+    frame
+        .call_args(call)
+        .iter()
+        .any(|a| a.offset >= start && a.offset < end && i64::from(a.size) < abi.stack_slot())
 }
 
 /// Marks the stack argument just pushed for slot `k` of `shape` as a slot the callee does not
@@ -3254,14 +3279,18 @@ fn params(
                     ((bytes as u16) * 8).next_power_of_two().clamp(8, width as u16 * 8)
                 }),
                 class: ValueClass::Int,
-                evidence: Evidence::Proven,
+                // A pushed word shifts what follows it off the slot grid: the list is a guess there.
+                evidence: if frame.unslotted_inputs { Evidence::Likely } else { Evidence::Proven },
                 used: extent.is_some(),
                 name: None,
             });
         }
     }
-    out.params_evidence =
-        if present_likely != 0 || maybe & !present != 0 { Evidence::Likely } else { Evidence::Proven };
+    out.params_evidence = if present_likely != 0 || maybe & !present != 0 || frame.unslotted_inputs {
+        Evidence::Likely
+    } else {
+        Evidence::Proven
+    };
     if let Some((proto, evidence)) = ctx.own {
         apply_own_prototype(abi, &proto, evidence, out, used);
     }
@@ -3762,6 +3791,7 @@ fn shape_of(abi: &AbiDesc, out: &Interface) -> ParamShape {
             Loc::Stack(off) => {
                 let slot = ((off - first) / abi.stack_slot() + 1).clamp(0, 255) as u8;
                 shape.stack_slots = shape.stack_slots.max(slot);
+                shape.stack_likely |= p.evidence == Evidence::Likely;
             }
         }
     }

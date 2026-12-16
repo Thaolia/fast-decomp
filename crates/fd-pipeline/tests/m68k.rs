@@ -452,6 +452,78 @@ fn the_pair_fixtures_verify() {
     }
 }
 
+/// A `long long` field tested against zero is loaded as two longs and ored (`move.l 8(a0),d0 ;
+/// or.l 12(a0),d0`): the test is one 64-bit load (`wide.s`).
+#[test]
+fn a_64_bit_field_tested_against_zero_is_one_wide_load() {
+    let session = open("wide");
+    let branch = text(&session, "_branch");
+    assert!(body(&branch).contains("if (*(uint64_u *)(a1 + 8) == 0) {"), "{branch}");
+    for (name, test) in [("_iszero", "== 0"), ("_nonzero", "!= 0")] {
+        let text = text(&session, name);
+        assert!(body(&text).contains(&format!("*(uint64_u *)(a1 + 8) {test}")), "{text}");
+        assert!(!text.contains("uint32_u"), "{text}");
+    }
+}
+
+/// What is not that test stays two loads: the or used as a value, a store between the two loads
+/// (that may write the second half), two addresses that are not adjacent (`wide.s`).
+#[test]
+fn two_loads_that_are_not_a_wide_zero_test_stay_two_loads() {
+    let session = open("wide");
+    for name in ["_ored", "_store_between", "_gap"] {
+        let text = text(&session, name);
+        assert!(!text.contains("uint64_u"), "{name}: {text}");
+        assert_eq!(text.matches("*(uint32_u *)(v1 + ").count(), 2, "{name}: {text}");
+    }
+}
+
+/// The text of the 64-bit zero tests passes the equivalence check (`wide.s`).
+#[test]
+fn the_wide_fixture_verifies() {
+    let session = open("wide");
+    let verify = RunOptions {
+        func: FuncOptions {
+            verify: Some(VerifyOptions { equiv_runs: 200, ..VerifyOptions::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sink = MemorySink::default();
+    let stats = session.run(&verify, &mut sink).expect("run");
+    assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+}
+
+/// A word pushed on the stack is two bytes, not a slot of four: the argument after it is two bytes
+/// late (`word.s`). The analysis counts slots of four bytes, so it cannot place that argument; the
+/// callee's stack parameters and the call that pushes the word say they are guessed, and the
+/// header says why, instead of printing the positions as proven.
+#[test]
+fn a_pushed_word_makes_the_stack_arguments_likely() {
+    let session = open("word");
+    let callee = text(&session, "_callee");
+    assert!(callee.contains("diagnostics:") && callee.contains("not slots of 4 bytes"), "{callee}");
+    assert!(callee.contains("[parameters likely"), "{callee}");
+    assert!(callee.contains("; parameter a1, a2, a3 (heuristic)"), "{callee}");
+    let caller = text(&session, "_caller");
+    assert!(body(&caller).contains("_callee(") && body(&caller).contains(") /* likely */;"), "{caller}");
+    // A callee that reads only the word at the start of its slot is not told from one that reads
+    // the high half of a long: its own list stays proven. The caller that pushes the word says so.
+    let wordonly = text(&session, "_wordonly");
+    assert!(wordonly.contains("[parameters proven"), "{wordonly}");
+    let callword = text(&session, "_callword");
+    assert!(
+        body(&callword).contains("_wordonly(") && body(&callword).contains(") /* likely */;"),
+        "{callword}"
+    );
+    // A byte in the middle of a long is a field of it (`(x >> 16) & 255`), not a pushed byte.
+    let midbyte = text(&session, "_midbyte");
+    assert!(midbyte.contains("[parameters proven") && !midbyte.contains("diagnostics:"), "{midbyte}");
+    // The slots of every other fixture stay proven.
+    let calc = text(&open("calc"), "_max");
+    assert!(calc.contains("[parameters proven"), "{calc}");
+}
+
 /// A string in the code hunk whose address the code loads is not a function: its bytes decode as
 /// instructions whose branches land on odd addresses (`strcode.s`).
 #[test]

@@ -222,6 +222,10 @@ pub struct FrameInfo {
     pub tail_calls: Vec<CallFrame>,
     pub stack_args: Vec<StackArg>,
     pub inputs: Vec<StackInput>,
+    /// An incoming stack access does not sit on the slot grid (`AbiDesc::narrow_pushes`): a word
+    /// was pushed, so the positions of the arguments after it are not the slot multiples the
+    /// parameter list assumes. The list is a guess from there on (STACK.md section 6).
+    pub unslotted_inputs: bool,
     pub canary: Option<Canary>,
     pub premises: Premises,
     pub diagnostics: Vec<Diagnostic>,
@@ -243,6 +247,7 @@ impl FrameInfo {
         self.tail_calls.clear();
         self.stack_args.clear();
         self.inputs.clear();
+        self.unslotted_inputs = false;
         self.canary = None;
         self.premises = Premises::default();
         self.diagnostics.clear();

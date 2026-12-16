@@ -324,6 +324,27 @@ this function once written. A promoted input slot read before any store gets the
 section 3, listed in `FrameInfo::inputs` with offset, width, area and that load (`StackInput::load`); a
 memory input slot live at entry is listed with no load (its loads stay where they are).
 
+**Slot grid.** The parameter list assumes every incoming argument starts on a multiple of
+`stack_slot` from the first argument. Where the stack pointer is aligned to less than a slot
+(`AbiDesc::narrow_pushes`; the m68k: 2 against 4), a pushed word takes two bytes and the arguments
+after it do not. An input that starts inside a slot and runs into the next one (a long read at
+slot + 2) sets `FrameInfo::unslotted_inputs`
+and a `unproven-stack` warning. The interface stage then prints the stack parameters as `likely`
+(`[parameters likely]`, `// likely: parameter a1, a2, a3`), and so does every call of the function
+(`ParamShape::stack_likely`, ` /* likely */`). A call that pushes a store narrower than a slot at a
+position the callee reads is `likely` too (`narrow_stack_argument`), which covers a callee that reads
+only the word. What is not done: placing the arguments after the word (each at its real position and
+size). Narrower accesses inside a slot are no evidence, whatever their offset: a promoted char or
+short is read at the low end, and a byte or word of the middle is a field of a long (Lua 5's
+`move.b 13(sp)` for `(x >> 16) & 255`: the first version of the rule flagged it, the only function of
+the 1,085). So a callee that reads only the word at the start of its slot (`move.w 8(sp)`) is not
+told from one that reads the high half of a long; its callers that push the word are. Two words packed in one
+slot (`short a, short b` read at 8 and 10) print as one proven 32-bit parameter, the same way, and only a
+visible caller that pushes them marks its call. Compilers do not push words (SAS/C and gcc promote `short`
+to `long` unless `-mshort`): the rule fires on none of the 306 functions of `bc`, 70 of `blum` and 1,085
+of Lua 5, which is the false-positive measure (the middle-byte case above was the one hit of the first
+version).
+
 ## 7. Stack protector (`canary.rs`)
 
 Only with `StackContext::canary` facts (`sources`, `is_check`); without them nothing happens. All or
@@ -369,9 +390,10 @@ Plain data, cleared and refilled per function; instruction ids refer to the func
 | `calls` | per `Call`: `inst`, `sp` (exact entry offset), `args` (range into `stack_args`), `area_end` (`L(X)`) |
 | `stack_args` | prepared stack argument candidates: `offset`, `size`, stored `value`, the `store` (kept) |
 | `inputs` | stack inputs: `offset`, `size`, `area`, canonical `load` (promoted) or `None` (memory) |
+| `unslotted_inputs` | an input is off the slot grid (a word was pushed; `AbiDesc::narrow_pushes` ABIs only): section 6 |
 | `canary` | `offset`, `checks` removed, `source`, `mask` |
 | `premises` | `call_frame` (P4/P8(a): slots promoted in a function with calls), `compiler_slots` (P8(b): saved slots promoted with an escape or a call), `escape_floor` (P8(c), floor rule used), `protector` (P9) |
-| `diagnostics` | `unproven-stack` warnings for unbalanced exits |
+| `diagnostics` | `unproven-stack` warnings for unbalanced exits and for arguments off the slot grid |
 
 `StackStats` counts accesses promoted / memory / unclassified, slots, loads replaced, stores removed and
 kept, parameters added, escapes, canaries, `changed`, `cut_off`.
@@ -506,7 +528,8 @@ not the default (section 2).
   below `rsp - red_zone`).
 - Liveness has a size cut-off (section 3); `holds_entry` looks at 64 values at most.
 - A stack argument slot is the pointer width (`AbiDesc::stack_slot`). A pushed word (`move.w d0,-(sp)`)
-  takes two bytes on the m68k, not a slot: the positions after it are off by two (M68K.md).
+  takes two bytes on the m68k, not a slot: the positions after it are off by two (M68K.md). Detected,
+  not handled (section 6): the parameter list and the calls that push the word are `likely`.
 - On godot, 2,966 functions have a tail call whose stack pointer is not `entry_sp` (and so are not
   fully proven): on inspection (`0x140021850`) a jump from a cold fragment into the middle of the
   fragment region, still on the caller's frame, which discovery made a separate function: a

@@ -68,6 +68,10 @@ pub struct ParamShape {
     pub double: u16,
     /// Incoming stack argument slots of 8 bytes (positions after the register arguments).
     pub stack_slots: u8,
+    /// Some stack parameter is only `likely` (today: a pushed word shifts the arguments after it
+    /// off the slot grid, `FrameInfo::unslotted_inputs`, or an own prototype said so): so is a
+    /// call's list of stack arguments.
+    pub stack_likely: bool,
     /// Stack slots of the list (bit `k`: the slot `k` after the register positions) the function
     /// does not read: unused slots below a read one. A call passes nothing there unless it
     /// stores a value for it.

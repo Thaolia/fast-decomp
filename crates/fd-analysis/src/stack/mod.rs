@@ -10,6 +10,7 @@ mod live;
 mod promote;
 mod slots;
 
+use fd_core::{DiagCode, Diagnostic};
 use fd_ir::{AbiDesc, Cfg, DomTree, Function, Op};
 
 pub use canary::{CanaryFacts, CanarySource};
@@ -365,11 +366,36 @@ fn describe(
         }
     }
     out.inputs.sort_unstable_by_key(|input| input.offset);
+    if abi.narrow_pushes() && out.inputs.iter().any(|input| off_the_slot_grid(abi, input)) {
+        out.unslotted_inputs = true;
+        out.diagnostics.push(
+            Diagnostic::warning(DiagCode::UnprovenStack, Some(func.va)).with_message(format!(
+                "stack arguments are not slots of {} bytes (a word was pushed): the positions of the arguments after it are not proven",
+                abi.stack_slot()
+            )),
+        );
+    }
     let calls = out.calls.iter().any(|c| func.inst_block(c.inst).is_some());
     let promoted = stats.slots_promoted + stats.slots_saved > 0;
     out.premises.call_frame = promoted && calls;
     out.premises.compiler_slots = stats.slots_saved > 0 && (out.escaped || calls);
     out.premises.escape_floor = rule == EscapeRule::Floor && out.escaped && stats.slots_promoted > 0;
+}
+
+/// Whether an incoming access starts inside a slot and runs into the next one: a long read at
+/// slot + 2, as a word pushed before it leaves it. No slot-aligned layout does that. A narrower
+/// access inside a slot is no evidence: a char or short promoted to a slot is read at its low end,
+/// and a byte or word of the middle is a field of a long (`move.b 13(sp)` for `(x >> 16) & 255`,
+/// seen in Lua 5); an access at the start of a slot may be a word push or the high half of a long,
+/// and that cannot be told.
+fn off_the_slot_grid(abi: &AbiDesc, input: &StackInput) -> bool {
+    if input.area != Area::Incoming {
+        return false;
+    }
+    let slot = abi.stack_slot();
+    let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
+    let inside = (input.offset - first).rem_euclid(slot);
+    inside != 0 && inside + i64::from(input.size) > slot
 }
 
 fn area(lo: i64, rab: i64, shadow: i64) -> Area {

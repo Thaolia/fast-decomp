@@ -324,6 +324,29 @@ addresses (restored after every effect), so that a wrong fold is a difference.
 Provenance: a rewritten instruction keeps its address; an instruction a rule creates gets the address of
 the instruction the rule was applied to.
 
+### A wide zero test (`wide.rs`, `fuse_zero_tests`)
+
+`eq`/`ne` with zero of `or(load32 a, load32 a+4)` is `load64 a` compared with zero (`move.l 8(a0),d0 ;
+or.l 12(a0),d0 ; beq` for a `long long` field). The test does not depend on the byte order: the or
+is zero exactly when both words are. It is not a simplifier rule but a pass after the stack and
+interface stages (`analyze_interface_stage`), and it rewrites only when all of this holds:
+
+- the or has the 32-bit loads as operands, and nothing else uses the or or either load (otherwise
+  they would stay as extra loads);
+- the two addresses are one base plus constants four bytes apart (or two constants), in either
+  order; the wide load takes the lower address;
+- both loads are in one block and only pure non-trapping operations and other loads lie between
+  them. Loads are ordered effects (IR.md), and the wide load takes the place of the later one, so a
+  store, call, unknown effect or intrinsic between them (which could change the second half after
+  the first was read) forbids it;
+- the address is not derived from the stack pointer (`avoid_base`), so that two adjacent 32-bit
+  stack slots reach the stack analysis as they were.
+
+The or as a value (`lo | hi` returned) is not rewritten: it is no 64-bit load. Other widths (two
+words into a long, two bytes into a word) are not rewritten either. On the x86-64 corpus
+(`lua-gcc-O2`, `minigzip-gcc-O2`, `m-gcc-O2`, `m-mingw-O2.exe`) nothing changes. Tests:
+`crates/fd-opt/tests/wide.rs`, and on the m68k side `wide.s` (`fd-pipeline/tests/m68k.rs`).
+
 ### Known bits
 
 `known_bits(value)`: for a value of at most 64 bits, a mask of bits known 0 and one of bits known 1,
@@ -812,6 +835,7 @@ reached by random states there), and the AST check's definite assignment on the 
 - The `call` rule drops a clobbered register only when its value is that register's own `undef.clobber`:
   a copy into another register, or a merge with a real value, stays in the snapshot.
 - Memory is never forwarded: two loads of one address are two values; only an unused load is removed (P7).
+  The one place two loads are joined is the wide zero test above, after the analyses.
 - Common subexpressions do not cross sibling blocks (no hoisting), so a constant used in two arms of a
   branch exists twice.
 - A flag formula stays when its flags are parameters with another use (two different conditions tested
