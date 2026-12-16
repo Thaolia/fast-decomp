@@ -64,6 +64,7 @@ static TRANSPARENT: AbiDesc = AbiDesc {
     call_clobbers: RegSet::new(),
     stack_align: 2,
     return_address_bytes: 4,
+    signed_index_reaches_saves: true,
     link: None,
     entry_values: &[],
 };

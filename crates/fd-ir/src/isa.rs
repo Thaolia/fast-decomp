@@ -245,6 +245,11 @@ pub struct AbiDesc {
     pub stack_align: u32,
     /// Size of the return address the call instruction pushes (x86-64: 8; 0 with a link register).
     pub return_address_bytes: u32,
+    /// A frame address with a signed run-time index may read any slot of the frame, the saved
+    /// registers included: they are kept as memory then, where premise P8(b) promotes them whatever
+    /// escapes (a signed index that is out of its array by design is not the compiler's code, but
+    /// the states a check starts from are).
+    pub signed_index_reaches_saves: bool,
     /// The register that holds the return address at function entry (AArch64 `x30`), if any.
     pub link: Option<RegId>,
     /// Registers the convention gives a fixed value at function entry and at every call: a
@@ -360,6 +365,7 @@ pub mod test_isa {
         call_clobbers: RegSet::from_regs(&[R0, R1, R2, R3, ZF, CF, SF, OF, V0, V1, V2, V3]),
         stack_align: 16,
         return_address_bytes: 8,
+        signed_index_reaches_saves: false,
         link: None,
         entry_values: &[],
     };

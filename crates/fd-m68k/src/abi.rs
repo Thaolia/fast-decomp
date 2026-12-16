@@ -26,6 +26,7 @@ pub static AMIGAOS: AbiDesc = AbiDesc {
     call_clobbers: RegSet::from_regs(&[D0, D1, A0, A1, FP0, FP1, FPSR]).union(CCR_SET),
     stack_align: 2,
     return_address_bytes: 4,
+    signed_index_reaches_saves: true,
     link: None,
     entry_values: &[],
 };

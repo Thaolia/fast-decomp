@@ -228,7 +228,10 @@ fn saved_register(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32) -> Opt
         .escapes
         .iter()
         .any(|e| e.designates && !e.handed_on && e.at.is_some_and(|(lo, hi)| lo < data.hi && hi >= data.lo));
-    (!inside).then_some(reg)
+    // A frame address with no floor (a signed index) may reach any slot.
+    let unbounded = abi.signed_index_reaches_saves
+        && scan.escapes.iter().any(|e| e.designates && !e.handed_on && e.floor.is_none());
+    (!inside && !unbounded).then_some(reg)
 }
 
 /// `Some(r)` when the slot has the shape of a saved-register slot: every store of it (there is

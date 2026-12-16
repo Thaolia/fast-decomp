@@ -114,6 +114,10 @@ code that passes `rsp` to a callee as a pointer shows an escape or an unclassifi
 promotions that need the premises; hand-written code that reads its saved registers through a computed
 pointer would violate P8(b).
 
+On an ISA whose `AbiDesc::signed_index_reaches_saves` is set (m68k), a frame address with a signed
+run-time index (no floor) stops P8(b) from promoting the saved-register slots: the equivalence check starts
+from states where such an index leaves its array, and the stores it would see removed are compared.
+
 ## 3. Promotion and its validity argument
 
 ### Which slots are promoted (`mod.rs::decide`)

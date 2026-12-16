@@ -270,6 +270,23 @@ fn code_that_other_functions_jump_to_is_a_function() {
     assert_eq!(entries, [0x200008, 0x200018, 0x200022, 0x200026, 0x20002a], "main, go, d_, h0, h1");
 }
 
+/// A frame address with a signed index may reach the saved registers: the check starts from states
+/// where the index leaves its array, and the saves are not promoted away under it (`index.s`).
+#[test]
+fn a_signed_index_into_the_frame_keeps_the_saved_registers() {
+    let session = open("index");
+    let verify = RunOptions {
+        func: FuncOptions {
+            verify: Some(VerifyOptions { equiv_runs: 1000, ..VerifyOptions::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sink = MemorySink::default();
+    let stats = session.run(&verify, &mut sink).expect("run");
+    assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+}
+
 /// Messages kept in the code hunk after the calls that raise them (calls discovery cannot prove
 /// never return) are data: their bytes decode as instructions that run across the next function and
 /// call into the middle of it, which must leave every function whole, with none at an odd address

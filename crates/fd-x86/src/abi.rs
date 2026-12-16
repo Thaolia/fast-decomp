@@ -34,6 +34,7 @@ pub static SYSV: AbiDesc = AbiDesc {
         .union(COMMON_CLOBBERS),
     stack_align: 16,
     return_address_bytes: 8,
+    signed_index_reaches_saves: false,
     link: None,
     entry_values: &[(DF, 0)],
 };
@@ -59,6 +60,7 @@ pub static WIN64: AbiDesc = AbiDesc {
         .union(COMMON_CLOBBERS),
     stack_align: 16,
     return_address_bytes: 8,
+    signed_index_reaches_saves: false,
     link: None,
     entry_values: &[(DF, 0)],
 };
