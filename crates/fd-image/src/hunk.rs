@@ -235,8 +235,7 @@ pub(crate) fn load(data: &[u8]) -> Result<(Tables, Vec<u8>), LoadError> {
         mem.extend_from_slice(&size.to_be_bytes());
         mem.extend_from_slice(&next.to_be_bytes());
         mem.extend_from_slice(read::slice(data, h.contents.0, h.contents.1).unwrap_or(&[]));
-        let perm =
-            if h.kind == Some(SectionKind::Code) { Perm::R.union(Perm::X) } else { Perm::R.union(Perm::W) };
+        let perm = hunk_perm(h.kind.unwrap_or(SectionKind::Bss));
         // The segment header is data even in a code hunk.
         maps.push(Mapping {
             va: starts[i] - SEG_HEADER,
@@ -324,13 +323,19 @@ fn layout(hunks: &[Hunk]) -> Result<Vec<u64>, LoadError> {
     Err(LoadError::Malformed { what: "hunks larger than the 32-bit address space", at: 0 })
 }
 
+/// AmigaOS does not protect memory: a code hunk is writable, and programs keep variables in it
+/// (an assembler program's `_var: dc.w 0` after its code), so a load from it is no constant.
+fn hunk_perm(kind: SectionKind) -> Perm {
+    if kind == SectionKind::Code { Perm::R.union(Perm::W).union(Perm::X) } else { Perm::R.union(Perm::W) }
+}
+
 fn section(b: &mut Builder<'_>, index: usize, h: &Hunk, va: u64) {
     let kind = h.kind.unwrap_or(SectionKind::Bss);
     let name = match h.name {
         Some((off, len)) => b.fixed_name(off, len),
         None => b.arena_name(&format!("hunk{index}")),
     };
-    let perm = if kind == SectionKind::Code { Perm::R.union(Perm::X) } else { Perm::R.union(Perm::W) };
+    let perm = hunk_perm(kind);
     b.t.sections.push(SectionRow {
         name,
         segment: Name::EMPTY,

@@ -44,12 +44,13 @@ fn hunks_are_laid_out_like_loadseg() {
 
     let sections: Vec<_> =
         image.sections().map(|s| (s.name, s.va, s.size, s.kind, s.perm, s.flags)).collect();
-    let rx = Perm::R.union(Perm::X);
+    // AmigaOS protects nothing: a code hunk is writable too (programs keep variables in it).
+    let rwx = Perm::R.union(Perm::W).union(Perm::X);
     let rw = Perm::R.union(Perm::W);
     assert_eq!(
         sections,
         [
-            ("hunk0", 0x20_0008, 36, SectionKind::Code, rx, 0),
+            ("hunk0", 0x20_0008, 36, SectionKind::Code, rwx, 0),
             ("hunk1", 0x20_0038, 20, SectionKind::Data, rw, 0),
             // `bss_c`: HUNKF_CHIP in the header's size word.
             ("hunk2", 0x20_0058, 64, SectionKind::Bss, rw, 0x4000_0000),
@@ -68,7 +69,7 @@ fn hunks_are_laid_out_like_loadseg() {
         maps,
         [
             (0x20_0000, 8, 8, r),
-            (0x20_0008, 36, 36, rx),
+            (0x20_0008, 36, 36, rwx),
             (0x20_0030, 8, 8, r),
             (0x20_0038, 20, 20, rw),
             (0x20_0050, 8, 8, r),

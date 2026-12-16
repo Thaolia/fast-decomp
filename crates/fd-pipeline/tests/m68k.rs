@@ -970,3 +970,23 @@ fn a_table_whose_address_a_register_holds_is_recovered() {
         assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
     }
 }
+
+/// AmigaOS does not protect a code hunk, and programs keep variables in it: a load from the hunk
+/// is not the constant the file holds (`codevar.s`: `_main` stores a word that `_get` reads). The
+/// equivalence check finds the folded load as a difference.
+#[test]
+fn a_variable_kept_in_a_code_hunk_is_not_a_constant() {
+    let session = open("codevar");
+    let verify = RunOptions {
+        func: FuncOptions {
+            verify: Some(VerifyOptions { equiv_runs: 8, ..VerifyOptions::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sink = MemorySink::default();
+    let stats = session.run(&verify, &mut sink).expect("run");
+    assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+    let get = text(&session, "_get");
+    assert!(!get.contains("return 0;"), "{get}");
+}
