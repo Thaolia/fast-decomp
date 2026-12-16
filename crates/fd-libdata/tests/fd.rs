@@ -91,3 +91,61 @@ fn a_file_without_a_base_or_a_bias_starts_after_the_four_standard_vectors() {
     assert_eq!(file.base, "");
     assert_eq!(names(&file), [("A", 30)]);
 }
+
+/// A file laid out as the NDK's are, written here from the conventions (never copied from one):
+/// banner and section comments, `##base`, `##bias`, `##public`/`##private`, upper-case registers,
+/// slash and comma separated lists, an entry with no argument, and a second `##bias` that jumps
+/// back to a lower offset (the next entries are taken at the new bias; two entries can then share
+/// a vector, and `at` answers the first).
+const NDK_LAYOUT: &str = "\
+*
+* A made-up layout in the NDK's style.
+*
+*--- functions in V36 or higher (distributed as Release 2.0) ---
+##base _DOSBase
+##bias 30
+##public
+Open(name,accessMode)(D1/D2)
+Close(file)(D1)
+Read(file,buffer,length)(D1/D2/D3)
+##private
+InternalLoadSeg(fh,table,funcarray,stack)(D0/A0/A1/A2)
+##public
+OpenLibrary(libName,version)(a1,d0)
+CreateNewProc(tags)(d1)
+Forbid()()
+##bias 36
+Duplicate(a,b)(d0,d1)
+##end
+";
+
+#[test]
+fn a_file_in_the_layout_of_the_ndk_is_read_with_its_conventions() {
+    let file = fd::parse(NDK_LAYOUT);
+    assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+    assert_eq!(file.base, "_DOSBase");
+    assert_eq!(
+        names(&file),
+        [
+            ("Open", 30),
+            ("Close", 36),
+            ("Read", 42),
+            ("InternalLoadSeg", 48),
+            ("OpenLibrary", 54),
+            ("CreateNewProc", 60),
+            ("Forbid", 66),
+            ("Duplicate", 36),
+        ]
+    );
+    let regs = |name: &str| file.by_name(name).expect(name).params.iter().map(|p| p.1).collect::<Vec<_>>();
+    assert_eq!(regs("Open"), [1, 2], "d1, d2");
+    assert_eq!(regs("InternalLoadSeg"), [0, 8, 9, 10], "d0, a0, a1, a2");
+    assert_eq!(regs("OpenLibrary"), [9, 0], "a1, d0: the order of the entry, not of the registers");
+    assert_eq!(regs("CreateNewProc"), [1]);
+    assert_eq!(regs("Forbid"), [] as [u8; 0]);
+    let private: Vec<&str> = file.funcs.iter().filter(|f| f.private).map(|f| f.name.as_str()).collect();
+    assert_eq!(private, ["InternalLoadSeg"]);
+    // `##end` stops nothing, and a bias that went back leaves two entries at 36: the first wins.
+    assert_eq!(file.at(36).map(|f| f.name.as_str()), Some("Close"));
+    assert_eq!(file.by_name("Duplicate").map(|f| f.lvo), Some(36));
+}

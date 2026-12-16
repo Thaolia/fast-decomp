@@ -607,11 +607,13 @@ information is never used by these commands except where `--pdb`/`--truth` names
 
 ## recomp
 
-`recomp FILE --out PATH.c [--embed-image] [--jobs N]`: the C of every function of an m68k image (RECOMP.md):
+`recomp FILE --out PATH.c [--embed-image] [--fd-dir DIR] [--jobs N]`: the C of every function of an m68k image (RECOMP.md):
 the runtime header, one `static void f_<hex>(fd_state *)` per function and `fd_dispatch`. The
 memory and the other hooks are the program's that embeds the file; `--embed-image` also writes the
 image's initial memory, relocations applied (`fd_segments`, `fd_num_segments`, `fd_entry`), so that the
-program reads no file at run time. Prints the number of
+program reads no file at run time. `--fd-dir DIR` (the `.fd` files of the other commands) makes an Amiga
+library call the files name reach the hook `fd_lib_call(s, "dos.library", "Open", 30)` and not
+`fd_unresolved` with an address. Prints the number of
 functions and bytes, and each operation not translated (`fd_unknown` in the C) on stderr. Other
 instruction sets are refused.
 

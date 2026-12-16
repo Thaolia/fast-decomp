@@ -6,6 +6,8 @@ cd "$(dirname "$0")"
 for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf; do
     vasmm68k_mot -quiet -no-opt -Fhunk -o "$name.o" "$name.s"
 done
+# The 68020 form (d32,a4) of a small-data access needs the full extension word.
+vasmm68k_mot -quiet -no-opt -m68020 -Fhunk -o smalldata.o smalldata.s
 vlink -bamigahunk -o prog prog.o
 vlink -bamigahunk -Rshort -o prog-short prog.o
 vlink -bamigahunk -s -o lib lib.o
@@ -30,4 +32,6 @@ vlink -bamigahunk -o libcall libcall.o
 vlink -bamigahunk -s -o libcall-stripped libcall.o
 vlink -bamigahunk -o pairs pairs.o
 vlink -bamigahunk -o strbuf strbuf.o
-rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o
+vlink -bamigahunk -o smalldata smalldata.o
+vlink -bamigahunk -s -o smalldata-stripped smalldata.o
+rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o

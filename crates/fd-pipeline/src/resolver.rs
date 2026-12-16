@@ -79,6 +79,8 @@ pub struct ImportSpecs {
     /// sorted by instruction.
     lvo_sites: Vec<(u64, bool, u32)>,
     lvo_specs: Vec<ImportSpec>,
+    /// Per `lvo_specs` entry, the library of its `.fd` file and the vector.
+    lvo_libs: Vec<(String, u32)>,
 }
 
 impl ImportSpecs {
@@ -186,6 +188,7 @@ impl ImportSpecs {
                     ctypes: (ctypes_start as u32, (self.ctypes.len() - ctypes_start) as u32),
                     ret_ctype: None,
                 });
+                self.lvo_libs.push((call.library.to_string(), call.func.lvo));
                 self.lvo_specs.len() as u32 - 1
             });
             self.lvo_sites.push((call.site, call.tail, index));
@@ -197,6 +200,14 @@ impl ImportSpecs {
     fn lvo_at(&self, site: Va, tail: bool) -> Option<u32> {
         let at = self.lvo_sites.binary_search_by_key(&(site.0, tail), |s| (s.0, s.1)).ok()?;
         Some(self.lvo_sites[at].2)
+    }
+
+    /// The library, the function and the vector of the library call at `site` (a call or a jump),
+    /// for the recompiler.
+    pub(crate) fn library_call_at(&self, site: Va) -> Option<(&str, &'static str, u32)> {
+        let at = self.lvo_at(site, false).or_else(|| self.lvo_at(site, true))? as usize;
+        let (library, lvo) = &self.lvo_libs[at];
+        Some((library, self.lvo_specs[at].name, *lvo))
     }
 
     /// The name of the library function called at `site`, for the text.

@@ -22,6 +22,29 @@ fn mask(bits: u32) -> u64 {
     if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
 }
 
+/// The C text of a named library call, the names as string literals.
+fn lib_call((library, name, lvo): &(String, String, u32)) -> String {
+    format!("fd_lib_call(s, {}, {}, {lvo});", c_string(library), c_string(name))
+}
+
+fn c_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            ' '..='~' => out.push(c),
+            _ => {
+                let _ = write!(out, "\\{:03o}", u32::from(c) & 0xff);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn lit(x: u64) -> String {
     format!("0x{x:x}ull")
 }
@@ -46,6 +69,9 @@ pub struct Context<'a> {
     /// Whether the function at an address returns a second time, into the code after the call,
     /// when its caller's callees `longjmp` (`setjmp`).
     pub returns_twice: &'a dyn Fn(u64) -> bool,
+    /// The library, function and vector of the library call at an instruction, when `.fd` files
+    /// name it: it is emitted as a call of the host's `fd_lib_call`.
+    pub library_call: &'a dyn Fn(u64) -> Option<(String, String, u32)>,
 }
 
 struct Emitter<'a> {
@@ -300,6 +326,10 @@ impl Emitter<'_> {
             }
             Op::TailCall | Op::IndirectJump => {
                 let site = func.site(data.site());
+                if let Some(call) = (self.ctx.library_call)(va) {
+                    let _ = writeln!(self.out, "    {}\n    return;", lib_call(&call));
+                    return;
+                }
                 match site.target {
                     Some(t) if op == Op::TailCall && (self.ctx.has_function)(t.0) => {
                         let _ = writeln!(self.out, "    {}(s);\n    return;", function_name(t.0));
@@ -372,6 +402,7 @@ impl Emitter<'_> {
                 0
             }
         };
+        let library = (self.ctx.library_call)(va);
         let m = lit(mask(u32::from(ptr_bits)));
         let resume = self.resume_point(inst).and_then(|r| self.resumes.iter().position(|&x| x == r));
         if let Some(k) = resume {
@@ -379,14 +410,17 @@ impl Emitter<'_> {
         }
         let _ = writeln!(self.out, "    s->r[{sp}] = (s->r[{sp}] - {bytes}) & {m};");
         let _ = writeln!(self.out, "    fd_store(s, s->r[{sp}], {bytes}, {});", lit(ret));
-        match site.target {
-            Some(t) if (self.ctx.has_function)(t.0) => {
+        match (library, site.target) {
+            (Some(call), _) => {
+                let _ = writeln!(self.out, "    {}", lib_call(&call));
+            }
+            (None, Some(t)) if (self.ctx.has_function)(t.0) => {
                 let _ = writeln!(self.out, "    {}(s);", function_name(t.0));
             }
-            Some(t) => {
+            (None, Some(t)) => {
                 let _ = writeln!(self.out, "    fd_dispatch(s, {});", lit(t.0));
             }
-            None => {
+            (None, None) => {
                 let target = v(func.args(inst)[0]);
                 let _ = writeln!(self.out, "    fd_dispatch(s, {target});");
             }

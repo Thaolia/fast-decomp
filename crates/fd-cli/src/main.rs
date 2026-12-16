@@ -207,14 +207,16 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "recomp",
-        usage: "recomp FILE --out PATH.c [--embed-image] [--jobs N]",
+        usage: "recomp FILE --out PATH.c [--embed-image] [--fd-dir DIR] [--jobs N]",
         about: "Recompiles every function to C that does what the register-form IR does (m68k images\n\
                 only): one C function per function, a dispatcher, and the runtime header inlined. The\n\
                 hooks the file declares (fd_load, fd_store, fd_trap, fd_unknown, fd_unresolved) are the\n\
                 program's to define. --embed-image also writes the image\'s initial memory into the C\n\
-                (fd_segments, fd_num_segments, fd_entry), for a program that reads no file. Prints\n\
-                what was not translated on standard error.",
-        flags: &[("--out", true), ("--embed-image", false), JOBS, NO_DEBUG, PROJECT, NO_PROJECT],
+                (fd_segments, fd_num_segments, fd_entry), for a program that reads no file. --fd-dir\n\
+                DIR names the Amiga library calls its .fd files cover: such a call reaches the hook\n\
+                fd_lib_call(s, library, name, vector) in place of fd_unresolved. Prints what was not\n\
+                translated on standard error.",
+        flags: &[("--out", true), ("--embed-image", false), JOBS, NO_DEBUG, FD_DIR, PROJECT, NO_PROJECT],
         run: cmd_recomp,
     },
     Command {

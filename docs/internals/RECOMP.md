@@ -54,6 +54,7 @@ across a call are not restored, and the lifted code keeps none between machine i
 | `fd_unknown(s, va, what)` | an operation the emitter cannot translate (counted, see below) |
 | `fd_trap(s, va, kind)` | the IR's `trap`/`trapif`, unreachable code |
 | `fd_unresolved(s, va, target)` | a call or jump to an address no recompiled function starts at; it may return, standing for the callee (a host function: it ends with `fd_host_return(s)`, which pops the return address and records it) |
+| `fd_lib_call(s, library, name, lvo)` | with `--fd-dir`, an Amiga library call the `.fd` files name: `fd_lib_call(s, "dos.library", "Open", 30)`; the same contract as `fd_unresolved` (stands for the callee, ends with `fd_host_return(s)`); only defined by hosts of files that contain such a call |
 
 Memory, the chip-set, interrupts and the ROM/RAM map are therefore the embedder's: the C is the
 CPU, nothing more. The generated prologue also defines `FD_SP` (the stack pointer's register number)
@@ -79,11 +80,24 @@ is one self-contained program (`tests/recomp.rs` does it for the `prog` fixture;
 tool of 1995 with 337 functions became a 1.3 MB static Linux executable that needs no Amiga file).
 
 A library call is a call to `base - n`, an address no function starts at, so it reaches
-`fd_unresolved` (a call that `--fd-dir` names in the decompiled text is the same call here: the
-recompiler works from the lifted IR and does not read the names): a host that stands for `exec.library` and `dos.library` implements the few routines
+`fd_unresolved` with that address (the base is a run-time value, so the host cannot tell which
+library it was): a host that stands for `exec.library` and `dos.library` implements the few routines
 a program calls in a `switch` over the offset (a small Linux host did that for a 1995 freeware Hunk
 tool: its recompiled C, built with gcc, ran and produced the same bytes as `sed`; the program and the
 host are local and not part of the repository).
+
+**With `--fd-dir DIR`** the calls and tail jumps that the `.fd` files name (M68K.md, *Library
+calls*, the same sites the decompiled text names) are emitted as
+`fd_lib_call(s, "dos.library", "Open", 30);` in place of the dispatch: the host switches on the
+library and function names, or on the vector within a library, instead of an address. The call
+pushes its return address as any call does; the hook stands for the callee and ends with
+`fd_host_return(s)` (a tail jump is the hook followed by a return). A call whose library is not
+told stays an `fd_dispatch` and reaches `fd_unresolved`, so a host keeps both hooks. The library
+string is the one the `.fd` file's name gives (`dos_lib.fd` is `dos.library`); nothing checks that
+the program meant that library, the evidence is the same as in the text (`likely`). Without the
+option the C is the same as before apart from the declaration of the hook in the runtime header.
+`crates/fd-pipeline/tests/recomp.rs` (`a_named_library_call_reaches_the_hook_with_its_names`) is a
+host that prints `dos.library Open 30` and returns a value in `d0`.
 
 Two larger freeware ports were recompiled the same way and compared with a native build of the same
 sources (programs, hosts and outputs are local): GNU `bc` 1.07.1 (318 functions; 400 random
