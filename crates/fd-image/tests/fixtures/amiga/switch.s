@@ -248,3 +248,34 @@ _pick9:
         rts
 .dflt9: moveq   #-9,d0
         rts
+
+; GCC's layout of `switch (n & 7)` over five cases (AROS): the guard is on the low byte
+; (`cmpi.b #4,d0` after `andi.b #7,d0`), and the register is zero-extended by `andi.l #$ff,d0`
+; before the doubling.
+;
+;   long pick10(long n)   as pick, with the values 121 to 125 and -10
+
+        xdef    _pick10
+_pick10:
+        move.l  4(sp),d0
+        andi.b  #7,d0
+        cmpi.b  #4,d0
+        bhi.s   .dflt10
+        andi.l  #$ff,d0
+        add.l   d0,d0
+        move.w  .tbl10(pc,d0.l),d0
+        jmp     .tbl10(pc,d0.w)
+.tbl10: dc.w    .l0-.tbl10,.l1-.tbl10,.l2-.tbl10,.l3-.tbl10,.l4-.tbl10
+.l0:    moveq   #121,d0
+        rts
+.l1:    moveq   #122,d0
+        rts
+.l2:    moveq   #123,d0
+        rts
+.l3:    moveq   #124,d0
+        rts
+.l4:    moveq   #125,d0
+        rts
+.dflt10:
+        moveq   #-10,d0
+        rts

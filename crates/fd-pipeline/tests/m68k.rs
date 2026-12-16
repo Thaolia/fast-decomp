@@ -150,9 +150,9 @@ fn frames_verify_with_a_32_bit_stack_pointer() {
 #[test]
 fn a_switch_compiled_to_a_jump_table_is_recovered() {
     let session = open("switch");
-    assert_eq!(session.program().stats().jump_tables, 9, "one table in each of the nine `pick`s");
+    assert_eq!(session.program().stats().jump_tables, 10, "one table in each of the ten `pick`s");
     assert_eq!(session.program().stats().jump_tables_unproven, 0, "their bounds are proven by the guards");
-    assert_eq!(session.program().functions().count(), 9, "the cases are part of the `pick`s");
+    assert_eq!(session.program().functions().count(), 10, "the cases are part of the `pick`s");
     let c = text(&session, "_pick");
     assert!(c.contains("switch"), "{c}");
     for value in ["10", "20", "30", "40"] {
@@ -185,6 +185,21 @@ fn a_guard_signed_on_both_sides_bounds_the_table() {
     let c = text(&session, "_pick9");
     assert!(c.contains("switch"), "{c}");
     for value in ["111", "112", "113", "114"] {
+        assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
+    }
+    assert!(!c.contains("unresolved"), "{c}");
+}
+
+/// A guard on the low byte reaches the index through `andi.l #$ff,d0`, which keeps that byte and
+/// clears the rest, as it does through `moveq #0,d0 ; move.b d1,d0` (`pick10` of `switch.s`, the
+/// way GCC compiles a switch on `n & 7`).
+#[test]
+fn a_byte_guard_reaches_the_index_through_a_mask() {
+    let session = open("switch");
+    assert_eq!(session.program().stats().jump_tables_unproven, 0, "every bound is proven by its guard");
+    let c = text(&session, "_pick10");
+    assert!(c.contains("switch"), "{c}");
+    for value in ["121", "122", "123", "124", "125"] {
         assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
     }
     assert!(!c.contains("unresolved"), "{c}");

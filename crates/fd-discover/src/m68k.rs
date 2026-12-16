@@ -637,6 +637,17 @@ fn multiple_cells(
     }
 }
 
+/// Whether `insn` is `andi #mask,dn` with the mask of exactly the width of a guard of `size`
+/// (`$ff` for a byte, `$ffff` for a word): it keeps what the guard bounds and clears the rest.
+fn is_mask_of(insn: &Insn, size: Size) -> bool {
+    let mask = match size {
+        Size::Byte => 0xff,
+        Size::Word => 0xffff,
+        _ => return false,
+    };
+    matches!(insn.ops[0], Operand::Ea(Ea::Imm(imm)) if imm.value as u32 == mask)
+}
+
 /// How one instruction changes what is known of the registers (see [`multiple_after`]).
 fn multiple_step(regs: &mut [Track; 16], insn: &Insn, size: Size, long: bool, max: u64) {
     let insn = *insn;
@@ -655,6 +666,11 @@ fn multiple_step(regs: &mut [Track; 16], insn: &Insn, size: Size, long: bool, ma
         (Op::Add | Op::Adda, Some(s), Some(d)) if long => {
             let times = regs[d].times.zip(regs[s].times).and_then(|(a, b)| a.checked_add(b));
             regs[d] = Track { times, ..Track::default() };
+        }
+        // `andi.l #$ff,dn` after a guard on the low byte (`#$ffff` for a word): the register is
+        // that byte, zero-extended, as `moveq #0,dn ; move.b` makes it.
+        (Op::Andi, None, Some(d)) if long && is_mask_of(&insn, size) => {
+            regs[d] = Track { times: regs[d].low, low: regs[d].low, zero: false };
         }
         (Op::Add, Some(s), Some(d)) if insn.size == Size::Word && s == d => {
             let times =
@@ -1071,5 +1087,21 @@ mod tests {
         assert_eq!(multiple_after_within(&add, Guarded::Reg(0), Size::Long, 0, 16), Some(2));
         assert_eq!(multiple_after_within(&add, Guarded::Reg(0), Size::Long, 0, 0x4000), None);
         assert_eq!(multiple_after(&add, Guarded::Reg(0), Size::Long, 0), None);
+    }
+
+    #[test]
+    fn a_mask_of_the_guard_width_zero_extends_the_guarded_value() {
+        // andi.l #$ff,d0 ; add.l d0,d0
+        let byte = path(&[0x02, 0x80, 0x00, 0x00, 0x00, 0xff, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&byte, Guarded::Reg(0), Size::Byte, 0), Some(2));
+        // the same mask after a guard on a word keeps bits the guard does not bound
+        assert_eq!(multiple_after(&byte, Guarded::Reg(0), Size::Word, 0), None);
+        // andi.l #$ffff,d0 ; add.l d0,d0 after a byte guard keeps bits 8..16
+        let wide = path(&[0x02, 0x80, 0x00, 0x00, 0xff, 0xff, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&wide, Guarded::Reg(0), Size::Byte, 0), None);
+        assert_eq!(multiple_after(&wide, Guarded::Reg(0), Size::Word, 0), Some(2));
+        // andi.w #$ff,d0 leaves the upper word alone
+        let word = path(&[0x02, 0x40, 0x00, 0xff, 0xd0, 0x80]);
+        assert_eq!(multiple_after(&word, Guarded::Reg(0), Size::Byte, 0), None);
     }
 }
