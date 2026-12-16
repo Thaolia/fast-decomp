@@ -29,6 +29,9 @@ pub(crate) struct PresentScratch {
     semantic_slots: Vec<(RegSet, RegSet)>,
     likely_roots: Vec<Inst>,
     direct: Vec<u8>,
+    /// Per value (with a second result register): whether an instruction computes with, stores
+    /// or tests it ([`real_reads`]).
+    read: Vec<bool>,
     /// `FrameInfo::calls` by instruction: (call, index), sorted.
     call_index: Vec<(Inst, u32)>,
     /// Per argument slot: the bits of the entry value the semantic and result markings demand.
@@ -202,8 +205,8 @@ pub(crate) fn present(
     marks.propagate(func, cfg, RESULT);
     record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
     // After the result marking: a value the first result reads is no value made for the second.
-    out.result.shape.pair =
-        s.variadic.is_none() && decide_pair(func, cfg, abi, ctx, exits, out, marks, &mut s.walk);
+    let pair = s.variadic.is_none() && decide_pair(func, cfg, abi, ctx, exits, out, marks, &mut s.walk);
+    out.result.shape.pair = pair;
 
     direct_uses(func, marks, out, &s.semantic_slots, &mut s.direct);
     // What reaches a weak candidate at a return (no marking: a `void` text has no result that
@@ -212,7 +215,20 @@ pub(crate) fn present(
     if let Some(reg) = own.candidate {
         returned_values(func, cfg, &[reg], &mut s.returned, &mut s.walk);
     }
-    call_results(func, abi, ctx, out, marks, &s.direct, own.candidate.map(|reg| (reg, &s.returned[..])));
+    if let (true, Some(&second)) = (abi.second_result_out, abi.int_results.get(1)) {
+        real_reads(func, cfg, second, &mut s.read);
+    }
+    call_results(
+        func,
+        cfg,
+        abi,
+        ctx,
+        out,
+        marks,
+        &s.direct,
+        &s.read,
+        own.candidate.map(|reg| (reg, &s.returned[..])),
+    );
     s.handed_stack = handed_stack(abi, out);
     params(func, cfg, abi, ctx, frame, out, marks, forwarded_params, RegSet::EMPTY, summary.reads, s);
     unread_values_from_parameters(func, abi, out);
@@ -1068,7 +1084,7 @@ fn call_args(
         semantic: RegSet::EMPTY,
         likely_use: RegSet::EMPTY,
         forwards_result: false,
-        result_use: [ResultUse::None; 2],
+        result_use: [ResultUse::None; 3],
         extra_passed,
         extra_constant,
         extra_prepared,
@@ -2059,10 +2075,11 @@ fn decide_result(
 
 /// Whether the function returns a value in the ABI's second integer result register beside the
 /// first (`AbiDesc::second_result_out`; `long long` in `d0:d1`): the register holds a value at
-/// every returning exit, a tail call is of a callee that returns a pair too, and some return
-/// leaves in it a value made for the caller ([`second_set_for_the_caller`]). A function whose
-/// callers read that register but whose code shows no such value (a leftover another use of it
-/// also reads) keeps the register out of its text.
+/// every returning exit and every tail call is of a callee that returns a pair too
+/// ([`second_values`] says what a value is). Two rules ([`PairRule`]): the function's own code
+/// shows a value made for the caller, or a caller reads the register after the call (return
+/// demand, decided by the pipeline: `InterfaceContext::pair`). A function that would be a pair
+/// if some callees were is no pair yet; `Interface::pair_candidates` says on which callees.
 #[allow(clippy::too_many_arguments)]
 fn decide_pair(
     func: &Function,
@@ -2070,10 +2087,11 @@ fn decide_pair(
     abi: &AbiDesc,
     ctx: &InterfaceContext,
     exits: &Exits,
-    out: &Interface,
+    out: &mut Interface,
     marks: &Relevance,
     walk: &mut Walk,
 ) -> bool {
+    out.pair_candidates.clear();
     let (Some(&first), Some(&second)) = (abi.int_results.first(), abi.int_results.get(1)) else {
         return false;
     };
@@ -2084,37 +2102,114 @@ fn decide_pair(
         || shape.reg != Some(first)
         || exits.returning == 0
         || !exits.value_everywhere.contains(second)
+        || ctx.pair == Some(false)
     {
         return false;
     }
-    let (mut returns, mut tail_pair) = (false, false);
-    for &block in cfg.rpo() {
-        let Some(term) = func.terminator(block) else { continue };
-        match func.op(term) {
-            Op::Return => returns = true,
-            Op::TailCall => {
-                let target = func.site(func.inst(term).site()).target;
-                // Another callee leaves in the register what it likes: no result of this function.
-                if !summary_pair(func, abi, ctx, term, target, true) {
-                    return false;
-                }
-                tail_pair = true;
-            }
-            _ => {}
-        }
+    let calls = &out.calls;
+    let candidates = &mut out.pair_candidates;
+    let own = pair_values(
+        func,
+        cfg,
+        abi,
+        ctx,
+        second,
+        marks,
+        walk,
+        PairRule::Own,
+        calls,
+        &mut candidates.own_needs,
+    );
+    if !own {
+        candidates.own_needs.clear();
+    } else if candidates.own_needs.is_empty() {
+        return true;
     }
-    if returns { second_set_for_the_caller(func, cfg, abi, ctx, second, marks, walk) } else { tail_pair }
+    candidates.own = own;
+    let demanded = pair_values(
+        func,
+        cfg,
+        abi,
+        ctx,
+        second,
+        marks,
+        walk,
+        PairRule::Demanded,
+        calls,
+        &mut candidates.demanded_needs,
+    );
+    if !demanded {
+        candidates.demanded_needs.clear();
+    }
+    candidates.demanded = demanded;
+    // The decision the pipeline took from the callers' reads: the callees it needed are pairs now.
+    ctx.pair == Some(true) && demanded && candidates.demanded_needs.is_empty()
 }
 
-/// Whether every returning exit holds in `reg` (the second integer result register) a value the
-/// code made for the caller, and some exit one that is no constant. Through block parameters,
-/// every leaf must be a constant, or a computation or a load nothing else in the function uses
-/// (or one moved back into the register after a call), or the second result of a callee that
-/// returns a pair and that nothing else reads. What the entry or a call left there, a partial
-/// write on top of such a value (`move.b (a0)+,d1`) and a value the function itself uses are a
-/// scratch register's contents, not a result: a constant alone (`moveq #0,d1`) is as often scratch.
-/// At most 64 values; beyond that, no.
-fn second_set_for_the_caller(
+/// What makes a value in the second result register a result of the function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairRule {
+    /// The function's own code shows a value made for the caller: a computation or a load that
+    /// nothing else in the function reads, no constant alone.
+    Own,
+    /// A caller reads the register after the call, which is the evidence: every value counts
+    /// (a constant, a value the function computes with, a copy of the first result), as long
+    /// as it is a value of the function's own and no input or left-over of the register.
+    Demanded,
+}
+
+/// What a callee must be for a function to hand its second result on.
+enum Need {
+    Pair,
+    /// A function (by address) that returns a pair once the pipeline has decided so.
+    Needs(Va),
+    /// A call through a pointer or to an address nothing is known of: it leaves the register as
+    /// it likes, an output the function hands on when callers read it.
+    Unknown,
+    No,
+}
+
+fn callee_need(
+    func: &Function,
+    ctx: &InterfaceContext,
+    calls: &[CallArgs],
+    call: Inst,
+    target: Option<Va>,
+    tail: bool,
+) -> Need {
+    let Some(callees) = ctx.callees else { return target.map_or(Need::Unknown, Need::Needs) };
+    let site = func.inst_va(call);
+    let pair_or_needs = |s: &Summary| match target {
+        _ if s.result.pair => Need::Pair,
+        Some(target) => Need::Needs(target),
+        None => Need::No,
+    };
+    match callees.callee(site, target, tail) {
+        Callee::Summary(s, _) if s.known => pair_or_needs(s),
+        Callee::Proto(..) | Callee::Opaque(_) => Need::No,
+        // A member of the function's own call-graph component: the text presents the callee's
+        // parameters once its summary is known; or a call through a register, to a known
+        // address (`callee_pair`).
+        _ => match target {
+            Some(va) if calls.iter().any(|c| c.call == call && c.presented) => {
+                match callees.presented(site, va).filter(|s| s.known) {
+                    Some(s) => pair_or_needs(s),
+                    None => Need::Needs(va),
+                }
+            }
+            Some(va) if callees.pair_at(va) => Need::Pair,
+            Some(va) => Need::Needs(va),
+            None => Need::Unknown,
+        },
+    }
+}
+
+/// Whether the function can return a pair by `rule`, with `needs`: the callees (by address) that
+/// must return one for it to. Every tail call is of a pair or of a callee in `needs` (a call
+/// through a pointer, for [`PairRule::Demanded`]), and every returning exit holds a value in
+/// `reg` ([`second_values`]).
+#[allow(clippy::too_many_arguments)]
+fn pair_values(
     func: &Function,
     cfg: &Cfg,
     abi: &AbiDesc,
@@ -2122,6 +2217,78 @@ fn second_set_for_the_caller(
     reg: RegId,
     marks: &Relevance,
     walk: &mut Walk,
+    rule: PairRule,
+    calls: &[CallArgs],
+    needs: &mut Vec<Va>,
+) -> bool {
+    needs.clear();
+    let (mut returns, mut tail_pair) = (false, false);
+    for &block in cfg.rpo() {
+        let Some(term) = func.terminator(block) else { continue };
+        match func.op(term) {
+            Op::Return => returns = true,
+            Op::TailCall => {
+                let target = func.site(func.inst(term).site()).target;
+                match callee_need(func, ctx, calls, term, target, true) {
+                    Need::Pair => {}
+                    Need::Needs(va) => push_need(needs, va),
+                    Need::Unknown if rule == PairRule::Demanded => {}
+                    _ => return false,
+                }
+                tail_pair = true;
+            }
+            _ => {}
+        }
+    }
+    if returns { second_values(func, cfg, abi, ctx, reg, marks, walk, rule, calls, needs) } else { tail_pair }
+}
+
+fn push_need(needs: &mut Vec<Va>, va: Va) {
+    if !needs.contains(&va) {
+        needs.push(va);
+    }
+}
+
+/// Whether the expression `v` reads the entry value of `reg` (at most 256 operations; beyond, it
+/// does).
+fn reads_entry(func: &Function, v: Inst, reg: RegId, budget: &mut u32) -> bool {
+    let Some(left) = budget.checked_sub(1) else { return true };
+    *budget = left;
+    let data = func.inst(v);
+    match data.op {
+        Op::EntryReg | Op::EffectDef => data.reg() == reg,
+        Op::Param | Op::CallDef | Op::Const | Op::ConstWide => false,
+        _ => func.args(v).iter().any(|&arg| reads_entry(func, arg, reg, budget)),
+    }
+}
+
+/// Whether every returning exit holds in `reg` (the second integer result register) a value that
+/// is the function's result by `rule`, and some exit one that is not a constant (for
+/// [`PairRule::Own`]). Through block parameters, every leaf must be
+///
+/// - a constant, or a computation or a load nothing else in the function uses (or one moved back
+///   into the register after a call); [`PairRule::Demanded`]: any value, not computed from the
+///   register's own entry value;
+/// - or the second result of a callee, when the first result is returned unchanged from the same
+///   call (`return f(..)`) and the callee returns a pair, is a function that must (`needs`), or
+///   (`Demanded`) is not known. For `Own` nothing else may read that second result.
+///
+/// What the entry or another call left there, a partial write on top of such a value
+/// (`move.b (a0)+,d1`), a path that does not set the register at all, and (`Own`) a value the
+/// function itself uses are a scratch register's contents, not a result: a constant alone
+/// (`moveq #0,d1`) is as often scratch. At most 64 values; beyond that, no.
+#[allow(clippy::too_many_arguments)]
+fn second_values(
+    func: &Function,
+    cfg: &Cfg,
+    abi: &AbiDesc,
+    ctx: &InterfaceContext,
+    reg: RegId,
+    marks: &Relevance,
+    walk: &mut Walk,
+    rule: PairRule,
+    calls: &[CallArgs],
+    needs: &mut Vec<Va>,
 ) -> bool {
     walk.visited.clear();
     walk.stack.clear();
@@ -2135,6 +2302,7 @@ fn second_set_for_the_caller(
         }
     }
     let used = |v: Inst| marks.marked(v, SEMANTIC) || marks.marked(v, LIKELY) || marks.marked(v, RESULT);
+    let demanded = rule == PairRule::Demanded;
     let mut made = false;
     while let (Some(top), Some(at)) = (walk.stack.pop(), walk.at.pop()) {
         if walk.visited.contains(&top) {
@@ -2152,8 +2320,11 @@ fn second_set_for_the_caller(
         }
         let data = func.inst(v);
         match data.op {
-            Op::Const | Op::ConstWide => {}
-            Op::Undef | Op::Insert => return false,
+            Op::Const | Op::ConstWide => made |= demanded,
+            Op::Undef => return false,
+            // A partial write is the register's old value with a part replaced: no value of the
+            // function's own unless the old value is (`reads_entry` looks).
+            Op::Insert if !demanded => return false,
             Op::EntryReg | Op::EffectDef if data.reg() == reg => return false,
             Op::CallDef if data.reg() == reg => {
                 let call = func.args(v)[0];
@@ -2161,11 +2332,14 @@ fn second_set_for_the_caller(
                 // Left in the register by a call whose first result is returned unchanged too:
                 // `return f(..)`. A function that computes with the first result leaves the
                 // second one as scratch.
-                if !unused
-                    || !summary_pair(func, abi, ctx, call, target, false)
-                    || !returns_call_result(func, cfg, call, abi.int_results[0])
-                {
+                if (!unused && !demanded) || !returns_call_result(func, cfg, call, abi.int_results[0]) {
                     return false;
+                }
+                match callee_need(func, ctx, calls, call, target, false) {
+                    Need::Pair => {}
+                    Need::Needs(va) => push_need(needs, va),
+                    Need::Unknown if demanded => {}
+                    _ => return false,
                 }
                 made = true;
             }
@@ -2179,6 +2353,12 @@ fn second_set_for_the_caller(
                         walk.at.push(pred);
                     }
                 }
+            }
+            _ if demanded => {
+                if reads_entry(func, v, reg, &mut 256) {
+                    return false;
+                }
+                made = true;
             }
             _ if unused || crosses_call(func, at, v, reg) => made = true,
             _ => return false,
@@ -2653,17 +2833,69 @@ fn returned_values(func: &Function, cfg: &Cfg, regs: &[RegId], marks: &mut Vec<u
 
 const RETURNED: u8 = 1;
 
+/// Per value: whether an instruction other than a call or a block parameter uses it (computes
+/// with it, stores it, tests it, returns it in a register other than `second`), directly or as an
+/// argument of a block whose parameter is used so.
+fn real_reads(func: &Function, cfg: &Cfg, second: RegId, read: &mut Vec<bool>) {
+    read.clear();
+    read.resize(func.num_insts(), false);
+    for block in func.blocks() {
+        for inst in func.block_insts(block) {
+            match func.op(inst) {
+                Op::Call | Op::TailCall | Op::Unknown | Op::Param => {}
+                Op::Return => {
+                    let regs = func.site_reads(func.inst(inst).site());
+                    for (&arg, &reg) in func.args(inst).iter().rev().zip(regs.iter().rev()) {
+                        if reg != second {
+                            read[arg.index()] = true;
+                        }
+                    }
+                }
+                _ => {
+                    for &arg in func.args(inst) {
+                        read[arg.index()] = true;
+                    }
+                }
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &block in cfg.rpo() {
+            for (index, param) in func.block_params(block).enumerate() {
+                if !read[param.index()] {
+                    continue;
+                }
+                for (&pred, &edge) in cfg.preds(block).iter().zip(cfg.pred_edges(block)) {
+                    if let Some(&arg) = func.edge_args(edge).get(index).filter(|_| cfg.is_reachable(pred))
+                        && !core::mem::replace(&mut read[arg.index()], true)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
 /// Which result registers of each call are used.
+#[allow(clippy::too_many_arguments)]
 fn call_results(
     func: &Function,
+    cfg: &Cfg,
     abi: &AbiDesc,
     ctx: &InterfaceContext,
     out: &mut Interface,
     marks: &Relevance,
     direct: &[u8],
+    read: &[bool],
     // The weak candidate's register and what reaches it at a return (`returned_values`).
     candidate: Option<(RegId, &[u8])>,
 ) {
+    let out_pair = out.result.shape.pair;
     for call in &mut out.calls {
         let callee = ctx
             .callees
@@ -2683,8 +2915,14 @@ fn call_results(
         let pair = callee_pair(func, abi, ctx, call);
         if call.tail {
             call.forwards_result = true;
-            call.result_use = [ResultUse::Forwarded; 2];
-            if pair {
+            call.result_use = [ResultUse::Forwarded; 3];
+            if !abi.second_result_out {
+                call.result_use[2] = ResultUse::None;
+            }
+            // A callee nothing is known of, in a function that returns a pair whose callers read
+            // the second register: the pointer goes on to it, as to any other output.
+            let unknown = out_pair && call.target.is_none() && matches!(callee, Callee::Unknown);
+            if pair || unknown {
                 call.results = pair_results(abi);
             }
             continue;
@@ -2720,11 +2958,25 @@ fn call_results(
                 Some(0)
             } else if abi.vec_results.first() == Some(&reg) {
                 Some(1)
+            } else if abi.second_result_out && abi.int_results.get(1) == Some(&reg) {
+                Some(2)
             } else {
                 None
             };
             if let Some(class) = class {
-                let level = if marks.marked(inst, SEMANTIC) && !call.likely_use.contains(reg) {
+                let level = if class == 2 {
+                    // The other half of a pair is evidence only when the code computes with it
+                    // (`d0 + d1`, a store, a test): an argument of a call that reads it as one
+                    // of its registers is the callee's own guess (premise P1), and it is
+                    // passed on when the function returns it unchanged in the same register.
+                    if read.get(inst.index()).copied().unwrap_or(false) {
+                        ResultUse::Semantic
+                    } else if returns_call_result(func, cfg, call.call, reg) {
+                        ResultUse::Forwarded
+                    } else {
+                        ResultUse::None
+                    }
+                } else if marks.marked(inst, SEMANTIC) && !call.likely_use.contains(reg) {
                     ResultUse::Semantic
                 } else if semantic {
                     ResultUse::Likely
@@ -2769,22 +3021,6 @@ fn returns_call_result(func: &Function, cfg: &Cfg, call: Inst, reg: RegId) -> bo
     })
 }
 
-/// Whether the callee of the call or tail call `inst` has a published summary that says it
-/// returns a pair ([`ResultShape::pair`]).
-fn summary_pair(
-    func: &Function,
-    abi: &AbiDesc,
-    ctx: &InterfaceContext,
-    inst: Inst,
-    target: Option<Va>,
-    tail: bool,
-) -> bool {
-    abi.second_result_out
-        && ctx.callees.is_some_and(|c| {
-            matches!(c.callee(func.inst_va(inst), target, tail), Callee::Summary(s, _) if s.known && s.result.pair)
-        })
-}
-
 /// Whether the callee of `call` returns a pair: its summary says so, or, for a call the text
 /// presents with the summary of a member of the caller's own component, the published one.
 fn callee_pair(func: &Function, abi: &AbiDesc, ctx: &InterfaceContext, call: &CallArgs) -> bool {
@@ -2796,6 +3032,7 @@ fn callee_pair(func: &Function, abi: &AbiDesc, ctx: &InterfaceContext, call: &Ca
             .target
             .and_then(|target| callees.presented(site, target))
             .is_some_and(|s| s.known && s.result.pair),
+        Callee::Unknown => call.target.is_some_and(|target| callees.pair_at(target)),
         _ => false,
     }
 }

@@ -236,6 +236,11 @@ impl ImportSpecs {
         self.helpers.sort_unstable_by_key(|h| h.0);
     }
 
+    /// Whether callers see the function through a runtime helper's prototype, not its summary.
+    pub(crate) fn is_helper(&self, id: FuncId) -> bool {
+        self.helper_of(id).is_some()
+    }
+
     fn helper_of(&self, id: FuncId) -> Option<&ImportSpec> {
         let at = self.helpers.binary_search_by_key(&id, |h| h.0).ok()?;
         Some(&self.helpers[at].1)
@@ -884,6 +889,19 @@ impl CalleeFacts for Resolver<'_> {
             Target::Opaque(summary, _) => Callee::Opaque(summary),
             Target::Unknown => Callee::Unknown,
         }
+    }
+
+    fn pair_at(&self, target: Va) -> bool {
+        let Some(callees) = self.callees.filter(|c| c.presented) else { return false };
+        let Some(id) = self.program.function_at(target) else { return false };
+        if self.program.function(id).thunk_import().is_some() || self.imports.helper_of(id).is_some() {
+            return false;
+        }
+        match callees.overrides.binary_search_by_key(&id, |o| o.0) {
+            Ok(at) => Some(&callees.overrides[at].1),
+            Err(_) => callees.summaries[id.index()].get(),
+        }
+        .is_some_and(|s| s.known && s.result.pair)
     }
 
     fn presented(&self, site: Va, target: Va) -> Option<&Summary> {

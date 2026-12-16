@@ -2,6 +2,8 @@
 //! once every function has been analysed. A function's result decision can then change: a
 //! `likely` value nobody reads becomes `void`, one a caller computes with becomes proven.
 
+use std::sync::OnceLock;
+
 use fd_analysis::interface::{ParamShape, ResultDemand, ResultDemands, ResultKind, Summary};
 use fd_analysis::types::{CallKinds, KindDemand};
 use fd_core::Va;
@@ -14,8 +16,8 @@ use crate::worker::Use;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DemandRecord {
     /// Per direct call or tail call: the callee and the use of its integer and vector result
-    /// registers.
-    pub(crate) uses: Box<[(FuncId, [Use; 2])]>,
+    /// registers, and of the second integer one (the other half of a pair).
+    pub(crate) uses: Box<[(FuncId, [Use; 3])]>,
     /// Per direct call or tail call of a callee whose parameter list is "at least these": the
     /// callee, the argument slots beyond its list the call sets for it, those it holds a
     /// constant in that may be older than the call, those that hold another value of the
@@ -38,6 +40,16 @@ pub(crate) struct DemandRecord {
     /// Per direct call of a callee with a summary that shows something: what the function passes
     /// and how it uses the result (kind demand, TYPES.md section 3a).
     pub(crate) kinds: Box<[CallKind]>,
+    /// The function could return a pair (`PairCandidates`), the callees that must as functions.
+    pub(crate) pair: Option<Box<PairRecord>>,
+}
+
+/// `Interface::pair_candidates` with the callees by id: `None`, not a candidate by that rule
+/// (or a callee that is no function of the image, which no decision can make a pair).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PairRecord {
+    pub(crate) own: Option<Box<[FuncId]>>,
+    pub(crate) demanded: Option<Box<[FuncId]>>,
 }
 
 /// [`crate::worker::Guess`] with the callee by id.
@@ -56,14 +68,16 @@ pub(crate) const WEAK_CANDIDATE: u8 = 2;
 pub(crate) const UNUSED_VOIDS: u8 = 3;
 
 impl DemandRecord {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         program: &Program,
-        calls: &[(Va, [Use; 2], [u16; 6])],
+        calls: &[(Va, [Use; 3], [u16; 6])],
         guesses: &[crate::worker::Guess],
         vcall_uses: &[(u64, [Use; 2])],
         addresses: &[u64],
         sensitive: Option<u8>,
         kinds: &[CallKinds],
+        pair: &fd_analysis::interface::PairCandidates,
     ) -> Self {
         let extra = calls
             .iter()
@@ -90,7 +104,16 @@ impl DemandRecord {
                 program.function_at(k.target).map(|f| CallKind(f, k.ptr_args, k.other_args, result))
             })
             .collect();
-        DemandRecord { uses, extra, guesses, vcall_uses: vcall_uses.into(), taken, sensitive, kinds }
+        let ids = |needs: &[Va]| -> Option<Box<[FuncId]>> {
+            needs.iter().map(|&va| program.function_at(va)).collect()
+        };
+        let pair = (pair.own || pair.demanded).then(|| {
+            Box::new(PairRecord {
+                own: pair.own.then(|| ids(&pair.own_needs)).flatten(),
+                demanded: pair.demanded.then(|| ids(&pair.demanded_needs)).flatten(),
+            })
+        });
+        DemandRecord { uses, extra, guesses, vcall_uses: vcall_uses.into(), taken, sensitive, kinds, pair }
     }
 }
 
@@ -136,7 +159,7 @@ fn callers(
     program: &Program,
     image: &Image,
     records: &[Option<&DemandRecord>],
-) -> (Vec<bool>, [Vec<Use>; 2], Vec<(FuncId, FuncId, usize)>) {
+) -> (Vec<bool>, [Vec<Use>; 3], Vec<(FuncId, FuncId, usize)>) {
     let n = program.num_functions();
     let mut open = vec![false; n];
     let mark = |va: u64, open: &mut Vec<bool>| {
@@ -156,7 +179,7 @@ fn callers(
         mark(slot.target, &mut open);
     }
     let mut forwards: Vec<(FuncId, FuncId, usize)> = Vec::new();
-    let mut level = [vec![Use::None; n], vec![Use::None; n]];
+    let mut level = [vec![Use::None; n], vec![Use::None; n], vec![Use::None; n]];
     let mut has_callers = vec![false; n];
     for (caller, record) in records.iter().enumerate() {
         let Some(record) = record else { continue };
@@ -197,7 +220,8 @@ pub(crate) struct SlotFamily {
 }
 
 /// The demand of every function (by id) from the records of all of them (`None`: the function
-/// was not processed), and per function whether its callers are all known. Callers are complete
+/// was not processed), the demand on the second integer result register of each (the other half
+/// of a pair), and per function whether its callers are all known. Callers are complete
 /// only for a function that is not exported, not an entry point, not the target of a relocated
 /// pointer and whose address no function uses as a value, and that has at least one direct
 /// caller. A result register is `Unused` only when no caller can read it: any use as an
@@ -232,7 +256,7 @@ pub(crate) fn compute(
     proven_void: &dyn Fn(usize) -> bool,
     agree: bool,
     slots: &[SlotFamily],
-) -> (Vec<ResultDemands>, Vec<bool>, Vec<bool>) {
+) -> (Vec<ResultDemands>, Vec<ResultDemand>, Vec<bool>, Vec<bool>) {
     let n = program.num_functions();
     // Both fixpoints below are of monotone systems: the order of the edges changes only how many
     // passes they take, not the result.
@@ -277,7 +301,7 @@ pub(crate) fn compute(
             }
         }
     }
-    let mut per_class: [Vec<ResultDemand>; 2] = [Vec::new(), Vec::new()];
+    let mut per_class: [Vec<ResultDemand>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (class, level) in levels.iter_mut().enumerate() {
         if class == 0 {
             for &(callee, caller, c) in &edges {
@@ -337,7 +361,62 @@ pub(crate) fn compute(
             ResultDemands { int, vec: per_class[1][f] }
         })
         .collect();
-    (demands, complete, slot_void)
+    (demands, std::mem::take(&mut per_class[2]), complete, slot_void)
+}
+
+/// Which functions return a pair once the callers' reads of the second result register are
+/// counted (M68K.md, "Limits and next steps"): per function `None` when the first pass found it no
+/// candidate, else whether it is a pair. A candidate is a function whose own code makes it a pair
+/// when some callees are ([`PairRecord::own`]), or that a caller's proven read of the second
+/// register makes one ([`PairRecord::demanded`]: its first result is still printed, every value in
+/// the register is a value of its own); in both, each callee it needs must be a pair too, and
+/// the callers must see the function through its summary (`seen_by_callers`). A
+/// greatest fixpoint: a recursion, or a chain of tail calls ending in a function a reader
+/// proves, is all pairs or none.
+pub(crate) fn pairs(
+    abi: &fd_ir::AbiDesc,
+    summaries: &[OnceLock<Summary>],
+    records: &[Option<&DemandRecord>],
+    second: &[ResultDemand],
+    first: &[ResultDemands],
+    seen_by_callers: &dyn Fn(FuncId) -> bool,
+) -> Vec<Option<bool>> {
+    let n = records.len();
+    let mut decided: Vec<Option<bool>> = vec![None; n];
+    if !abi.second_result_out {
+        return decided;
+    }
+    let published = |f: FuncId| summaries[f.index()].get().is_some_and(|s| s.known && s.result.pair);
+    for (f, record) in records.iter().enumerate() {
+        let Some(pair) = record.and_then(|r| r.pair.as_deref()) else { continue };
+        if (pair.own.is_none() && pair.demanded.is_none()) || !seen_by_callers(FuncId::from_u32(f as u32)) {
+            continue;
+        }
+        // (A function the callers see through a prototype, a runtime helper or an import thunk,
+        // has no summary for them: its text cannot take an argument they do not pass.)
+        decided[f] = Some(true);
+    }
+    // Whether `f` is a pair on the decisions so far: the rule of its own code, or the readers'.
+    let holds = |f: usize, decided: &[Option<bool>]| {
+        let Some(record) = records[f].and_then(|r| r.pair.as_deref()) else { return false };
+        let pair = |g: &FuncId| published(*g) || decided[g.index()] == Some(true);
+        record.own.as_deref().is_some_and(|needs| needs.iter().all(pair))
+            || (second[f] == ResultDemand::UsedProven
+                && first[f].int != ResultDemand::Unused
+                && record.demanded.as_deref().is_some_and(|needs| needs.iter().all(pair)))
+    };
+    loop {
+        let mut changed = false;
+        for f in 0..n {
+            if decided[f] == Some(true) && !holds(f, &decided) {
+                decided[f] = Some(false);
+                changed = true;
+            }
+        }
+        if !changed {
+            return decided;
+        }
+    }
 }
 
 /// Passed-on parameters (INTERFACE.md section 3): per function, the argument slots its summary
@@ -647,7 +726,7 @@ mod tests {
     /// A caller's record: per call the callee and what the call holds in the callee's extra
     /// slots (set, constant, prepared, set again, forwards).
     fn record(calls: &[(u32, [u16; 4], u32)]) -> DemandRecord {
-        let uses = calls.iter().map(|c| (FuncId::from_u32(c.0), [Use::None; 2])).collect();
+        let uses = calls.iter().map(|c| (FuncId::from_u32(c.0), [Use::None; 3])).collect();
         let extra = calls
             .iter()
             .map(|&(callee, [set, constant, prepared, again], forwards)| {

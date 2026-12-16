@@ -670,6 +670,14 @@ caller uses it (a caller that returns it unchanged counts as its own callers' de
 fixpoint), `Unused` when the function has direct callers, none of which uses it, and is not
 exported, an entry point or address-taken; otherwise `Unknown` (`ResultDemands { int, vec }`).
 
+On an ABI with `AbiDesc::second_result_out` the second integer result register (`d1`) is a third
+class (`CallArgs::result_use[2]`, the third demand `demand::compute` returns). It only counts when
+an instruction other than a call computes with, stores or tests the callee's `d1` (`real_reads`:
+an argument of a call that "reads" `d1` is the callee's own guess, premise P1, and is no read), or
+a caller returns it unchanged in `d1` (forwarded, like a tail call, so a chain's readers reach its
+last link). That evidence turns a function whose code shows no value made for the caller into a
+pair (`PairRule::Demanded`, M68K.md "Limits and next steps").
+
 Two rules decide what demand may do with a `likely` value (both measured below):
 
 - **A result is `Unused` only when no caller can read it.** Any use of the register a caller
@@ -1239,7 +1247,8 @@ instead of once per block; fixed (output unchanged).
   `ResultFact::regs` `[d0, d1]` (printed `uint32_t f(.., uint32_t *out_d1)`, `*out_d1 = e;` before
   each `return`), and every call of it lists both registers in `CallArgs::results` whether or not
   the caller reads `d1`, so the call passes `/*out d1*/ &v` or `NULL` (M68K.md, "Limits"). The
-  evidence is the callee's code alone, not return demand: see there for what it misses.
+  evidence is the callee's code, or a caller that computes with, stores or tests `d1` after the
+  call (a third return-demand class, section 5): see there for the rules and what they miss.
   `check_likely` keeps the second register of a pair when it takes the likely result back.
 - A constant in an argument register counts as set for a call only when a call that changes the
   register lies between the constant's definition and the call (`set_again`): the IR keeps one
