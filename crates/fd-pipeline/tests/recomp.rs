@@ -60,11 +60,16 @@ static uint32_t call(uint64_t f, int n, const uint32_t *args) {
 "#;
 
 fn run(c: &str, main: &str) -> String {
+    run_with_hooks(c, "", main)
+}
+
+/// [`run`] with more file-scope C (hooks) after the harness.
+fn run_with_hooks(c: &str, hooks: &str, main: &str) -> String {
     if !fd_testkit::cc::cc_available() {
         eprintln!("skipped: no host cc");
         return String::new();
     }
-    let source = format!("{c}\n{HARNESS}\nint main(void) {{ reset();\n{main}\nreturn 0; }}\n");
+    let source = format!("{c}\n{HARNESS}\n{hooks}\nint main(void) {{ reset();\n{main}\nreturn 0; }}\n");
     let exe = fd_testkit::cc::compile_c(&source, &["-O1", "-w"]).unwrap_or_else(|e| panic!("{e}"));
     let out = Command::new(exe).output().expect("run");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -222,4 +227,37 @@ fn a_longjmp_resumes_the_function_that_called_setjmp() {
         return;
     }
     assert_eq!(text, "0 103 106 109 \n");
+}
+
+fn open_with_fd(name: &str) -> Session {
+    let fixtures = format!("{}/../fd-image/tests/fixtures/amiga", env!("CARGO_MANIFEST_DIR"));
+    let options = Options { jobs: 2, fd_dir: Some(format!("{fixtures}/fd").into()), ..Options::default() };
+    fd_pipeline::open(Path::new(&format!("{fixtures}/{name}")), &options).expect("open")
+}
+
+/// With `--fd-dir` a library call reaches `fd_lib_call` with the library, the function and the
+/// vector, so a host switches on names; without it the call is the unresolved address it was.
+/// `_work` of `libcall.s` calls `Open`, `Read` and `Close` through `_DOSBase`; `_pass` calls
+/// through an `a6` nothing names and stays on `fd_unresolved`.
+#[test]
+fn a_named_library_call_reaches_the_hook_with_its_names() {
+    let plain = open("libcall").recompile().expect("recompile").c;
+    assert!(!plain.contains("fd_lib_call(s,"), "no hook call without --fd-dir");
+    let c = open_with_fd("libcall").recompile().expect("recompile").c;
+    assert!(c.contains("fd_lib_call(s, \"dos.library\", \"Open\", 30);"), "{c}");
+    assert!(c.contains("fd_lib_call(s, \"exec.library\", \"OpenLibrary\", 552);"), "{c}");
+    // The tail jump of `_closeit` is a hook call followed by the return.
+    assert!(c.contains("fd_lib_call(s, \"dos.library\", \"Close\", 36);\n    return;"), "{c}");
+    let hooks = r#"
+void fd_lib_call(fd_state *s, const char *lib, const char *name, uint32_t lvo) {
+    printf("%s %s %u\n", lib, name, (unsigned)lvo);
+    s->r[D0] = 7;
+    fd_host_return(s);
+}
+"#;
+    let text = run_with_hooks(&c, hooks, "printf(\"result %u\\n\", (unsigned)CALL(0x200040, 0));");
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "dos.library Open 30\ndos.library Read 42\ndos.library Close 36\nresult 7\n");
 }

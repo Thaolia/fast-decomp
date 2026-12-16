@@ -477,6 +477,71 @@ fn the_functions_with_named_library_calls_verify() {
     assert_eq!(sink.texts().count(), 5);
 }
 
+/// Small-data programs (`smalldata.s`): a4 is set once by the start-up code and the library bases
+/// are `d(a4)` globals, as a 16-bit displacement and as a 32-bit one. The call through the base
+/// the program stored is named, and so is the `OpenLibrary` the base was stored from.
+#[test]
+fn a_base_loaded_through_the_small_data_register_is_named() {
+    let session = open_with_fd("smalldata");
+    let start = text(&session, "_start");
+    assert!(start.contains("OpenLibrary(0x"), "{start}");
+    assert!(!start.contains("(fn_t)"), "{start}");
+    let work = text(&session, "_sdwork");
+    assert!(work.contains("Open(0x"), "{work}");
+    let wide = text(&session, "_wide");
+    assert!(wide.contains("Close(0) /* likely */"), "{wide}");
+}
+
+/// A stripped program names its globals by the string `OpenLibrary` was given: the store went
+/// through `d(a4)` too.
+#[test]
+fn the_library_stored_through_the_small_data_register_names_the_calls_through_it() {
+    let session = open_with_fd("smalldata-stripped");
+    let work = text_at(&session, 0x200040);
+    assert!(work.contains("Open(0x"), "{work}");
+    let wide = text_at(&session, 0x200076);
+    assert!(wide.contains("Close(0) /* likely */"), "{wide}");
+}
+
+/// A function whose callers all load `a6` with the same library is called with that library; one
+/// whose callers disagree is not (`ambig` is called with dos.library and with graphics.library).
+#[test]
+fn a_base_every_caller_passes_in_a6_is_the_base_of_the_callee() {
+    let session = open_with_fd("smalldata");
+    let inner = text(&session, "_inner");
+    assert!(inner.contains("Close(") && !inner.contains("(fn_t)"), "{inner}");
+    let ambig = text(&session, "_ambig");
+    assert!(ambig.contains("(fn_t)") && !ambig.contains("Open(") && !ambig.contains("BltBitMap"), "{ambig}");
+}
+
+/// A function that returns a global holding a library base, or the result of `OpenLibrary`, gives
+/// its callers that base in `d0`.
+#[test]
+fn a_base_a_callee_returns_in_d0_names_the_calls_through_it() {
+    let session = open_with_fd("smalldata");
+    let fromret = text(&session, "_fromret");
+    assert!(fromret.contains("Read(") && !fromret.contains("(fn_t)"), "{fromret}");
+    let fromopen = text(&session, "_fromopen");
+    assert!(fromopen.contains("Close(") && !fromopen.contains("(fn_t)"), "{fromopen}");
+}
+
+/// The functions whose library calls the new sources name verify like the others.
+#[test]
+fn the_small_data_functions_verify() {
+    let session = open_with_fd("smalldata");
+    let verify = RunOptions {
+        func: FuncOptions {
+            verify: Some(VerifyOptions { equiv_runs: 8, ..VerifyOptions::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sink = MemorySink::default();
+    let stats = session.run(&verify, &mut sink).expect("run");
+    assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+    assert_eq!(sink.texts().count(), 10);
+}
+
 /// A directory that cannot be read is an error, and `.fd` lines that cannot be read are reported.
 #[test]
 fn an_unreadable_fd_directory_is_an_error_and_bad_lines_are_reported() {

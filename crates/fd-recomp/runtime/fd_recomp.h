@@ -35,6 +35,11 @@ extern void fd_trap(fd_state *s, uint64_t va, const char *kind) FD_NORETURN;
  * (a library routine) does, and must leave the machine as the callee's return would, the
  * return address popped. */
 extern void fd_unresolved(fd_state *s, uint64_t va, uint64_t target);
+/* A library call that `--fd-dir` names (an Amiga `jsr -n(a6)`): `library` is `dos.library`,
+ * `name` the function (`Open`) and `lvo` the vector offset (30). It stands for the callee as
+ * `fd_unresolved` does, and ends with `fd_host_return(s)`. Only files that have such a call
+ * use it. */
+extern void fd_lib_call(fd_state *s, const char *library, const char *name, uint32_t lvo);
 
 /* ---- generated: the function starting at `addr`, run to its return --------------------------- */
 void fd_dispatch(fd_state *s, uint64_t addr);

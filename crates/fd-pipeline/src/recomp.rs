@@ -54,11 +54,16 @@ impl Session {
             .map(|s| s.va)
             .collect();
         let returns_twice = |va: u64| setjmps.contains(&va);
+        let library_call = |va: u64| {
+            let (library, name, lvo) = self.imports.library_call_at(fd_core::Va(va))?;
+            Some((library.to_string(), name.to_string(), lvo))
+        };
         let ctx = fd_recomp::Context {
             sp: abi.sp,
             insn_len: &insn_len,
             has_function: &has_function,
             returns_twice: &returns_twice,
+            library_call: &library_call,
         };
         let mut c = fd_recomp::file_prologue(
             abi.isa.regs.len(),

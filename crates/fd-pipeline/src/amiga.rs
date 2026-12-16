@@ -11,6 +11,15 @@
 //!   there (`move.l d0,_DOSBase`);
 //! - the result of `OpenLibrary` itself, still in `d0` (`move.l d0,a6`).
 //!
+//! Three more sources widen what the three can reach:
+//!
+//! - a small-data global (`move.l _DOSBase(a4),a6`): `a4` is the constant the program's entry
+//!   function loads into it (`lea ___LinkerDB,a4`), assumed to hold at every function's start,
+//!   and `d(a4)` is the global at that address;
+//! - a function that returns a library base in `d0` (a global's value, or the result of
+//!   `OpenLibrary`) gives its callers that base;
+//! - a function whose every caller passes the same base in `a6` starts with it.
+//!
 //! When the two ways to name a global disagree, or a global is given two libraries, the call stays
 //! indirect: no library is guessed. The table of the globals is built by running the scan again
 //! until it stops growing (a `_SysBase` stored from `4.w` in a start-up routine makes the
@@ -18,11 +27,11 @@
 
 use std::path::Path;
 
-use fd_core::{FgBlock, FuncGraph, FuncGraphBuilder};
+use fd_core::{FgBlock, FuncGraph, FuncGraphBuilder, Va};
 use fd_discover::Program;
 use fd_image::Image;
 use fd_libdata::fd::{self, FdFile, Func};
-use fd_m68k::{Ea, Insn, Op, Operand, decode};
+use fd_m68k::{Base, Ea, Indexed, Insn, Op, Operand, decode};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The `.fd` files of a directory.
@@ -41,6 +50,8 @@ struct Entry {
 /// A call instruction and the library function it calls.
 pub(crate) struct Named<'a> {
     pub site: u64,
+    /// The library of the `.fd` file (`dos.library`).
+    pub library: &'a str,
     /// `jmp -n(a6)`: the routine runs the library function in place of its own return.
     pub tail: bool,
     pub func: &'a Func,
@@ -50,9 +61,14 @@ pub(crate) struct Named<'a> {
 const OPEN_LIBRARY: u32 = 552;
 
 const A1: usize = 9;
+const A4: usize = 12;
 const A6: usize = 14;
 /// `ExecBase` is the long at address 4.
 const EXEC_BASE_POINTER: u32 = 4;
+
+/// The rounds of the scan: each can teach it a global, a returned base or a base passed in `a6`
+/// that the next uses.
+const MAX_ROUNDS: usize = 8;
 
 /// A name without its leading underscores, lower case: `_DOSBase` and `DOSBase` are one.
 fn key(name: &str) -> String {
@@ -113,10 +129,11 @@ impl FdSet {
     pub(crate) fn find_calls(&self, image: &Image, program: &Program) -> Vec<Named<'_>> {
         let mut known = Known::default();
         let mut scan = scan_blocks(image, program, &known);
-        // A global that holds exec's base lets `OpenLibrary` be recognised through it, and the
-        // libraries it opens name more globals.
-        for _ in 0..3 {
-            let next = Known::of(&scan, image);
+        // A global that holds exec's base lets `OpenLibrary` be recognised through it, the
+        // libraries it opens name more globals, and what a function returns or is called with
+        // reaches the functions around it one call further each time.
+        for _ in 0..MAX_ROUNDS {
+            let next = Known::of(&scan, image, program);
             if next == known {
                 break;
             }
@@ -128,7 +145,7 @@ impl FdSet {
             let Some((base, lvo, tail)) = *call else { continue };
             let Some(file) = self.file_of(base, &known, image) else { continue };
             if let Some(func) = self.files[file].file.at(lvo) {
-                out.push(Named { site: u64::from(site), tail, func });
+                out.push(Named { site: u64::from(site), library: &self.files[file].library, tail, func });
             }
         }
         out.sort_unstable_by_key(|n| n.site);
@@ -181,7 +198,7 @@ enum Val {
     Global(u32),
 }
 
-/// What the scan learned about the globals.
+/// What the scan learned about the program.
 #[derive(Default, PartialEq, Eq)]
 struct Known {
     /// Globals that hold exec's base.
@@ -189,10 +206,21 @@ struct Known {
     /// The library name `OpenLibrary` was given for the result stored in a global; `None` when it
     /// was given two.
     lib_globals: FxHashMap<u32, Option<String>>,
+    /// The value `a4` has at the start of every function: what the entry function loads into it.
+    a4: Option<u32>,
+    /// Functions whose every return leaves the same library base in `d0`.
+    returns: FxHashMap<u32, Val>,
+    /// Functions whose every caller passes the same library base in `a6`.
+    a6_in: FxHashMap<u32, Val>,
+}
+
+/// A value that stands for a library base (as opposed to a constant or something unknown).
+fn is_base(val: Val) -> bool {
+    matches!(val, Val::Exec | Val::Lib(_) | Val::Global(_))
 }
 
 impl Known {
-    fn of(scan: &Scan, image: &Image) -> Known {
+    fn of(scan: &Scan, image: &Image, program: &Program) -> Known {
         let mut known = Known::default();
         for &(at, val) in &scan.stores {
             match val {
@@ -213,6 +241,43 @@ impl Known {
                 _ => {}
             }
         }
+        // Small-data compilers point a4 at the data once, in the start-up code, and keep it.
+        if let Some(entry) = image.entry() {
+            let mut loaded =
+                scan.a4_loads.iter().filter(|l| u64::from(l.0) == entry).filter_map(|l| match l.1 {
+                    Val::Const(base) => Some(base),
+                    _ => None,
+                });
+            if let Some(first) = loaded.next()
+                && loaded.all(|other| other == first)
+            {
+                known.a4 = Some(first);
+            }
+        }
+        for (&function, &ret) in &scan.returns {
+            if let Some(val) = ret.filter(|v| is_base(*v)) {
+                known.returns.insert(function, val);
+            }
+        }
+        // A function is entered with the base all its callers pass, when nothing else can call
+        // it: every caller the program graph knows is among the recorded call sites, and its
+        // address is never loaded into a register.
+        let mut by_target: FxHashMap<u32, Vec<(u32, Val)>> = FxHashMap::default();
+        for &(caller, target, val) in &scan.passed {
+            by_target.entry(target).or_default().push((caller, val));
+        }
+        for (target, sites) in by_target {
+            let Some(base) = sites.first().map(|s| s.1).filter(|v| is_base(*v)) else { continue };
+            let Some(id) = program.function_at(Va(u64::from(target))) else { continue };
+            let callers: FxHashSet<u32> = sites.iter().map(|s| s.0).collect();
+            let seen_all = program.callers(id).iter().all(|edge| {
+                let caller = program.function(edge.function()).entry();
+                callers.contains(&(caller.0 as u32))
+            });
+            if sites.iter().all(|s| s.1 == base) && seen_all && !scan.taken.contains(&target) {
+                known.a6_in.insert(target, base);
+            }
+        }
         known
     }
 }
@@ -223,8 +288,18 @@ struct Scan {
     /// Per call (or tail jump) instruction, the base register's value, the vector and whether it
     /// is a jump: `None` when two blocks disagree.
     sites: std::collections::BTreeMap<u32, Option<(Val, u32, bool)>>,
-    /// Stores of an interesting value to an absolute address.
+    /// Stores of an interesting value to an address.
     stores: Vec<(u32, Val)>,
+    /// What was loaded into `a4`, per function (its entry).
+    a4_loads: Vec<(u32, Val)>,
+    /// What `d0` holds at the returns of each function (its entry): `None` when two returns
+    /// disagree or the function can leave another way (a jump).
+    returns: FxHashMap<u32, Option<Val>>,
+    /// (caller, callee, `a6`) of every direct call and jump to the start of code.
+    passed: Vec<(u32, u32, Val)>,
+    /// Addresses loaded as constants (`lea f(pc),a0`, `pea f`, `move.l #f,d0`): code addresses
+    /// among them may be called from where the scan cannot see.
+    taken: FxHashSet<u32>,
 }
 
 /// Runs the abstract interpreter over every function, to a fixpoint per function: the state at
@@ -232,10 +307,19 @@ struct Scan {
 fn scan_blocks(image: &Image, program: &Program, known: &Known) -> Scan {
     let mut out = Scan::default();
     let (mut builder, mut graph) = (FuncGraphBuilder::new(), FuncGraph::new());
-    let mut machine = Machine { image, known, out: &mut out, record: false };
+    let mut machine = Machine { image, known, out: &mut out, record: false, function: 0 };
     for function in program.functions() {
         if function.graph(&mut builder, &mut graph).is_err() {
             continue;
+        }
+        machine.function = function.entry().0 as u32;
+        let mut start = [Val::Unknown; 16];
+        if let Some(base) = known.a4 {
+            start[A4] = Val::Const(base);
+        }
+        let mut start_here = start;
+        if let Some(&base) = known.a6_in.get(&machine.function) {
+            start_here[A6] = base;
         }
         let blocks = graph.num_blocks();
         let mut entry: Vec<Option<[Val; 16]>> = vec![None; blocks];
@@ -247,10 +331,10 @@ fn scan_blocks(image: &Image, program: &Program, known: &Known) -> Scan {
             if entry[root.index()].is_some() {
                 continue;
             }
-            entry[root.index()] = Some([Val::Unknown; 16]);
+            entry[root.index()] = Some(if Some(root) == first { start_here } else { start });
             work.push(root);
             while let Some(block) = work.pop() {
-                let mut regs = entry[block.index()].unwrap_or([Val::Unknown; 16]);
+                let mut regs = entry[block.index()].unwrap_or(start);
                 let data = graph.block(block);
                 machine.record = false;
                 machine.run(data.start.0, data.end.0, &mut regs);
@@ -277,7 +361,7 @@ fn scan_blocks(image: &Image, program: &Program, known: &Known) -> Scan {
         }
         machine.record = true;
         for (block, state) in entry.iter().enumerate() {
-            let mut regs = state.unwrap_or([Val::Unknown; 16]);
+            let mut regs = state.unwrap_or(start);
             let data = graph.block(FgBlock::from_u32(block as u32));
             machine.run(data.start.0, data.end.0, &mut regs);
         }
@@ -292,6 +376,8 @@ struct Machine<'a> {
     /// Whether calls and stores are written to `out`: the last pass over a block, with the state
     /// the fixpoint settled on.
     record: bool,
+    /// The entry of the function being scanned.
+    function: u32,
 }
 
 impl Machine<'_> {
@@ -305,14 +391,32 @@ impl Machine<'_> {
         }
     }
 
+    /// The address an operand designates when it is a constant: an absolute address, or a
+    /// displacement from a register that holds one (`d(a4)` of a small-data program).
+    fn address_of(regs: &[Val; 16], ea: Ea) -> Option<u32> {
+        let from = |reg: u8, disp: i32| match regs[usize::from(reg)] {
+            Val::Const(base) => Some(base.wrapping_add(disp as u32)),
+            _ => None,
+        };
+        match ea {
+            Ea::AbsW(at) | Ea::AbsL(at) | Ea::PcDisp(at) => Some(at),
+            Ea::Ind(r) => from(r, 0),
+            Ea::Disp(r, d) => from(r, i32::from(d)),
+            Ea::Indexed(Indexed { base: Base::A(r), index: None, disp, mem: None, .. }) => from(r, disp),
+            _ => None,
+        }
+    }
+
     /// The value of a source operand: registers, the base pointer and globals read from memory.
     fn eval(regs: &[Val; 16], ea: Ea) -> Val {
         match ea {
             Ea::D(r) | Ea::A(r) => regs[usize::from(r)],
-            Ea::AbsW(at) | Ea::AbsL(at) | Ea::PcDisp(at) if at == EXEC_BASE_POINTER => Val::Exec,
-            Ea::AbsW(at) | Ea::AbsL(at) | Ea::PcDisp(at) => Val::Global(at),
             Ea::Imm(imm) => Val::Const(imm.value as u32),
-            _ => Val::Unknown,
+            _ => match Self::address_of(regs, ea) {
+                Some(EXEC_BASE_POINTER) => Val::Exec,
+                Some(at) => Val::Global(at),
+                None => Val::Unknown,
+            },
         }
     }
 
@@ -329,9 +433,27 @@ impl Machine<'_> {
 
     fn write(&mut self, regs: &mut [Val; 16], dst: Operand, val: Val) {
         match dst {
-            Operand::Ea(Ea::D(r) | Ea::A(r)) => regs[usize::from(r)] = val,
-            Operand::Ea(Ea::AbsW(at) | Ea::AbsL(at)) if self.record => self.out.stores.push((at, val)),
+            Operand::Ea(Ea::D(r) | Ea::A(r)) => {
+                if usize::from(r) == A4 && self.record {
+                    self.out.a4_loads.push((self.function, val));
+                }
+                regs[usize::from(r)] = val;
+            }
+            Operand::Ea(ea @ (Ea::AbsW(_) | Ea::AbsL(_) | Ea::Ind(_) | Ea::Disp(..) | Ea::Indexed(_)))
+                if self.record =>
+            {
+                if let Some(at) = Self::address_of(regs, ea) {
+                    self.out.stores.push((at, val));
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// A code address loaded as a constant may be called from anywhere.
+    fn take(&mut self, val: Val) {
+        if let (true, Val::Const(at)) = (self.record, val) {
+            self.out.taken.insert(at);
         }
     }
 
@@ -342,22 +464,40 @@ impl Machine<'_> {
                     (fd_m68k::Size::Long, Operand::Ea(src)) => Self::eval(regs, src),
                     _ => Val::Unknown,
                 };
+                if matches!(insn.ops[0], Operand::Ea(Ea::Imm(_))) {
+                    self.take(val);
+                }
                 self.write(regs, insn.ops[1], val);
             }
             Op::Lea => {
                 let val = match insn.ops[0] {
-                    Operand::Ea(Ea::AbsW(at) | Ea::AbsL(at) | Ea::PcDisp(at)) => Val::Const(at),
+                    Operand::Ea(ea) => Self::address_of(regs, ea).map_or(Val::Unknown, Val::Const),
                     _ => Val::Unknown,
                 };
+                self.take(val);
                 self.write(regs, insn.ops[1], val);
+            }
+            Op::Pea => {
+                if let Operand::Ea(ea) = insn.ops[0]
+                    && let Some(at) = Self::address_of(regs, ea)
+                {
+                    self.take(Val::Const(at));
+                }
             }
             Op::Jsr | Op::Bsr => self.call(insn, regs),
             Op::Jmp => {
-                self.vector(insn, regs[A6], true);
+                if self.vector(insn, regs[A6], true).is_none()
+                    && let Some(target) = Self::direct_target(insn)
+                {
+                    self.pass_base(target, regs);
+                }
+                self.leave(None);
             }
+            Op::Rts => self.leave(Some(regs[0])),
+            Op::Rtd | Op::Rtr => self.leave(None),
             Op::Trap => Self::clobber_scratch(regs),
             // Nothing is written but the address registers an addressing mode steps.
-            Op::Cmp | Op::Cmpa | Op::Cmpi | Op::Cmpm | Op::Tst | Op::Btst | Op::Pea | Op::Chk | Op::Nop => {}
+            Op::Cmp | Op::Cmpa | Op::Cmpi | Op::Cmpm | Op::Tst | Op::Btst | Op::Chk | Op::Nop => {}
             Op::Movem => {
                 if let Operand::RegList(mask) = insn.ops[1] {
                     for (r, reg) in regs.iter_mut().enumerate() {
@@ -416,8 +556,45 @@ impl Machine<'_> {
         Some(lvo)
     }
 
+    /// The target of a call or jump to a fixed address.
+    fn direct_target(insn: &Insn) -> Option<u32> {
+        match insn.ops[0] {
+            Operand::Target(at) | Operand::Ea(Ea::AbsW(at) | Ea::AbsL(at) | Ea::PcDisp(at)) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Notes the base a direct call or jump to `target` passes in `a6`.
+    fn pass_base(&mut self, target: u32, regs: &[Val; 16]) {
+        if self.record {
+            self.out.passed.push((self.function, target, regs[A6]));
+        }
+    }
+
+    /// Notes what `d0` holds where the function returns; `None` when it leaves in another way.
+    fn leave(&mut self, d0: Option<Val>) {
+        if !self.record {
+            return;
+        }
+        self.out
+            .returns
+            .entry(self.function)
+            .and_modify(|old| {
+                if *old != d0 {
+                    *old = None;
+                }
+            })
+            .or_insert(d0);
+    }
+
     fn call(&mut self, insn: &Insn, regs: &mut [Val; 16]) {
         let mut result = Val::Unknown;
+        if let Some(target) = Self::direct_target(insn) {
+            self.pass_base(target, regs);
+            if let Some(&base) = self.known.returns.get(&target) {
+                result = base;
+            }
+        }
         if insn.op == Op::Jsr
             && self.vector(insn, regs[A6], false) == Some(OPEN_LIBRARY)
             && self.is_exec(regs[A6])

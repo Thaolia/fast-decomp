@@ -38,3 +38,25 @@ fn library_calls_are_named_with_fd_dir_and_not_without() {
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(stderr.contains("--fd-dir") && stderr.contains("no-such-directory"), "{stderr}");
 }
+
+#[test]
+fn recomp_names_library_calls_with_fd_dir() {
+    let fixtures = format!("{}/../fd-image/tests/fixtures/amiga", env!("CARGO_MANIFEST_DIR"));
+    let program = format!("{fixtures}/libcall");
+    let fd_dir = format!("{fixtures}/fd");
+    let out = std::env::temp_dir().join(format!("fd-cli-recomp-fd-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&out).expect("scratch directory");
+    let (named, plain) = (out.join("named.c"), out.join("plain.c"));
+    let run = |path: &std::path::Path, extra: &[&str]| {
+        let mut args = vec!["recomp", program.as_str(), "--out", path.to_str().expect("UTF-8")];
+        args.extend_from_slice(extra);
+        let output = fast_decomp(&args);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read_to_string(path).expect("the C file")
+    };
+    let named = run(&named, &["--fd-dir", &fd_dir]);
+    let plain = run(&plain, &[]);
+    let _ = std::fs::remove_dir_all(&out);
+    assert!(named.contains("fd_lib_call(s, \"dos.library\", \"Read\", 42);"), "{named}");
+    assert!(!plain.contains("fd_lib_call(s,"), "no hook call without --fd-dir");
+}

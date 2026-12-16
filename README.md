@@ -237,7 +237,8 @@ decompiler thread on OpenTTD. Method, caveats and every other measure:
   the library base can be told: [M68K.md](docs/internals/M68K.md)). x87, MMX and AVX-512
   instructions are explicit `__unknown(...)` effects.
 - Pseudocode, not source that recompiles; for m68k images the `recomp` command emits C that does run
-  (one function per function, the memory is the embedder's: [RECOMP.md](docs/internals/RECOMP.md)).
+  (one function per function, the memory is the embedder's; with `--fd-dir` the library calls the `.fd`
+  files name reach a host hook by library and function name: [RECOMP.md](docs/internals/RECOMP.md)).
 - C++ exception handlers are separate functions, not `try`/`catch` in their parent.
 - The class behind a virtual call is known for about a quarter of the call sites of a large
   engine; classes without virtual methods are only grouped by the structure they share.

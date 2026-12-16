@@ -246,8 +246,9 @@ mesures : [BENCHMARK.md](docs/BENCHMARK.md).
   [M68K.md](docs/internals/M68K.md)). Les instructions x87, MMX et AVX-512 sont des effets
   `__unknown(...)` explicites.
 - Du pseudo-code, pas du source qui se recompile ; pour les images m68k, la commande `recomp` émet du
-  C qui s'exécute (une fonction par fonction, la mémoire est celle du programme hôte :
-  [RECOMP.md](docs/internals/RECOMP.md)).
+  C qui s'exécute (une fonction par fonction, la mémoire est celle du programme hôte ; avec `--fd-dir`,
+  les appels de bibliothèque que les fichiers `.fd` nomment atteignent un point d'accroche de l'hôte par
+  nom de bibliothèque et de fonction : [RECOMP.md](docs/internals/RECOMP.md)).
 - Les gestionnaires d'exceptions C++ sont des fonctions séparées, pas des `try`/`catch` dans leur
   fonction parente.
 - La classe derrière un appel virtuel est connue pour environ un quart des sites d'appel d'un
