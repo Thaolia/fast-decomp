@@ -940,3 +940,14 @@ fn a_rom_routine_that_ends_with_rte_is_a_function_when_an_address_names_it() {
         .expect("the handler the immediate names");
     assert_eq!(handler.source(), fd_discover::Source::CodeRef);
 }
+
+/// A routine that only a `jmp` to its absolute address reaches is a function of its own, not a part of
+/// the function that jumps (`tailfn.s`, stripped): `worker`, which a C function tail-calls. A block
+/// that begins the same way but is reached by a branch inside its function (`hand`, hand-written
+/// code) is not.
+#[test]
+fn a_routine_only_a_jump_to_its_address_reaches_is_a_function() {
+    let session = open("tailfn");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries, [0x200008, 0x20001e, 0x20002e, 0x200042], "start, front, worker, hand");
+}

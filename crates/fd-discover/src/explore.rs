@@ -107,6 +107,7 @@ pub(crate) struct Explorer<'c, 'a, I: Isa> {
     tables: Vec<TableRec>,
     table_targets: Vec<u32>,
     refs: Vec<u32>,
+    jump_refs: Vec<u32>,
     blocked: Vec<u32>,
     /// Entries of other functions inside the instruction that the last boundary cut off.
     straddled: Vec<u32>,
@@ -167,6 +168,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             tables: Vec::new(),
             table_targets: Vec::new(),
             refs: Vec::new(),
+            jump_refs: Vec::new(),
             blocked: Vec::new(),
             straddled: Vec::new(),
             import_jumps: Vec::new(),
@@ -287,6 +289,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         self.tables.clear();
         self.table_targets.clear();
         self.refs.clear();
+        self.jump_refs.clear();
         self.blocked.clear();
         self.straddled.clear();
         self.import_jumps.clear();
@@ -474,6 +477,9 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             let cursor = &mut self.cursors[range_index];
             if let Some(rva) = cursor.address_operand(ctx.absolute).and_then(|va| ctx.space.code_rva(va)) {
                 self.refs.push(rva);
+            }
+            if let Some(rva) = cursor.jump_operand().and_then(|va| ctx.space.code_rva(va)) {
+                self.jump_refs.push(rva);
             }
             if self.candidate && cursor.suspicious(self.candidate_behind_fill, ctx.supervisor) {
                 self.flags |= flag::SUSPICIOUS;
@@ -1333,6 +1339,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             tables: self.tables.clone(),
             table_targets: self.table_targets.clone(),
             refs: std::mem::take(&mut self.refs),
+            jump_refs: std::mem::take(&mut self.jump_refs),
             blocked: std::mem::take(&mut self.blocked),
             straddled: std::mem::take(&mut self.straddled),
             import_jumps: std::mem::take(&mut self.import_jumps),
@@ -1351,6 +1358,8 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         };
         data.refs.sort_unstable();
         data.refs.dedup();
+        data.jump_refs.sort_unstable();
+        data.jump_refs.dedup();
         data.blocked.sort_unstable();
         data.blocked.dedup();
         data.import_jumps.sort_unstable();

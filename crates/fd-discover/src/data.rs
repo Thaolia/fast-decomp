@@ -48,6 +48,15 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// Whether execution can continue at the block's end: the next address is reached by it. A
+    /// block that returns, jumps away or ends in a trap does not run into what follows.
+    pub fn runs_on(self) -> bool {
+        matches!(
+            self,
+            Kind::Fallthrough | Kind::CondJump | Kind::CondTail | Kind::FallInto | Kind::CondFallOut
+        )
+    }
+
     fn from_u8(raw: u8) -> Kind {
         const ALL: [Kind; 17] = [
             Kind::Fallthrough,
@@ -209,6 +218,8 @@ pub(crate) struct FuncData {
     pub table_targets: Vec<u32>,
     /// Executable addresses the code materialises as values (function-pointer candidates).
     pub refs: Vec<u32>,
+    /// Executable addresses the code jumps to by an absolute address (`Isa::jump_operand`).
+    pub jump_refs: Vec<u32>,
     /// Entries of other (weakly evidenced) functions that kept a jump table from being
     /// accepted; if those fragments turn out to belong to this function the table resolves.
     pub blocked: Vec<u32>,

@@ -57,6 +57,11 @@ pub(crate) trait Cursor {
     /// An address the instruction just decoded materialises as a value (`lea r, [rip+x]`; with
     /// `immediates`, also `mov`/`push` of an immediate).
     fn address_operand(&self, immediates: bool) -> Option<u64>;
+    /// The address a jump to an absolute address names (m68k `jmp addr.l`): where a function that
+    /// only jumps reach, a tail call, is entered. Not a value the code materialises.
+    fn jump_operand(&self) -> Option<u64> {
+        None
+    }
     /// Whether the instruction just decoded is one that compiled user-mode code does not
     /// contain (port I/O, privileged and far-control instructions, a zero-byte `add`). Used only
     /// to reject low-confidence function candidates.

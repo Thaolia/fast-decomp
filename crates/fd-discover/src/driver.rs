@@ -111,6 +111,8 @@ pub(crate) struct Driver<'a, I: Isa> {
     pointer_targets: Vec<u32>,
     /// Executable addresses materialised by explored code.
     code_refs: AddrSet,
+    /// Executable addresses explored code jumps to by an absolute address (`Isa::jump_operand`).
+    jump_refs: AddrSet,
     /// Ranges whose unwind record names a handler: code there can be entered by the unwinder.
     handler_ranges: Vec<(u32, u32)>,
     unwind_unreliable: bool,
@@ -193,6 +195,7 @@ impl<'a, I: Isa> Driver<'a, I> {
             dirty: Vec::new(),
             pointer_targets: Vec::new(),
             code_refs: AddrSet::default(),
+            jump_refs: AddrSet::default(),
             handler_ranges,
             unwind_unreliable: image.warnings().iter().any(|w| w.table == Table::Unwind),
             stub_ranges,
@@ -534,6 +537,7 @@ impl<'a, I: Isa> Driver<'a, I> {
                 );
             }
             self.code_refs.extend(data.refs.iter().copied());
+            self.jump_refs.extend(data.jump_refs.iter().copied());
             self.release(id);
             let func = &mut self.funcs[id as usize];
             func.data = data;
@@ -698,13 +702,19 @@ impl<'a, I: Isa> Driver<'a, I> {
     /// The blocks that no block of their function runs into, with that function: code reached by
     /// jumps alone, as a tail call is when nothing has called it yet. Empty for instruction sets
     /// whose tail calls are not told from jumps inside a function ([`Isa::DETACHED_CODE_IS_CODE`]).
-    fn detached_blocks(&self) -> AddrMap<u32> {
+    ///
+    /// With `strict`, a block that follows one that ends in a return, a jump or a trap is detached
+    /// too (the next function placed right behind the jumper); without it only a block that is
+    /// the end of no other block is, which leaves out the case labels of a switch and the code
+    /// that follows an `rts`, the targets a pointer in data names.
+    fn detached_blocks(&self, strict: bool) -> AddrMap<u32> {
         let mut found = AddrMap::default();
         if !I::DETACHED_CODE_IS_CODE {
             return found;
         }
         for (id, f) in self.funcs.iter().enumerate().filter(|(_, f)| f.alive && f.explored) {
-            let ends: AddrSet = f.data.blocks.iter().map(|b| b.end()).collect();
+            let ends: AddrSet =
+                f.data.blocks.iter().filter(|b| !strict || b.kind().runs_on()).map(|b| b.end()).collect();
             for b in f.data.blocks.iter().filter(|b| b.start != f.entry && !ends.contains(&b.start)) {
                 found.insert(b.start, id as u32);
             }
@@ -1272,7 +1282,7 @@ impl<'a, I: Isa> Driver<'a, I> {
             self.timed("discover.freeze", Self::freeze);
             if I::DETACHED_CODE_IS_CODE {
                 // A stored or loaded address of code only jumps reach is the address of a function.
-                let detached = self.detached_blocks();
+                let detached = self.detached_blocks(false);
                 let mut taken: Vec<u32> = self
                     .pointer_targets
                     .iter()
@@ -1290,6 +1300,25 @@ impl<'a, I: Isa> Driver<'a, I> {
                         Source::CodeRef
                     };
                     self.add_function(rva, source, Evidence::Weak);
+                    let at = self.entry_depth_outside_records(rva);
+                    self.ctx.entry_depth.insert(rva, at);
+                }
+                // A function that only an absolute `jmp` reaches, placed right behind the code that
+                // jumps to it, is entered by that jump: the tail call of a function nothing calls.
+                let strict = self.detached_blocks(true);
+                let mut jumped: Vec<u32> = self
+                    .jump_refs
+                    .iter()
+                    .copied()
+                    .filter(|rva| strict.contains_key(rva) && !self.ctx.entries.get(*rva))
+                    .collect();
+                jumped.sort_unstable();
+                for rva in jumped {
+                    if self.ctx.entries.get(rva) {
+                        continue;
+                    }
+                    self.unfreeze(strict[&rva]);
+                    self.add_function(rva, Source::TailTarget, Evidence::Hinted);
                     let at = self.entry_depth_outside_records(rva);
                     self.ctx.entry_depth.insert(rva, at);
                 }

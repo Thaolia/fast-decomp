@@ -86,6 +86,14 @@ impl Cursor for M68kCursor<'_> {
         }
     }
 
+    fn jump_operand(&self) -> Option<u64> {
+        let insn = self.insn.as_ref()?;
+        match (insn.op, insn.ops[0]) {
+            (Op::Jmp, Operand::Ea(Ea::AbsL(a))) => Some(u64::from(a)),
+            _ => None,
+        }
+    }
+
     fn suspicious(&self, _relaxed: bool, supervisor: bool) -> bool {
         let Some(insn) = self.insn.as_ref() else { return false };
         match insn.op {
