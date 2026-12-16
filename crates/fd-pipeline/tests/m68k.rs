@@ -328,11 +328,9 @@ fn code_that_other_functions_jump_to_is_a_function() {
     assert_eq!(entries, [0x200008, 0x200018, 0x200022, 0x200026, 0x20002a], "main, go, d_, h0, h1");
 }
 
-/// A frame address with a signed index may reach the saved registers: the check starts from states
-/// where the index leaves its array, and the saves are not promoted away under it (`index.s`).
-#[test]
-fn a_signed_index_into_the_frame_keeps_the_saved_registers() {
-    let session = open("index");
+/// Runs the fixture `name` with the frame check on 1000 random states and expects no failure.
+fn assert_verifies(name: &str) {
+    let session = open(name);
     let verify = RunOptions {
         func: FuncOptions {
             verify: Some(VerifyOptions { equiv_runs: 1000, ..VerifyOptions::default() }),
@@ -343,6 +341,21 @@ fn a_signed_index_into_the_frame_keeps_the_saved_registers() {
     let mut sink = MemorySink::default();
     let stats = session.run(&verify, &mut sink).expect("run");
     assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+}
+
+/// A frame address with a signed index may reach the saved registers: the check starts from states
+/// where the index leaves its array, and the saves are not promoted away under it (`index.s`).
+#[test]
+fn a_signed_index_into_the_frame_keeps_the_saved_registers() {
+    assert_verifies("index");
+}
+
+/// A copy that runs past the end of a frame buffer reads the saved registers as they lie in memory,
+/// most significant byte first: the check's seeded copy of them has the same byte order, so the
+/// promoted version, which no longer stores them, reads what the original does (`strbuf.s`).
+#[test]
+fn a_copy_running_into_the_saved_registers_reads_them_in_memory_order() {
+    assert_verifies("strbuf");
 }
 
 /// Messages kept in the code hunk after the calls that raise them (calls discovery cannot prove

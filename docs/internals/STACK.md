@@ -409,7 +409,9 @@ kept, parameters added, escapes, canaries, `changed`, `cut_off`.
   overwrites those bytes, the argument area and the shadow space (what P8 lets a callee write), never a
   saved-register or canary slot or a canary source (P8(b), P9). Both runs' records must be equal, as
   must the traces (`common_registers_only`, `dropped_clobbers`). Before each run the saved-register slots
-  and the canary slot are preseeded with what the original stores there, so that a load the function
+  and the canary slot are preseeded with what the original stores there (the bytes in the ISA's byte
+  order: a big-endian seed in little-endian order made a copy that ran past a frame buffer read other
+  bytes in the two versions), so that a load the function
   makes through an unclassified pointer that strays onto them (an out-of-bounds read on random inputs,
   excluded by P8(b)) reads the same in both versions. Calls of check functions are not compared, and a
   run is not compared (but counted) when the analysed version evaluates an `undef.uninit` (the original
