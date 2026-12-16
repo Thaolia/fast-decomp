@@ -23,7 +23,7 @@
 use core::fmt;
 
 use fd_ir::{
-    Effect, EventKind, Function, HashOracle, Interp, IsaDesc, Memory, Oracle, RegId, RegState, Trace,
+    Effect, Endian, EventKind, Function, HashOracle, Interp, IsaDesc, Memory, Oracle, RegId, RegState, Trace,
     TraceCompare, Ty, UndefReason, Va, Value,
 };
 use fd_opt::equiv::{Rng, edge_biased_state};
@@ -334,7 +334,7 @@ impl FrameChecker {
         {
             memory.reset(seed);
             if i == 0 {
-                private_bytes(memory, options.frame, &regs, entry_sp, &mut self.private);
+                private_bytes(memory, options.frame, &regs, entry_sp, isa.endian, &mut self.private);
             }
             for &(addr, byte) in &self.private {
                 memory.write(addr, &[byte]);
@@ -356,7 +356,7 @@ impl FrameChecker {
             matches!(pair[0].kind, EventKind::Call { direct: Some(t), .. } if options.is_check.is_some_and(|f| f(t)))
                 && pair[1].kind == EventKind::NoReturn
         });
-        if uninit || fired || self.strays_onto_private() {
+        if uninit || fired || self.strays_onto_private(isa.endian) {
             return Ok(None);
         }
         // Stores into the stack window are not compared (promotion removes them), nor calls of
@@ -410,22 +410,28 @@ impl FrameChecker {
     /// entry value of the saved register, the canary), so such a store went through a pointer
     /// that strayed out of its object on the random inputs: premise P8(b) excludes it, and the
     /// promoted version, which no longer stores the saved value back, reads the stray bytes.
-    fn strays_onto_private(&self) -> bool {
+    fn strays_onto_private(&self, endian: Endian) -> bool {
         if self.private.is_empty() {
             return false;
         }
         self.before.events.iter().any(|e| {
             let EventKind::Store { addr, value } = e.kind else { return false };
-            let limbs = value.limbs();
             (0..u64::from(value.bits() / 8)).any(|i| {
                 let at = addr.wrapping_add(i);
-                let byte = limbs.get((i / 8) as usize).map_or(0, |limb| (limb >> (8 * (i % 8))) as u8);
+                let byte = memory_byte(&value, i as u32, endian);
                 self.private
                     .binary_search_by_key(&at, |&(a, _)| a)
                     .is_ok_and(|k| self.private.get(k).is_some_and(|&(_, b)| b != byte))
             })
         })
     }
+}
+
+/// Byte `index` (from the lowest address) of what a store of `value` writes in byte order `endian`.
+fn memory_byte(value: &Value, index: u32, endian: Endian) -> u8 {
+    let bytes = value.bits() / 8;
+    let significance = if endian == Endian::Big { bytes.wrapping_sub(1).wrapping_sub(index) } else { index };
+    value.limbs().get((significance / 8) as usize).map_or(0, |limb| (limb >> (8 * (significance % 8))) as u8)
 }
 
 /// The bytes of the saved-register slots (the entry values the original stores there) and of the
@@ -438,15 +444,14 @@ fn private_bytes(
     frame: &FrameInfo,
     regs: &RegState,
     entry_sp: u64,
+    endian: Endian,
     out: &mut Vec<(u64, u8)>,
 ) {
     out.clear();
     let mut put = |offset: i64, value: Value, size: u32| {
-        let limbs = value.limbs();
         let addr = entry_sp.wrapping_add(offset as u64);
-        for i in 0..size as usize {
-            let byte = limbs.get(i / 8).map_or(0, |limb| (limb >> (8 * (i % 8))) as u8);
-            out.push((addr.wrapping_add(i as u64), byte));
+        for i in 0..size {
+            out.push((addr.wrapping_add(u64::from(i)), memory_byte(&value, i, endian)));
         }
     };
     for slot in &frame.slots {
