@@ -298,6 +298,12 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         self.failed = false;
     }
 
+    /// Whether a string starts at `at`, right after a call: the call does not return (a function
+    /// that raises an error, not proven so yet), and what follows is data.
+    fn text_follows(&self, at: u32) -> bool {
+        self.ctx.space.bytes_from(at).is_some_and(I::text_at)
+    }
+
     fn diag(&mut self, code: DiagCode, at: u32, what: &'static str) {
         self.diags.push(Diag { code, at, what });
     }
@@ -481,7 +487,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                     // `call next` only pushes the address: it is not a call of a function.
                     let callee = ctx.space.rva(target).filter(|&rva| rva != next).unwrap_or(NONE);
                     self.calls.push(Call { va: ip, target: callee });
-                    if callee != NONE && ctx.noreturn.contains(&callee) {
+                    if (callee != NONE && ctx.noreturn.contains(&callee)) || self.text_follows(next) {
                         ip = next;
                         break (Kind::NoReturnCall, NONE);
                     }
@@ -508,7 +514,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                         Some(import) => by_argument.is_some() || ctx.imports.is_noreturn(import),
                         None => callee != NONE && ctx.noreturn.contains(&callee),
                     };
-                    if noreturn {
+                    if noreturn || self.text_follows(next) {
                         ip = next;
                         break (Kind::NoReturnCall, NONE);
                     }

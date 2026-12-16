@@ -270,6 +270,21 @@ fn code_that_other_functions_jump_to_is_a_function() {
     assert_eq!(entries, [0x200008, 0x200018, 0x200022, 0x200026, 0x20002a], "main, go, d_, h0, h1");
 }
 
+/// Messages kept in the code hunk after the calls that raise them (calls discovery cannot prove
+/// never return) are data: their bytes decode as instructions that run across the next function and
+/// call into the middle of it, which must leave every function whole, with none at an odd address
+/// (`strfn.s`).
+#[test]
+fn a_message_after_a_call_is_not_code() {
+    let session = open("strfn");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(
+        entries,
+        [0x200008, 0x200024, 0x20002c, 0x20006a, 0x2000c0],
+        "main, error, check, again, tail"
+    );
+}
+
 /// A routine whose last conditional jump leaves the function both ways (to shared code, and on into
 /// the next entry) is still code: it is found only after the entry it runs into (`condout.s`).
 #[test]

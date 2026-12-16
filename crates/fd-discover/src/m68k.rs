@@ -218,6 +218,17 @@ impl Isa for M68k {
     const DETACHED_CODE_IS_CODE: bool = true;
     const ODD_ADDRESSES: bool = false;
 
+    /// Twelve printable characters in a row, mostly letters, with no `rts` or `unlk` among them (the
+    /// end of the function that precedes, whose bytes are printable too): the register numbers
+    /// and sizes that instruction words hold are small values, which no character of a string is.
+    fn text_at(bytes: &[u8]) -> bool {
+        let Some(text) = bytes.get(..12).filter(|t| t.iter().all(|b| (0x20..0x7f).contains(b))) else {
+            return false;
+        };
+        let ends = text.as_chunks::<2>().0.iter().any(|w| matches!(w, [0x4e, 0x75 | 0x5d | 0x5e]));
+        !ends && text.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 6
+    }
+
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> M68kCursor<'a> {
         M68kCursor { bytes, va, pos: 0, insn: None }
     }

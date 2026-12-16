@@ -31,6 +31,8 @@ const CANDIDATE_BUDGET: u32 = 2048;
 /// adds entries or noreturn facts, so real inputs need a handful.
 const MAX_SETTLE_ITERATIONS: usize = 256;
 /// Rounds of pointer-candidate and of gap scanning.
+/// The longest string that is taken for data after a call (the longer ones are cut there).
+const MAX_STRING: usize = 256;
 const MAX_CANDIDATE_ROUNDS: usize = 8;
 /// Marks a weak entry that more than one function jumps to.
 const MANY: u32 = u32::MAX - 1;
@@ -258,6 +260,10 @@ impl<'a, I: Isa> Driver<'a, I> {
 
     /// Records the function at `entry`. Returns whether it is new (or was revived).
     fn add_function(&mut self, entry: u32, source: Source, evidence: Evidence) -> bool {
+        if !I::ODD_ADDRESSES && !self.ctx.space.va(entry).is_multiple_of(2) {
+            // No instruction starts at an odd address: the bytes are data that decoded by chance.
+            return false;
+        }
         if evidence == Evidence::Strong {
             self.ctx.strong.set(entry);
             // Named or called: entered with only the return address on the stack.
@@ -1170,6 +1176,7 @@ impl<'a, I: Isa> Driver<'a, I> {
                 f.data.blocks.iter().filter(|b| b.kind() == Kind::NoReturnCall).map(|b| b.end())
             })
             .collect();
+        let text_ends = if I::DETACHED_CODE_IS_CODE { ends.clone() } else { Vec::new() };
         let mut noreturn_ends = Bits::new(&self.ctx.space);
         ends.into_iter().for_each(|end| noreturn_ends.set(end));
         self.noreturn_ends = noreturn_ends;
@@ -1185,6 +1192,11 @@ impl<'a, I: Isa> Driver<'a, I> {
                     data.push((start, end));
                 }
             }
+        }
+        // The strings that follow a call that does not return are data, up to their terminator.
+        for &end in &text_ends {
+            let Some(bytes) = ctx.space.bytes_from(end).filter(|b| I::text_at(b)) else { continue };
+            data.push((end, end + string_len(bytes) as u32));
         }
         normalize_ranges(&mut data);
         self.ctx.data = data;
@@ -1208,6 +1220,14 @@ impl<'a, I: Isa> Driver<'a, I> {
     /// sign that a function starts there.
     fn plausible_start(&self, rva: u32) -> bool {
         let ctx = &self.ctx;
+        if !I::ODD_ADDRESSES && !ctx.space.va(rva).is_multiple_of(2) {
+            return false;
+        }
+        // Text within the first bytes: a string kept in the code hunk, with a byte or two in front.
+        if ctx.space.bytes_from(rva).is_some_and(|b| (0..8).any(|skip| b.get(skip..).is_some_and(I::text_at)))
+        {
+            return false;
+        }
         if !ctx.absolute || rva.is_multiple_of(16) {
             return true;
         }
@@ -1634,6 +1654,11 @@ fn scan_gap<I: Isa>(
         }
         let Some(bytes) = ctx.space.bytes_from(at) else { break };
         let bytes = bytes.get(..(gap.1 - at) as usize).unwrap_or(bytes);
+        if I::text_at(bytes) {
+            // A string kept in the code hunk: data, to its terminator.
+            at += string_len(bytes) as u32;
+            continue;
+        }
         let padding = I::padding_len(bytes);
         // The fill in front of a hot-patch start is padding of this gap, not a byte of the code
         // before it.
@@ -1668,6 +1693,13 @@ fn scan_gap<I: Isa>(
         }
     }
     out
+}
+
+/// The length of the string at the start of `bytes`: to its terminator, and the byte that pads it
+/// to an even length (the address of the string is even).
+fn string_len(bytes: &[u8]) -> usize {
+    let length = bytes.iter().take(MAX_STRING).position(|&b| b == 0).map_or(MAX_STRING, |n| n + 1);
+    length + length % 2
 }
 
 /// `foo.cold`, `foo.cold.3`: gcc's name for the unlikely part it split off `foo`.
