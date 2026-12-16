@@ -47,6 +47,7 @@ pub struct AnalysisScratch {
     pub stack: StackScratch,
     pub interface: InterfaceScratch,
     pub simplify: SimplifyScratch,
+    wide: fd_opt::WideScratch,
     pub types: TypeScratch,
 }
 
@@ -159,6 +160,12 @@ pub fn analyze_interface_stage(
     if stats.interface.changed {
         let _t = fd_core::phase!("analyze.interface.resimplify");
         stats.simplify_interface = Some(simplify(func, &mut scratch.simplify));
+        out.frame.retain_live(func);
+        out.interface.refresh(func, &out.frame);
+    }
+    // After the stack and interface facts are final: the loads the rewrite removes are heap loads
+    // no fact names (`avoid_base` keeps stack addresses out), and the types stage sees one field.
+    if fd_opt::fuse_zero_tests(func, Some(abi.sp), &mut scratch.wide) > 0 {
         out.frame.retain_live(func);
         out.interface.refresh(func, &out.frame);
     }
