@@ -150,12 +150,41 @@ fn frames_verify_with_a_32_bit_stack_pointer() {
 #[test]
 fn a_switch_compiled_to_a_jump_table_is_recovered() {
     let session = open("switch");
-    assert_eq!(session.program().stats().jump_tables, 7, "one table in each of the seven `pick`s");
+    assert_eq!(session.program().stats().jump_tables, 9, "one table in each of the nine `pick`s");
     assert_eq!(session.program().stats().jump_tables_unproven, 0, "their bounds are proven by the guards");
-    assert_eq!(session.program().functions().count(), 7, "the cases are part of the `pick`s");
+    assert_eq!(session.program().functions().count(), 9, "the cases are part of the `pick`s");
     let c = text(&session, "_pick");
     assert!(c.contains("switch"), "{c}");
     for value in ["10", "20", "30", "40"] {
+        assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
+    }
+    assert!(!c.contains("unresolved"), "{c}");
+}
+
+/// FileComp's compiler reads the entry through a word index and takes the offsets from the table's address plus
+/// two (`pick8` of `switch.s`, the layout of FileComp): the table is found, bounded by its guard,
+/// and its four cases are the function's.
+#[test]
+fn a_table_of_offsets_from_the_jump_is_recovered() {
+    let session = open("switch");
+    let c = text(&session, "_pick8");
+    assert!(c.contains("switch"), "{c}");
+    for value in ["101", "102", "103", "104"] {
+        assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
+    }
+    assert!(!c.contains("unresolved"), "{c}");
+}
+
+/// A guard that is signed on both sides (`sub.l d1,d0 ; bmi` and `cmpi.l #n,d0 ; bge`) bounds the
+/// table as well: the subtraction leaves the selector non-negative, so the signed bound is an
+/// unsigned one (`pick9` of `switch.s`, a switch over a range of characters).
+#[test]
+fn a_guard_signed_on_both_sides_bounds_the_table() {
+    let session = open("switch");
+    assert_eq!(session.program().stats().jump_tables_unproven, 0, "every bound is proven by its guard");
+    let c = text(&session, "_pick9");
+    assert!(c.contains("switch"), "{c}");
+    for value in ["111", "112", "113", "114"] {
         assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
     }
     assert!(!c.contains("unresolved"), "{c}");

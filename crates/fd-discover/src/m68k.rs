@@ -357,6 +357,12 @@ const MAX_UNPROVEN_ENTRIES: u64 = 512;
 /// constant, on the path the chain follows, and nothing between it and the load but a doubling
 /// changes the selector. Otherwise the table ends at its first implausible entry (heuristic).
 ///
+/// Two variations are the same table. The entries may be offsets from the `jmp`'s own base rather
+/// than from the table (FileComp: `jmp tbl+2(pc,d0.w)` with the table right after the jump). The load
+/// may index with the low word of the register (`move.w tbl(pc,d0.w),d0`) when the doubling is an
+/// `add.w` and the guard leaves the doubled value below `0x8000`, so that the word is the whole
+/// register.
+///
 /// `Err(true)` says the jump has the shape but the table could not be proven from this chain.
 fn prove_table<'a>(
     image: &Image,
@@ -374,6 +380,8 @@ fn prove_table<'a>(
 /// What the last two instructions of a block say about a jump table.
 struct Shape {
     table_va: u64,
+    /// The address the entries are offsets from: the `jmp`'s base (the table's, usually).
+    jump_base: u64,
     load: Insn,
     /// The index register of the load.
     lx: fd_m68k::Index,
@@ -388,22 +396,19 @@ fn table_shape(tail: &[Insn]) -> Option<Shape> {
     if jmp.op != Op::Jmp || jx.long || jx.scale != 1 {
         return None;
     }
-    let table_va = u64::from(pc.wrapping_add(j.disp as u32));
+    let jump_base = u64::from(pc.wrapping_add(j.disp as u32));
     let load = *tail.get(tail.len().checked_sub(2)?)?;
     let (Operand::Ea(Ea::Indexed(l)), Operand::Ea(Ea::D(dst) | Ea::A(dst))) = (load.ops[0], load.ops[1])
     else {
         return None;
     };
     let (Base::Pc(q), Some(lx), None) = (l.base, l.index, l.mem) else { return None };
+    let table_va = u64::from(q.wrapping_add(l.disp as u32));
     let into_data = matches!(load.ops[1], Operand::Ea(Ea::D(_)));
-    if load.op != if into_data { Op::Move } else { Op::Movea }
-        || load.size != Size::Word
-        || dst != jx.reg
-        || u64::from(q.wrapping_add(l.disp as u32)) != table_va
-    {
+    if load.op != if into_data { Op::Move } else { Op::Movea } || load.size != Size::Word || dst != jx.reg {
         return None;
     }
-    Some(Shape { table_va, load, lx })
+    Some(Shape { table_va, jump_base, load, lx })
 }
 
 fn prove_shaped<'a>(
@@ -414,7 +419,7 @@ fn prove_shaped<'a>(
     shape: Shape,
     check: &mut dyn TargetCheck,
 ) -> Option<TableProof> {
-    let Shape { table_va, load, lx } = shape;
+    let Shape { table_va, jump_base, load, lx } = shape;
     // The instructions before the load, in order, each with the block it is in and how the chain
     // leaves that block.
     let mut before: Vec<(Insn, Option<ChainExit>)> = Vec::new();
@@ -429,7 +434,7 @@ fn prove_shaped<'a>(
     let tail_len = tail.len() - 2;
     before.extend(tail[..tail_len].iter().map(|&insn| (insn, None)));
     let entries = guard_entries(&before, lx.reg, lx.long, lx.scale);
-    let entry = EntryEncoding::relative(2, Va(table_va));
+    let entry = EntryEncoding::relative(2, Va(jump_base));
     let at = |i: u64| image.read_u16(table_va + 2 * i).map(|raw| entry.decode(u64::from(raw)).0);
     let (targets, truncated) = match entries {
         Some(n) => {
@@ -481,9 +486,6 @@ fn prove_shaped<'a>(
 /// (`move.l a0,d0 ; add.l a0,d0`: twice `a0`), up to the load: the table index must be exactly
 /// twice the guarded value.
 fn guard_entries(before: &[(Insn, Option<ChainExit>)], reg: u8, long: bool, scale: u8) -> Option<u64> {
-    if !long {
-        return None;
-    }
     for i in (1..before.len()).rev() {
         let (insn, exit) = before[i];
         let (Op::Bcc, Some(exit @ (ChainExit::Taken | ChainExit::NotTaken))) = (insn.op, exit) else {
@@ -492,8 +494,10 @@ fn guard_entries(before: &[(Insn, Option<ChainExit>)], reg: u8, long: bool, scal
         let Some((guarded, size, max)) = guard_max(&before[..i], insn.cond, exit == ChainExit::Taken) else {
             continue;
         };
-        let factor = multiple_after(&before[i + 1..], guarded, size, usize::from(reg))?;
-        if factor.checked_mul(u64::from(scale)) == Some(2) {
+        let factor =
+            multiple_after_within(&before[i + 1..], guarded, size, usize::from(reg), u64::from(max))?;
+        // A word index is the whole register only while the doubled value is a positive word.
+        if factor.checked_mul(u64::from(scale)) == Some(2) && (long || 2 * u64::from(max) < 0x8000) {
             return Some(u64::from(max) + 1);
         }
     }
@@ -539,7 +543,21 @@ struct Track {
 /// the instructions only copy, add and shift registers (`None` when it is not a whole multiple).
 /// `size` is the width of the guarded value: a narrower one bounds the low bits of `from` only, and
 /// reaches a whole register through a `move` of that size into a register known to be zero.
+#[cfg(test)]
 fn multiple_after(insns: &[(Insn, Option<ChainExit>)], from: Guarded, size: Size, to: usize) -> Option<u64> {
+    multiple_after_within(insns, from, size, to, u64::MAX)
+}
+
+/// [`multiple_after`] for a guarded value of at most `max`: a word-sized doubling (`add.w d0,d0`)
+/// leaves the register a multiple of it only while the result still fits in a positive word (the
+/// register's upper half is zero, the whole register being that multiple).
+fn multiple_after_within(
+    insns: &[(Insn, Option<ChainExit>)],
+    from: Guarded,
+    size: Size,
+    to: usize,
+    max: u64,
+) -> Option<u64> {
     let mut regs = [Track::default(); 16];
     match from {
         Guarded::Reg(r) if size == Size::Long => regs[r].times = Some(1),
@@ -566,7 +584,7 @@ fn multiple_after(insns: &[(Insn, Option<ChainExit>)], from: Guarded, size: Size
             cell_intact = !may_write_memory(&insn) && !ea_registers(cell).any(|r| clobbers(&insn, r));
         }
         if !multiple_cells(&mut cells, &mut regs, &insn, size) {
-            multiple_step(&mut regs, &insn, size, long);
+            multiple_step(&mut regs, &insn, size, long, max);
         }
     }
     regs[to].times
@@ -620,7 +638,7 @@ fn multiple_cells(
 }
 
 /// How one instruction changes what is known of the registers (see [`multiple_after`]).
-fn multiple_step(regs: &mut [Track; 16], insn: &Insn, size: Size, long: bool) {
+fn multiple_step(regs: &mut [Track; 16], insn: &Insn, size: Size, long: bool, max: u64) {
     let insn = *insn;
     match (insn.op, reg_of(insn.ops[0]), reg_of(insn.ops[1])) {
         (Op::Cmp | Op::Cmpi | Op::Cmpa | Op::Bcc | Op::Tst, ..) => {}
@@ -636,6 +654,11 @@ fn multiple_step(regs: &mut [Track; 16], insn: &Insn, size: Size, long: bool) {
         }
         (Op::Add | Op::Adda, Some(s), Some(d)) if long => {
             let times = regs[d].times.zip(regs[s].times).and_then(|(a, b)| a.checked_add(b));
+            regs[d] = Track { times, ..Track::default() };
+        }
+        (Op::Add, Some(s), Some(d)) if insn.size == Size::Word && s == d => {
+            let times =
+                regs[d].times.and_then(|k| k.checked_mul(2)).filter(|k| max.saturating_mul(*k) < 0x8000);
             regs[d] = Track { times, ..Track::default() };
         }
         (Op::Lsl | Op::Asl, None, Some(d)) if long => {
@@ -700,6 +723,44 @@ fn clobbers(insn: &Insn, reg: usize) -> bool {
     }) || matches!(insn.op, Op::Mulu | Op::Muls | Op::Divu | Op::Divs | Op::Exg | Op::Swap)
 }
 
+/// Whether a signed comparison of the register `guarded` with `n` bounds it as an unsigned one:
+/// the comparison is long, `n` is a positive 32-bit value, and the path has shown the register
+/// non-negative (see [`non_negative`]).
+fn signed_bound_applies(before: &[(Insn, Option<ChainExit>)], guarded: Guarded, size: Size, n: u32) -> bool {
+    let (Guarded::Reg(reg), Size::Long, true) = (guarded, size, n < 0x8000_0000) else { return false };
+    non_negative(&before[..before.len().saturating_sub(1)], reg)
+}
+
+/// Whether the path that ends with `before` leaves the long register `reg` non-negative: the last
+/// instruction to write it set the flags from its result (`sub.l d1,d0`, `move.l`, `tst.l`) and a
+/// branch on `N` that the path passes (`bmi` not taken, `bpl` taken) follows it, with nothing
+/// between the branch and the end that writes the register.
+fn non_negative(before: &[(Insn, Option<ChainExit>)], reg: usize) -> bool {
+    for i in (0..before.len()).rev() {
+        let (insn, exit) = before[i];
+        let passes = matches!(
+            (insn.op, insn.cond, exit),
+            (Op::Bcc, Cond::Mi, Some(ChainExit::NotTaken)) | (Op::Bcc, Cond::Pl, Some(ChainExit::Taken))
+        );
+        if passes {
+            let Some(&(setter, _)) = i.checked_sub(1).and_then(|j| before.get(j)) else { return false };
+            let sets_n = setter.size == Size::Long
+                && match setter.op {
+                    Op::Sub | Op::Subi | Op::Subq | Op::Add | Op::Addi | Op::Addq | Op::Move => {
+                        reg_of(setter.ops[1]) == Some(reg)
+                    }
+                    Op::Tst => reg_of(setter.ops[0]) == Some(reg),
+                    _ => false,
+                };
+            return sets_n;
+        }
+        if clobbers(&insn, reg) {
+            return false;
+        }
+    }
+    false
+}
+
 /// The register an unsigned comparison guards, the width it compares (the whole register for a
 /// long comparison, else its low byte or word) and the largest value the path allows it, from the
 /// comparison that ends `before` and the branch `cond` (taken or not) after it.
@@ -746,6 +807,10 @@ fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> O
             Cond::Ls => Cond::Hi,
             Cond::Cc => Cond::Cs,
             Cond::Cs => Cond::Cc,
+            Cond::Ge => Cond::Lt,
+            Cond::Lt => Cond::Ge,
+            Cond::Gt => Cond::Le,
+            Cond::Le => Cond::Gt,
             _ => return None,
         }
     };
@@ -753,6 +818,12 @@ fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> O
     let max = match (cond, rs_is_a) {
         (Cond::Ls, true) | (Cond::Cc, false) => Some(n),
         (Cond::Cs, true) | (Cond::Hi, false) => n.checked_sub(1),
+        // The same four on signed values: an upper bound on a value the path has shown to be
+        // non-negative (a lower bound of zero) is an unsigned bound.
+        (Cond::Le, true) | (Cond::Ge, false) if signed_bound_applies(before, guarded, cmp.size, n) => Some(n),
+        (Cond::Lt, true) | (Cond::Gt, false) if signed_bound_applies(before, guarded, cmp.size, n) => {
+            n.checked_sub(1)
+        }
         _ => None,
     }?;
     Some((guarded, cmp.size, max))
@@ -959,5 +1030,46 @@ mod tests {
         assert!(cursor.suspicious(false));
         cursor.step();
         assert!(!cursor.suspicious(false));
+    }
+
+    /// `sub.l d1,d0 ; bmi.s .out ; <extra> ; cmpi.l #4,d0`, the path leaving `bmi` by `exit`.
+    fn signed_guard_path(extra: &[u8], exit: ChainExit) -> Vec<(Insn, Option<ChainExit>)> {
+        let mut bytes = vec![0x90, 0x81, 0x6B, 0x10];
+        bytes.extend_from_slice(extra);
+        bytes.extend_from_slice(&[0x0C, 0x80, 0x00, 0x00, 0x00, 0x04]);
+        let mut path = path(&bytes);
+        path[1].1 = Some(exit);
+        path
+    }
+
+    #[test]
+    fn a_signed_upper_bound_bounds_a_register_the_path_shows_non_negative() {
+        // sub.l d1,d0 ; bmi.s (not taken) ; cmpi.l #4,d0 ; then `bge` leaves the table's path
+        let path = signed_guard_path(&[], ChainExit::NotTaken);
+        assert_eq!(guard_max(&path, Cond::Ge, false).map(|g| g.2), Some(3));
+        // the same bound with `bgt`: `d0 <= 4`
+        assert_eq!(guard_max(&path, Cond::Gt, false).map(|g| g.2), Some(4));
+        // `bmi` taken on the path: the register is negative, nothing is proven
+        let negative = signed_guard_path(&[], ChainExit::Taken);
+        assert!(guard_max(&negative, Cond::Ge, false).is_none());
+        // an instruction between the branch and the comparison that writes the register
+        let changed = signed_guard_path(&[0x52, 0x80], ChainExit::NotTaken); // addq.l #1,d0
+        assert!(guard_max(&changed, Cond::Ge, false).is_none());
+    }
+
+    #[test]
+    fn a_signed_upper_bound_alone_bounds_nothing() {
+        // moveq #0,d1 ; cmpi.l #4,d0: no branch on the sign of d0
+        let alone = path(&[0x72, 0x00, 0x0C, 0x80, 0x00, 0x00, 0x00, 0x04]);
+        assert!(guard_max(&alone, Cond::Ge, false).is_none());
+    }
+
+    #[test]
+    fn a_word_doubling_keeps_the_multiple_only_while_it_fits_a_positive_word() {
+        // add.w d0,d0 after a guard: at most 16 doubled is 32, but at most 0x4000 doubled is not a word index
+        let add = path(&[0xD0, 0x40]);
+        assert_eq!(multiple_after_within(&add, Guarded::Reg(0), Size::Long, 0, 16), Some(2));
+        assert_eq!(multiple_after_within(&add, Guarded::Reg(0), Size::Long, 0, 0x4000), None);
+        assert_eq!(multiple_after(&add, Guarded::Reg(0), Size::Long, 0), None);
     }
 }

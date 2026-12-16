@@ -190,3 +190,61 @@ _pick7:
         rts
 .dflt7: moveq   #-7,d0
         rts
+
+; The layout of FileComp (a 1997 program whose code looks like SAS/C's): the selector is a word zero-extended into the register and guarded as
+; a long, doubled with `add.w`, read through a word index, and the entries are offsets from the
+; table's address plus two: `jmp tbl+2(pc,d0.w)`.
+;
+;   long pick8(unsigned short n)   as pick, with the values 101 to 104 and -8
+
+        xdef    _pick8
+_pick8:
+        moveq   #0,d0
+        move.w  6(sp),d0
+        cmpi.l  #3,d0
+        bhi.s   .dflt8
+        add.w   d0,d0
+        move.w  .tbl8(pc,d0.w),d0
+        jmp     .tbl8+2(pc,d0.w)
+.tbl8:  dc.w    .j0-.tbl8-2,.j1-.tbl8-2,.j2-.tbl8-2,.j3-.tbl8-2
+.j0:    moveq   #101,d0
+        rts
+.j1:    moveq   #102,d0
+        rts
+.j2:    moveq   #103,d0
+        rts
+.j3:    moveq   #104,d0
+        rts
+.dflt8: moveq   #-8,d0
+        rts
+
+; The guard is signed on both sides, as the same compiler lays out `switch (*s)` over a dense range of
+; characters: the subtraction of the lowest case, `bmi` for what is below, `cmpi.l #n` and `bge`
+; for what is above, then the table as in `pick8`.
+;
+;   long pick9(char *s)   as pick, over the characters ' ' to '#': 111 to 114, and -9
+
+        xdef    _pick9
+_pick9:
+        movea.l 4(sp),a0
+        moveq   #0,d0
+        move.b  (a0),d0
+        moveq   #32,d1
+        sub.l   d1,d0
+        bmi.s   .dflt9
+        cmpi.l  #4,d0
+        bge.s   .dflt9
+        add.w   d0,d0
+        move.w  .tbl9(pc,d0.w),d0
+        jmp     .tbl9+2(pc,d0.w)
+.tbl9:  dc.w    .k0-.tbl9-2,.k1-.tbl9-2,.k2-.tbl9-2,.k3-.tbl9-2
+.k0:    moveq   #111,d0
+        rts
+.k1:    moveq   #112,d0
+        rts
+.k2:    moveq   #113,d0
+        rts
+.k3:    moveq   #114,d0
+        rts
+.dflt9: moveq   #-9,d0
+        rts

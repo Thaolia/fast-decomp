@@ -12,7 +12,8 @@ pub struct Func {
     pub name: String,
     /// The library vector offset: the function is called as `jsr -lvo(base)`; a multiple of 6.
     pub lvo: u32,
-    /// Argument names and the registers that carry them, in declaration order.
+    /// Argument names and the registers that carry them, in declaration order; when the entry lists
+    /// more registers than arguments (a `double` takes two), one parameter per register, named by it.
     pub params: Vec<(String, Reg)>,
     /// Listed between `##private` and `##public`.
     pub private: bool,
@@ -49,7 +50,8 @@ const FIRST_BIAS: u32 = 30;
 /// `*` starts a comment line. `##base`, `##bias`, `##public` and `##private` are read, `##end`
 /// and every other directive (`==version`, `==include`) are ignored. An entry is
 /// `Name(arg,arg)(reg,reg)`: registers separated by `/` or `,`, in any case, `a0-a1` meaning
-/// `a0,a1`. Each entry, private ones and malformed ones included, takes one vector of six bytes.
+/// `a0,a1`; more registers than arguments is a value in several (a `double`), listed by register.
+/// Each entry, private ones and malformed ones included, takes one vector of six bytes.
 pub fn parse(text: &str) -> FdFile {
     let mut file = FdFile::default();
     let (mut bias, mut private) = (FIRST_BIAS, false);
@@ -116,10 +118,21 @@ fn entry(line: &str) -> Result<(String, Vec<(String, Reg)>), String> {
             None => list.push(register(item)?),
         }
     }
-    if args.len() != list.len() {
+    if args.len() > list.len() {
         return Err(format!("`{name}` has {} arguments and {} registers", args.len(), list.len()));
     }
+    // More registers than arguments: a value wider than a register (a `double`, in two) is listed
+    // under one name (`Log(parm)(d0/d1)`), and a file does not say which. Each register is then a
+    // parameter of its own, named by the register.
+    if args.len() < list.len() {
+        return Ok((name.to_string(), list.into_iter().map(|r| (register_name(r), r)).collect()));
+    }
     Ok((name.to_string(), args.iter().map(|a| a.to_string()).zip(list).collect()))
+}
+
+/// The name of a register, as `register` reads it.
+fn register_name(reg: Reg) -> String {
+    if reg < 8 { format!("d{reg}") } else { format!("a{}", reg - 8) }
 }
 
 /// `d0`-`d7` and `a0`-`a6`, in any case; `a7` is the stack pointer, which carries no argument.

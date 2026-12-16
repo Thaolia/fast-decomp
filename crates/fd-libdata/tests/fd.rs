@@ -149,3 +149,21 @@ fn a_file_in_the_layout_of_the_ndk_is_read_with_its_conventions() {
     assert_eq!(file.at(36).map(|f| f.name.as_str()), Some("Close"));
     assert_eq!(file.by_name("Duplicate").map(|f| f.lvo), Some(36));
 }
+
+/// A value wider than a register, a `double`, is passed in two (the math libraries' `.fd` files list
+/// `Log(parm)(d0/d1)`): the entry has more registers than arguments, and each register is read
+/// whatever the arguments are named. Fewer registers than arguments stays an error.
+#[test]
+fn an_argument_that_takes_two_registers_is_read() {
+    let file = fd::parse(
+        "##bias 30\nLog(parm)(d0/d1)\nPow(exp,arg)(d2/d3,d0/d1)\nSincos(cosptr,parm)(d2/d0/d1)\nBad(a,b,c)(d0/d1)\n",
+    );
+    assert_eq!(file.warnings.len(), 1, "only `Bad` has fewer registers than arguments: {:?}", file.warnings);
+    assert!(file.warnings[0].starts_with("line 5:"), "{:?}", file.warnings);
+    let regs = |name: &str| file.by_name(name).map(|f| f.params.iter().map(|p| p.1).collect::<Vec<_>>());
+    assert_eq!(regs("Log"), Some(vec![0, 1]));
+    assert_eq!(regs("Pow"), Some(vec![2, 3, 0, 1]));
+    assert_eq!(regs("Sincos"), Some(vec![2, 0, 1]));
+    // the offsets of the entries after are unaffected
+    assert_eq!(file.by_name("Sincos").map(|f| f.lvo), Some(42));
+}
