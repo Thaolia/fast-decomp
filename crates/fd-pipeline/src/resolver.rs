@@ -74,6 +74,11 @@ pub struct ImportSpecs {
     ctypes: Vec<CType>,
     /// The library records the prototypes' pointers reach, copied (`TYPES.md`).
     records: Records,
+    /// The library calls of an Amiga image that `.fd` files name (M68K.md, "Library calls"): the
+    /// call instruction, whether it is a jump (a tail call) and its index into `lvo_specs`,
+    /// sorted by instruction.
+    lvo_sites: Vec<(u64, bool, u32)>,
+    lvo_specs: Vec<ImportSpec>,
 }
 
 impl ImportSpecs {
@@ -140,6 +145,64 @@ impl ImportSpecs {
             ctypes: (self.ctypes.len() as u32, 0),
             ret_ctype: None,
         }
+    }
+
+    /// Names the library calls `calls` found (`amiga::FdSet::find_calls`) and gives each the
+    /// registers its `.fd` entry lists. The call reads those registers and writes what an unknown
+    /// call does: an `.fd` entry names the arguments, not which of `d0` and `d1` come back.
+    pub(crate) fn add_library_calls(&mut self, calls: &[crate::amiga::Named<'_>], abi: &AbiDesc) {
+        let (writes, clobbers) = Cpu::of(abi).call_sets(abi);
+        let mut made: FxHashMap<*const fd_libdata::fd::Func, u32> = FxHashMap::default();
+        for call in calls {
+            let index = *made.entry(call.func).or_insert_with(|| {
+                let (params_start, reads_start, ctypes_start) =
+                    (self.params.len(), self.reads.len(), self.ctypes.len());
+                for (name, reg) in &call.func.params {
+                    let reg = fd_m68k::regs::gpr(*reg);
+                    self.reads.push(reg);
+                    self.params.push(ProtoParam {
+                        loc: Loc::Reg(reg),
+                        bits: 32,
+                        class: ValueClass::Int,
+                        name: intern(name),
+                    });
+                    self.ctypes.push(CType::default());
+                }
+                self.lvo_specs.push(ImportSpec {
+                    name: intern(&call.func.name),
+                    params: (params_start as u32, (self.params.len() - params_start) as u32),
+                    reads: (reads_start as u32, (self.reads.len() - reads_start) as u32),
+                    read_set: RegSet::from_regs(&self.reads[reads_start..]),
+                    writes,
+                    clobbers,
+                    noreturn: false,
+                    variadic: false,
+                    rule: None,
+                    result: abi.int_results.first().map(|&reg| (reg, 32, ValueClass::Int)),
+                    // The name of a global or the string given to `OpenLibrary` says which
+                    // library it is; nothing checks the library that is loaded.
+                    evidence: Evidence::Likely,
+                    lift: true,
+                    ctypes: (ctypes_start as u32, (self.ctypes.len() - ctypes_start) as u32),
+                    ret_ctype: None,
+                });
+                self.lvo_specs.len() as u32 - 1
+            });
+            self.lvo_sites.push((call.site, call.tail, index));
+        }
+        self.lvo_sites.sort_unstable();
+    }
+
+    /// The library function the call instruction at `site` calls, by `.fd` file.
+    fn lvo_at(&self, site: Va, tail: bool) -> Option<u32> {
+        let at = self.lvo_sites.binary_search_by_key(&(site.0, tail), |s| (s.0, s.1)).ok()?;
+        Some(self.lvo_sites[at].2)
+    }
+
+    /// The name of the library function called at `site`, for the text.
+    pub(crate) fn lvo_name_at(&self, site: Va) -> Option<&'static str> {
+        let at = self.lvo_at(site, false).or_else(|| self.lvo_at(site, true))?;
+        Some(self.lvo_specs[at as usize].name)
     }
 
     /// Functions of the image recognised as runtime helpers without a name: a statically linked
@@ -486,6 +549,22 @@ impl ImportSpecs {
     }
 }
 
+/// A name that lives as long as the process, made once per distinct text: the names of `.fd`
+/// files are read at run time, and a resident session opens many images.
+fn intern(text: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Option<rustc_hash::FxHashSet<&'static str>>> = std::sync::Mutex::new(None);
+    let mut guard = NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let names = guard.get_or_insert_with(Default::default);
+    match names.get(text) {
+        Some(&name) => name,
+        None => {
+            let name: &'static str = Box::leak(text.to_string().into_boxed_str());
+            names.insert(name);
+            name
+        }
+    }
+}
+
 /// The register class and width of a C type passed in one register; `None` for what does not
 /// fit simply (records and arrays by value, `long double`, anything wider).
 fn classify(types: &TypeTable, _library: &Library, ty: TypeId, _abi: &AbiDesc) -> Option<(ValueClass, u16)> {
@@ -520,6 +599,8 @@ pub(crate) struct ResolverBuffers {
 #[derive(Clone, Copy)]
 enum Memo {
     Import(u32),
+    /// `ImportSpecs::lvo_specs[..]`: a library call named by an `.fd` file.
+    Lvo(u32),
     Helper(FuncId),
     Function(FuncId),
     /// `ResolverBuffers::opaque[.0]`.
@@ -671,6 +752,7 @@ impl<'a> Resolver<'a> {
         });
         match memo {
             Memo::Import(import) => self.imports.get(import).map_or(Target::Unknown, Target::Import),
+            Memo::Lvo(at) => self.imports.lvo_specs.get(at as usize).map_or(Target::Unknown, Target::Import),
             Memo::Helper(id) => self.imports.helper_of(id).map_or(Target::Unknown, Target::Import),
             Memo::Function(id) => {
                 match self.callees.and_then(|c| match c.overrides.binary_search_by_key(&id, |o| o.0) {
@@ -695,6 +777,9 @@ impl<'a> Resolver<'a> {
     fn classify(&self, site: Va, target: Option<Va>, tail: bool) -> Memo {
         if let Some(import) = self.program.import_at(site) {
             return Memo::Import(import);
+        }
+        if let Some(at) = self.imports.lvo_at(site, tail) {
+            return Memo::Lvo(at);
         }
         let Some(target) = target else { return Memo::Unknown };
         let id = self.program.function_at(target);

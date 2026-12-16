@@ -1,0 +1,6 @@
+* A hand-written subset for the tests: the vectors the fixtures call, nothing else.
+##base _SysBase
+##bias 552
+##public
+OpenLibrary(libName,version)(a1,d0)
+##end

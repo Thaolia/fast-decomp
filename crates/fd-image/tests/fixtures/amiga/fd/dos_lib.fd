@@ -1,0 +1,8 @@
+* A hand-written subset for the tests: the vectors the fixtures call, nothing else.
+##base _DOSBase
+##bias 30
+##public
+Open(name,accessMode)(d1,d2)
+Close(file)(d1)
+Read(file,buffer,length)(d1/d2/d3)
+##end

@@ -39,6 +39,7 @@ const PDB: (&str, bool) = ("--pdb", true);
 const NO_DEBUG: (&str, bool) = ("--no-debug", false);
 const NO_LIBSIG: (&str, bool) = ("--no-libsig", false);
 const LIBSIG: (&str, bool) = ("--libsig", true);
+const FD_DIR: (&str, bool) = ("--fd-dir", true);
 const COMPILER: (&str, bool) = ("--compiler", true);
 const NO_CLASS_METADATA: (&str, bool) = ("--no-class-metadata", false);
 const NO_UNTHREAD: (&str, bool) = ("--no-unthread", false);
@@ -53,7 +54,7 @@ const COMMANDS: &[Command] = &[
         usage: "info FILE",
         about: "Format, architecture, sections, imports, function hints, debug pointers; and the\n\
                 discovery counters when the image is x86-64.",
-        flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, NO_CLASS_METADATA],
+        flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, FD_DIR, NO_CLASS_METADATA],
         run: cmd_info,
     },
     Command {
@@ -76,6 +77,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -96,6 +98,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -120,6 +123,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -157,6 +161,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -192,6 +197,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -225,6 +231,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -251,6 +258,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -275,6 +283,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -297,6 +306,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -317,6 +327,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -346,6 +357,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -372,6 +384,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -395,6 +408,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -414,6 +428,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
             PROJECT,
             NO_PROJECT,
@@ -428,7 +443,17 @@ const COMMANDS: &[Command] = &[
                 binary's name, size and SHA-256), annotations.jsonl (empty), types.h and AGENTS.md (how\n\
                 to work with the project, with examples from this binary). Every command that reads\n\
                 FILE then shows the project's names, types and comments (docs/reference/PROJECT.md).",
-        flags: &[("--dir", true), JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, NO_CLASS_METADATA],
+        flags: &[
+            ("--dir", true),
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            FD_DIR,
+            NO_CLASS_METADATA,
+        ],
         run: project::cmd_init,
     },
     Command {
@@ -448,6 +473,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
         ],
         run: project::cmd_check,
@@ -467,6 +493,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
         ],
         run: project::cmd_status,
@@ -477,7 +504,7 @@ const COMMANDS: &[Command] = &[
         about: "Rewrites annotations.jsonl with one line per subject (the current value of each\n\
                 property), in a stable order, without retracted and replaced records. Refuses while\n\
                 a line does not read (it would be lost) unless --force.",
-        flags: &[PROJECT, FORCE, JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, NO_CLASS_METADATA],
+        flags: &[PROJECT, FORCE, JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, FD_DIR, NO_CLASS_METADATA],
         run: project::cmd_compact,
     },
     Command {
@@ -513,6 +540,7 @@ const COMMANDS: &[Command] = &[
             NO_LIBSIG,
             COMPILER,
             LIBSIG,
+            FD_DIR,
             NO_CLASS_METADATA,
         ],
         run: project::cmd_annotate,
@@ -579,6 +607,7 @@ impl Args {
                     .unwrap_or_default(),
                 only_files: false,
             },
+            fd_dir: self.value("--fd-dir").map(std::path::PathBuf::from),
             ..Options::default()
         })
     }

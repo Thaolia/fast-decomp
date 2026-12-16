@@ -32,6 +32,10 @@ library functions named by their code, `likely`; the project's `libsig/`, the us
 and the shipped files are used otherwise). `--compiler msvc|gnu` states the compiler family
 instead of what the image says ([IMAGE.md](../internals/IMAGE.md#compiler-family); `info` prints
 what was read): it decides how a result nobody reads is printed (INTERFACE.md section 5).
+`--fd-dir DIR` reads the Amiga `.fd` files of a directory you supply (`dos_lib.fd`, ...) and names the
+library calls `jsr -n(a6)` of an Amiga image, with the registers each function takes; the calls
+stay `likely` and a call whose library cannot be told stays indirect ([M68K.md](../internals/M68K.md),
+*Library calls*; other images ignore the option, a directory that cannot be read is exit code 2).
 Nothing is interactive.
 
 **The project** ([PROJECT.md](PROJECT.md)): every command that reads a binary (`functions`,

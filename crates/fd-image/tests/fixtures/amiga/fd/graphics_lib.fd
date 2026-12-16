@@ -1,0 +1,6 @@
+* A hand-written subset for the tests: one vector, so that a clash between a global's name and
+* the library opened through it can be told.
+##base _GfxBase
+##bias 30
+BltBitMap(source,dest)(a0/a1)
+##end

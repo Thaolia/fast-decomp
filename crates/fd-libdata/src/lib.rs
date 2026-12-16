@@ -7,6 +7,7 @@ mod constants;
 pub mod ctype;
 mod data;
 mod families;
+pub mod fd;
 pub mod format;
 mod hash;
 mod library;

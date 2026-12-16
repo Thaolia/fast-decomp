@@ -79,7 +79,8 @@ is one self-contained program (`tests/recomp.rs` does it for the `prog` fixture;
 tool of 1995 with 337 functions became a 1.3 MB static Linux executable that needs no Amiga file).
 
 A library call is a call to `base - n`, an address no function starts at, so it reaches
-`fd_unresolved`: a host that stands for `exec.library` and `dos.library` implements the few routines
+`fd_unresolved` (a call that `--fd-dir` names in the decompiled text is the same call here: the
+recompiler works from the lifted IR and does not read the names): a host that stands for `exec.library` and `dos.library` implements the few routines
 a program calls in a `switch` over the offset (a small Linux host did that for a 1995 freeware Hunk
 tool: its recompiled C, built with gcc, ran and produced the same bytes as `sed`; the program and the
 host are local and not part of the repository).

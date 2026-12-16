@@ -241,8 +241,9 @@ mesures : [BENCHMARK.md](docs/BENCHMARK.md).
 ## Limites
 
 - x86-64, plus une première cible m68k pour les exécutables Hunk et les ROM Kickstart d'Amiga (les
-  arguments en registres et sur la pile sont retrouvés, les appels de bibliothèque par fichiers `.fd`
-  pas encore : [M68K.md](docs/internals/M68K.md)). Les instructions x87, MMX et AVX-512 sont des effets
+  arguments en registres et sur la pile sont retrouvés, les appels de bibliothèque sont nommés par des
+  fichiers `.fd` que vous fournissez avec `--fd-dir DIR`, quand la base de la bibliothèque est connue :
+  [M68K.md](docs/internals/M68K.md)). Les instructions x87, MMX et AVX-512 sont des effets
   `__unknown(...)` explicites.
 - Du pseudo-code, pas du source qui se recompile ; pour les images m68k, la commande `recomp` émet du
   C qui s'exécute (une fonction par fonction, la mémoire est celle du programme hôte :

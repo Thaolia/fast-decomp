@@ -331,6 +331,7 @@ pub(crate) struct EmitNames<'a> {
     pub names: Names<'a>,
     pub image: &'a Image,
     pub program: &'a Program,
+    pub imports: &'a crate::resolver::ImportSpecs,
     pub classes: &'a Classes,
     pub mnemonics: &'a Mnemonics,
     pub data: DataCtx<'a>,
@@ -358,7 +359,11 @@ impl fd_emit::Names for EmitNames<'_> {
     }
 
     fn import_at(&self, site: Va) -> Option<&str> {
-        self.names.import_ident(self.names.import_at(site)?)
+        match self.names.import_at(site) {
+            Some(import) => self.names.import_ident(import),
+            // A library call an `.fd` file names.
+            None => self.imports.lvo_name_at(site),
+        }
     }
 
     /// The data symbol at `va`, else the name of the vtable whose address point it is.

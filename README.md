@@ -233,8 +233,8 @@ decompiler thread on OpenTTD. Method, caveats and every other measure:
 ## Limits
 
 - x86-64, plus a first m68k target for Amiga Hunk files and Kickstart ROMs (arguments in registers and on
-  the stack are recovered; library calls through `.fd` files are not yet:
-  [M68K.md](docs/internals/M68K.md)). x87, MMX and AVX-512
+  the stack are recovered; library calls are named from `.fd` files you supply with `--fd-dir DIR`, when
+  the library base can be told: [M68K.md](docs/internals/M68K.md)). x87, MMX and AVX-512
   instructions are explicit `__unknown(...)` effects.
 - Pseudocode, not source that recompiles; for m68k images the `recomp` command emits C that does run
   (one function per function, the memory is the embedder's: [RECOMP.md](docs/internals/RECOMP.md)).
