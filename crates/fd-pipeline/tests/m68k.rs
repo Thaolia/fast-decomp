@@ -951,3 +951,22 @@ fn a_routine_only_a_jump_to_its_address_reaches_is_a_function() {
     let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
     assert_eq!(entries, [0x200008, 0x20001e, 0x20002e, 0x200042], "start, front, worker, hand");
 }
+
+/// A table whose address a register holds (`move.l #tab,d7` before a loop, then `move.w
+/// 0(a1,d7.l),d0 ; jmp tab(pc,d0.w)`, `regtable.s`, stripped): the register's value reaches the jump
+/// through a loop, the guard bounds the table, and the eight cases are part of `pick` instead of
+/// functions of their own.
+#[test]
+fn a_table_whose_address_a_register_holds_is_recovered() {
+    let session = open("regtable");
+    let stats = session.program().stats();
+    assert_eq!((stats.jump_tables, stats.jump_tables_unproven), (1, 0));
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries.len(), 3, "start, pick, next: {entries:x?}");
+    assert!(session.program().functions().all(|f| !f.has_unresolved_jump()));
+    let c = text_at(&session, entries[1]);
+    assert!(c.contains("switch"), "{c}");
+    for value in 60..68 {
+        assert!(c.contains(&format!("return {value}")) || c.contains(&format!("= {value};")), "{value}: {c}");
+    }
+}

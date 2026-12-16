@@ -267,15 +267,18 @@ impl Isa for M68k {
         image: &Image,
         code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
         chain: &[ChainBlock],
-        _facts: &dyn Fn(u8) -> RegFact,
+        facts: &dyn Fn(u8) -> RegFact,
         check: &mut dyn TargetCheck,
     ) -> JumpProof {
-        match prove_table(image, code, chain, check) {
+        match prove_table(image, code, chain, facts, check) {
             Ok(table) => JumpProof::Table(table),
             // The shape of a table's jump, but the guard that bounds it may be in an earlier
-            // block of the chain than the one tried first.
-            Err(true) => JumpProof::Unresolved { table_like: true, needs: 0, settled: false, pointer: false },
-            Err(false) => JumpProof::Unresolved {
+            // block of the chain than the one tried first, or the register that holds the table's
+            // address is set before the chain.
+            Err(Miss::Unproven { needs }) => {
+                JumpProof::Unresolved { table_like: true, needs, settled: false, pointer: false }
+            }
+            Err(Miss::NoShape) => JumpProof::Unresolved {
                 table_like: false,
                 needs: 0,
                 settled: true,
@@ -284,8 +287,22 @@ impl Isa for M68k {
         }
     }
 
-    fn block_effect(_bytes: &[u8], _va: u64, _reg: u8, _win64: bool) -> RegEffect {
-        RegEffect::Set(RegFact::Unknown)
+    fn block_effect(bytes: &[u8], va: u64, reg: u8, _win64: bool) -> RegEffect {
+        let reg = usize::from(reg & 15);
+        let insns = decode_block(bytes, va);
+        let decoded: usize = insns.iter().map(|i| usize::from(i.len)).sum();
+        if decoded != bytes.len() {
+            return RegEffect::Set(RegFact::Unknown);
+        }
+        let mut effect = RegEffect::Keep;
+        for insn in &insns {
+            if let Some(value) = constant_written(insn, reg) {
+                effect = RegEffect::Set(RegFact::Const(u64::from(value)));
+            } else if writes(insn, reg) {
+                effect = RegEffect::Set(RegFact::Unknown);
+            }
+        }
+        effect
     }
 
     fn unwind_depth(_image: &Image, _hint: &FuncHint) -> Option<(u32, i32)> {
@@ -371,32 +388,53 @@ const MAX_UNPROVEN_ENTRIES: u64 = 512;
 /// `add.w` and the guard leaves the doubled value below `0x8000`, so that the word is the whole
 /// register.
 ///
-/// `Err(true)` says the jump has the shape but the table could not be proven from this chain.
+/// Why a jump is not proven to be a table.
+#[derive(Clone, Copy)]
+enum Miss {
+    /// It has not the shape of a table's jump.
+    NoShape,
+    /// It has the shape but the table could not be proven from this chain; `needs` are the
+    /// registers (a bit per register) whose value before the chain would complete the proof.
+    Unproven { needs: u32 },
+}
+
+const UNPROVEN: Miss = Miss::Unproven { needs: 0 };
+
 fn prove_table<'a>(
     image: &Image,
     code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
     chain: &[ChainBlock],
+    facts: &dyn Fn(u8) -> RegFact,
     check: &mut dyn TargetCheck,
-) -> Result<TableProof, bool> {
-    let (last, earlier) = chain.split_last().ok_or(false)?;
-    let (bytes, va) = code(last.start, last.end).ok_or(false)?;
+) -> Result<TableProof, Miss> {
+    let (last, earlier) = chain.split_last().ok_or(Miss::NoShape)?;
+    let (bytes, va) = code(last.start, last.end).ok_or(Miss::NoShape)?;
     let tail = decode_block(bytes, va);
-    let shape = table_shape(&tail).ok_or(false)?;
-    prove_shaped(image, code, earlier, &tail, shape, check).ok_or(true)
+    let shape = table_shape(&tail).ok_or(Miss::NoShape)?;
+    prove_shaped(image, code, earlier, &tail, shape, facts, check)
+}
+
+/// Where the table is, and what indexes it.
+enum TableAt {
+    /// `tbl(pc,dn.l)`: a constant address; the selector is `lx`.
+    Pc { va: u64, lx: fd_m68k::Index },
+    /// `disp(an,xn)`: one of the two registers holds the table's address (less `disp`) and the
+    /// other is the selector. Each candidate is (the register that holds the address, the selector,
+    /// whether the selector is the load's base register).
+    Regs { disp: i32, candidates: [Option<(u8, fd_m68k::Index, bool)>; 2] },
 }
 
 /// What the last two instructions of a block say about a jump table.
 struct Shape {
-    table_va: u64,
+    table: TableAt,
     /// The address the entries are offsets from: the `jmp`'s base (the table's, usually).
     jump_base: u64,
     load: Insn,
-    /// The index register of the load.
-    lx: fd_m68k::Index,
 }
 
 /// The `move.w tbl(pc,dn.l),dm ; jmp tbl(pc,dm.w)` that ends `tail`; `dm` may be an address
-/// register (`movea.w tbl(pc,dn.l),a1 ; jmp tbl(pc,a1.w)`).
+/// register (`movea.w tbl(pc,dn.l),a1 ; jmp tbl(pc,a1.w)`). The load may also be `move.w
+/// d(an,xn.l),dm` when a register holds the table's address.
 fn table_shape(tail: &[Insn]) -> Option<Shape> {
     let jmp = *tail.last()?;
     let Operand::Ea(Ea::Indexed(j)) = jmp.ops[0] else { return None };
@@ -410,13 +448,21 @@ fn table_shape(tail: &[Insn]) -> Option<Shape> {
     else {
         return None;
     };
-    let (Base::Pc(q), Some(lx), None) = (l.base, l.index, l.mem) else { return None };
-    let table_va = u64::from(q.wrapping_add(l.disp as u32));
     let into_data = matches!(load.ops[1], Operand::Ea(Ea::D(_)));
     if load.op != if into_data { Op::Move } else { Op::Movea } || load.size != Size::Word || dst != jx.reg {
         return None;
     }
-    Some(Shape { table_va, jump_base, load, lx })
+    let table = match (l.base, l.index, l.mem) {
+        (Base::Pc(q), Some(lx), None) => TableAt::Pc { va: u64::from(q.wrapping_add(l.disp as u32)), lx },
+        (Base::A(base), Some(ix), None) => {
+            let as_base = fd_m68k::Index { reg: base, long: true, scale: 1 };
+            // The index register holds the address when it is a whole register.
+            let address = (ix.long && ix.scale == 1).then_some((ix.reg, as_base, true));
+            TableAt::Regs { disp: l.disp, candidates: [Some((base, ix, false)), address] }
+        }
+        _ => return None,
+    };
+    Some(Shape { table, jump_base, load })
 }
 
 fn prove_shaped<'a>(
@@ -425,14 +471,15 @@ fn prove_shaped<'a>(
     earlier: &[ChainBlock],
     tail: &[Insn],
     shape: Shape,
+    facts: &dyn Fn(u8) -> RegFact,
     check: &mut dyn TargetCheck,
-) -> Option<TableProof> {
-    let Shape { table_va, jump_base, load, lx } = shape;
+) -> Result<TableProof, Miss> {
+    let Shape { table, jump_base, load } = shape;
     // The instructions before the load, in order, each with the block it is in and how the chain
     // leaves that block.
     let mut before: Vec<(Insn, Option<ChainExit>)> = Vec::new();
     for block in earlier {
-        let (bytes, va) = code(block.start, block.end)?;
+        let (bytes, va) = code(block.start, block.end).ok_or(UNPROVEN)?;
         let insns = decode_block(bytes, va);
         let n = insns.len();
         before.extend(
@@ -441,21 +488,40 @@ fn prove_shaped<'a>(
     }
     let tail_len = tail.len() - 2;
     before.extend(tail[..tail_len].iter().map(|&insn| (insn, None)));
+    let (table_va, lx, held_in_register, selector_base) = match table {
+        TableAt::Pc { va, lx } => (va, lx, false, false),
+        TableAt::Regs { disp, candidates } => {
+            let mut needs = 0;
+            let mut found = None;
+            for (held, selector, base) in candidates.into_iter().flatten() {
+                match constant_before(&before, usize::from(held), facts) {
+                    Some(address) => {
+                        found = Some((u64::from((address as u32).wrapping_add(disp as u32)), selector, base));
+                        break;
+                    }
+                    None => needs |= 1 << held,
+                }
+            }
+            let (va, selector, base) = found.ok_or(Miss::Unproven { needs })?;
+            (va, selector, true, base)
+        }
+    };
     let entries = guard_entries(&before, lx.reg, lx.long, lx.scale);
     let entry = EntryEncoding::relative(2, Va(jump_base));
     let at = |i: u64| image.read_u16(table_va + 2 * i).map(|raw| entry.decode(u64::from(raw)).0);
     let (targets, truncated) = match entries {
         Some(n) => {
             let targets: Option<Vec<u64>> = (0..n).map(at).collect();
-            let targets = targets?;
+            let targets = targets.ok_or(UNPROVEN)?;
             if !targets.iter().all(|&t| check.plausible_target(t, false)) {
-                return None;
+                return Err(UNPROVEN);
             }
             (targets, false)
         }
         None => {
-            if !check.unproven_tables() {
-                return None;
+            // A register that holds the table's address says nothing of the table's extent.
+            if held_in_register || !check.unproven_tables() {
+                return Err(UNPROVEN);
             }
             let end =
                 check.next_table(table_va).map_or(MAX_UNPROVEN_ENTRIES, |n| (n.saturating_sub(table_va)) / 2);
@@ -467,13 +533,13 @@ fn prove_shaped<'a>(
                 }
             }
             if targets.is_empty() {
-                return None;
+                return Err(UNPROVEN);
             }
             (targets, true)
         }
     };
     let len = 2 * targets.len() as u64;
-    Some(TableProof {
+    Ok(TableProof {
         table_va,
         entry,
         load_va: u64::from(load.pc),
@@ -481,6 +547,7 @@ fn prove_shaped<'a>(
         truncated,
         extent: [(table_va, len), (0, 0)],
         needs: 0,
+        selector_base,
     })
 }
 
@@ -853,6 +920,111 @@ fn guard_max(before: &[(Insn, Option<ChainExit>)], cond: Cond, taken: bool) -> O
     Some((guarded, cmp.size, max))
 }
 
+/// The constant that `insn` puts in the register `reg` (`d0..a7` as `0..16`): `moveq`, `move.l #n`,
+/// or `lea` of a fixed address.
+fn constant_written(insn: &Insn, reg: usize) -> Option<u32> {
+    let dest = reg_of(insn.ops[1])?;
+    if dest != reg {
+        return None;
+    }
+    match (insn.op, insn.ops[0]) {
+        (Op::Moveq, Operand::Quick(v)) => Some(v as u32),
+        (Op::Move | Op::Movea, Operand::Ea(Ea::Imm(imm))) if insn.size == Size::Long => {
+            Some(imm.value as u32)
+        }
+        (Op::Lea, Operand::Ea(Ea::AbsL(a) | Ea::AbsW(a) | Ea::PcDisp(a))) => Some(a),
+        _ => None,
+    }
+}
+
+/// Whether `insn` may write the register `reg` (`d0..a7` as `0..16`): its destination operand, an
+/// address register it steps, what a call clobbers. A register that is only read stays as it was.
+fn writes(insn: &Insn, reg: usize) -> bool {
+    if matches!(insn.flow, MFlow::Call(_) | MFlow::CallIndirect) && matches!(reg, 0 | 1 | 8 | 9) {
+        return true;
+    }
+    if insn
+        .operands()
+        .any(|o| matches!(o, Operand::Ea(Ea::PostInc(r) | Ea::PreDec(r)) if usize::from(*r) == reg))
+    {
+        return true;
+    }
+    match insn.op {
+        Op::Cmp
+        | Op::Cmpa
+        | Op::Cmpi
+        | Op::Tst
+        | Op::Btst
+        | Op::Pea
+        | Op::Jmp
+        | Op::Jsr
+        | Op::Bcc
+        | Op::Bra
+        | Op::Bsr
+        | Op::Rts
+        | Op::Nop => false,
+        Op::Move
+        | Op::Movea
+        | Op::Moveq
+        | Op::Lea
+        | Op::Add
+        | Op::Adda
+        | Op::Addi
+        | Op::Addq
+        | Op::Sub
+        | Op::Suba
+        | Op::Subi
+        | Op::Subq
+        | Op::And
+        | Op::Andi
+        | Op::Or
+        | Op::Ori
+        | Op::Eor
+        | Op::Eori
+        | Op::Clr
+        | Op::Neg
+        | Op::Not
+        | Op::Ext
+        | Op::Extb
+        | Op::Asl
+        | Op::Asr
+        | Op::Lsl
+        | Op::Lsr
+        | Op::Rol
+        | Op::Ror
+        | Op::Roxl
+        | Op::Roxr
+        | Op::Bset
+        | Op::Bclr
+        | Op::Bchg
+        | Op::Scc => {
+            matches!(insn.operands().last(), Some(Operand::Ea(Ea::D(r) | Ea::A(r))) if usize::from(*r) == reg)
+        }
+        _ => clobbers(insn, reg),
+    }
+}
+
+/// The constant the register `reg` holds after `before`: the nearest write sets it, or nothing in
+/// the path writes it and the forward analysis knows what it held when the path began.
+fn constant_before(
+    before: &[(Insn, Option<ChainExit>)],
+    reg: usize,
+    facts: &dyn Fn(u8) -> RegFact,
+) -> Option<u64> {
+    for (insn, _) in before.iter().rev() {
+        if let Some(value) = constant_written(insn, reg) {
+            return Some(u64::from(value));
+        }
+        if writes(insn, reg) {
+            return None;
+        }
+    }
+    match facts(reg as u8) {
+        RegFact::Const(c) => Some(c),
+        _ => None,
+    }
+}
+
 /// The constant the register `reg` holds after `before`: set by the nearest write, which must be
 /// `moveq #n` or `move.l #n`.
 fn constant_in(before: &[(Insn, Option<ChainExit>)], reg: usize) -> Option<u32> {
@@ -1111,5 +1283,27 @@ mod tests {
         // andi.w #$ff,d0 leaves the upper word alone
         let word = path(&[0x02, 0x40, 0x00, 0xff, 0xd0, 0x80]);
         assert_eq!(multiple_after(&word, Guarded::Reg(0), Size::Byte, 0), None);
+    }
+
+    #[test]
+    fn a_block_sets_a_register_to_a_constant_or_leaves_it() {
+        let effect = |bytes: &[u8], reg: u8| M68k::block_effect(bytes, 0x1000, reg, false);
+        // move.l #$208b28,d7 ; moveq #7,d1
+        let set = [0x2e, 0x3c, 0x00, 0x20, 0x8b, 0x28, 0x72, 0x07];
+        assert_eq!(effect(&set, 7), RegEffect::Set(RegFact::Const(0x208b28)));
+        assert_eq!(effect(&set, 1), RegEffect::Set(RegFact::Const(7)));
+        assert_eq!(effect(&set, 6), RegEffect::Keep);
+        // move.l d7,d1 ; cmp.l d7,d1 ; tst.l d7: d7 is only read
+        let read = [0x22, 0x07, 0xb2, 0x87, 0x4a, 0x87];
+        assert_eq!(effect(&read, 7), RegEffect::Keep);
+        // jsr $2000(pc): d7 survives, d0 and a0 do not
+        let call = [0x4e, 0xba, 0x0f, 0xfe];
+        assert_eq!(effect(&call, 7), RegEffect::Keep);
+        assert_eq!(effect(&call, 0), RegEffect::Set(RegFact::Unknown));
+        assert_eq!(effect(&call, 8), RegEffect::Set(RegFact::Unknown));
+        // add.l d1,d7: written, not a constant
+        assert_eq!(effect(&[0xde, 0x81], 7), RegEffect::Set(RegFact::Unknown));
+        // bytes that do not decode to the end of the block say nothing
+        assert_eq!(effect(&[0x2e, 0x3c, 0x00], 6), RegEffect::Set(RegFact::Unknown));
     }
 }

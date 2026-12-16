@@ -368,7 +368,12 @@ impl Program {
             h.add(t.entry.base.0);
             let encoding =
                 u64::from(t.entry.size) | u64::from(t.entry.signed) << 8 | u64::from(t.entry.shift) << 16;
-            h.add(encoding | u64::from(t.truncated) << 24 | u64::from(t.load_va) << 32);
+            h.add(
+                encoding
+                    | u64::from(t.truncated) << 24
+                    | u64::from(t.selector_base) << 25
+                    | u64::from(t.load_va) << 32,
+            );
             h.add(u64::from(t.targets_start) | u64::from(t.targets_len) << 32);
             h.add(u64::from(t.jump));
         }
@@ -595,6 +600,9 @@ impl<'p> Function<'p> {
             let id = builder.jump_table(Va(table.table_va), table.entry, va(table.load_va), &targets);
             if table.truncated {
                 builder.bound_not_proven(id);
+            }
+            if table.selector_base {
+                builder.selector_is_base(id);
             }
         }
         let calls = self.calls();

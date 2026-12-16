@@ -165,6 +165,7 @@ pub(crate) struct TableRec {
     pub truncated: bool,
     /// `TableProof::extent`.
     pub extent: [(u64, u64); 2],
+    pub selector_base: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

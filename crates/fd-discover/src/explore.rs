@@ -1061,6 +1061,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                         jump: run.last,
                         truncated: table.truncated,
                         extent: table.extent,
+                        selector_base: table.selector_base,
                     });
                     progress = true;
                 }

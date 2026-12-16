@@ -10,7 +10,7 @@ use fd_ir::{
 };
 
 use crate::decode::decode;
-use crate::insn::{Ea, Flow, Indexed, Insn, Op, Operand};
+use crate::insn::{Base, Ea, Flow, Index, Indexed, Insn, Op, Operand};
 use crate::regs::{self, CCR_SET, ISA};
 
 /// Lifting options.
@@ -199,7 +199,7 @@ fn lift_block(lifter: &mut Lifter<'_, '_, '_>, graph: &FuncGraph, id: FgBlock, s
         lifter.insn = Some(insn);
         lifter.b.set_va(Va(u64::from(insn.pc)));
         if let Some(table) = table.filter(|t| t.load_va.0 == u64::from(insn.pc)) {
-            lifter.capture_selector(insn, table.entry.size);
+            lifter.capture_selector(insn, table.entry.size, table.selector_base);
         }
         stats.machine_insts += 1;
         while calls.next_if(|site| site.va.0 < u64::from(insn.pc)).is_some() {}
@@ -497,10 +497,16 @@ impl Lifter<'_, '_, '_> {
 
     /// Names the selector of the jump table the block ends in: the index register of the
     /// instruction that loads the entry (`move.w tbl(pc,d0.l),d0`), scaled to entries of `size`
-    /// bytes. Taken before the instruction runs, which overwrites the register.
-    fn capture_selector(&mut self, insn: Insn, size: u8) {
-        if let Operand::Ea(Ea::Indexed(Indexed { index: Some(ix), .. })) = insn.ops[0] {
-            let offset = self.index_offset(ix);
+    /// bytes, or its base register when the index holds the table's address. Taken before the
+    /// instruction runs, which overwrites the register.
+    fn capture_selector(&mut self, insn: Insn, size: u8, selector_base: bool) {
+        if let Operand::Ea(Ea::Indexed(Indexed { base, index: Some(ix), .. })) = insn.ops[0] {
+            let selector = match base {
+                // A register holds the table's address: the selector is the base register.
+                Base::A(reg) if selector_base => Index { reg, long: true, scale: 1 },
+                _ => ix,
+            };
+            let offset = self.index_offset(selector);
             let shift = self.c32(u32::from(size.max(1)).trailing_zeros());
             self.selector = Some(self.b.lshr(offset, shift));
         }

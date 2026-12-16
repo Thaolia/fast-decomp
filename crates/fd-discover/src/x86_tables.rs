@@ -1062,6 +1062,7 @@ fn classify(m: &Machine<'_>, image: &Image, target: V, check: &mut dyn TargetChe
         truncated,
         extent,
         needs: bound_needs,
+        selector_base: false,
     })
 }
 

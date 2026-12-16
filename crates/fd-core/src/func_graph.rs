@@ -142,6 +142,9 @@ pub struct JumpTable {
     /// where plausible entries end: a heuristic), a selector outside the entries is possible as
     /// far as the graph knows, and where control goes then is unknown.
     pub bound_proven: bool,
+    /// The selector is the base register of the load, not its index (`move.w 0(a1,d7.l),d0` on
+    /// the m68k, where `d7` holds the table's address and `a1` is twice the selector).
+    pub selector_base: bool,
     targets: ListRef,
 }
 
@@ -476,13 +479,28 @@ impl FuncGraphBuilder {
         let start = self.table_targets.len() as u32;
         self.table_targets.extend_from_slice(targets);
         let targets = ListRef { start, len: targets.len() as u32 };
-        self.tables.push(JumpTable { table_va, entry, load_va, bound_proven: true, targets })
+        self.tables.push(JumpTable {
+            table_va,
+            entry,
+            load_va,
+            bound_proven: true,
+            selector_base: false,
+            targets,
+        })
     }
 
     /// Records that the selector bound of `table` is not proven (see [`JumpTable::bound_proven`]).
     pub fn bound_not_proven(&mut self, table: FgTable) {
         if let Some(table) = self.tables.get_mut(table) {
             table.bound_proven = false;
+        }
+    }
+
+    /// Records that the selector of `table` is the base register of its load (see
+    /// [`JumpTable::selector_base`]).
+    pub fn selector_is_base(&mut self, table: FgTable) {
+        if let Some(table) = self.tables.get_mut(table) {
+            table.selector_base = true;
         }
     }
 

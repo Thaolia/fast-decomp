@@ -203,6 +203,9 @@ pub(crate) struct TableProof {
     /// For a `truncated` table: the registers whose value at the start of the chain the
     /// selector depends on (what facts about them could bound it).
     pub needs: u32,
+    /// The selector is the base register of the load, not its index (a register holds the table's
+    /// address: `move.w 0(a1,d7.l),d0`).
+    pub selector_base: bool,
 }
 
 /// What the prover may ask about the function it works on.
