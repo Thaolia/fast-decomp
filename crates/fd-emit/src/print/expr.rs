@@ -622,7 +622,16 @@ impl Printer<'_> {
                 text::signed(self.out, value);
                 self.close(parens);
             }
-            _ => text::unsigned(self.out, imm, self.bitwise),
+            _ => {
+                text::unsigned(self.out, imm, self.bitwise);
+                if bits == u32::from(self.input.func.isa().ptr_bits)
+                    && let Some(name) = self.input.names.hardware_register(Va(imm))
+                {
+                    self.out.push_str(" /* ");
+                    self.out.push_str(name);
+                    self.out.push_str(" */");
+                }
+            }
         }
     }
 

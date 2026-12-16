@@ -383,7 +383,9 @@ by that use: answer `Data` for any address in the image's data, and `*(double_u 
 `mnemonic(va)` (for `__unknown`), `wide_literal(va)` (the UTF-16LE units of a wide string: prints
 `u"..."`, units outside printable ASCII as `\x` and four hex digits, the literal closed and
 reopened before a hex digit), `forwards_to(va)` (the target of a thunk that is a plain `jmp`: a
-call of the thunk prints as a call of the target). Names must be C identifiers.
+call of the thunk prints as a call of the target), `hardware_register(va)` (a pointer-width constant
+that is a hardware register's address prints with the name after it as a comment,
+`0xdff09a /* INTENA */`; not an identifier, it never appears in code). Names must be C identifiers.
 
 ### Snapshots in the readable presentation
 

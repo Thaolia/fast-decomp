@@ -990,3 +990,17 @@ fn a_variable_kept_in_a_code_hunk_is_not_a_constant() {
     let get = text(&session, "_get");
     assert!(!get.contains("return 0;"), "{get}");
 }
+
+/// The custom chip's and the CIAs' registers are named where the code writes them: the constant
+/// stays the address, a comment says which register it is (the Hardware Reference Manual's names).
+#[test]
+fn hardware_registers_are_named_where_the_code_uses_them() {
+    let session = open("hwregs");
+    let main = text(&session, "_main");
+    let main = body(&main);
+    assert!(main.contains("*(uint16_u *)0xdff09a /* INTENA */ = 0x7fff;"), "{main}");
+    assert!(main.contains("*(uint16_u *)0xdff096 /* DMACON */ = 0x8040;"), "{main}");
+    assert!(main.contains("*(uint16_u *)0xdff180 /* COLOR00 */ = 3840;"), "{main}");
+    assert!(main.contains("*(uint8_t *)0xbfe001 /* CIAA_PRA */"), "{main}");
+    assert!(main.contains("*(uint8_t *)0xbfed01 /* CIAA_ICR */ = 127;"), "{main}");
+}

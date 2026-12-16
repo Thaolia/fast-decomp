@@ -4,6 +4,7 @@
 //! See `docs/internals/PIPELINE.md`.
 
 mod amiga;
+mod amiga_hw;
 mod annotate;
 mod classdecl;
 mod classes;

@@ -374,6 +374,14 @@ impl fd_emit::Names for EmitNames<'_> {
         }
     }
 
+    /// The Amiga's custom chip and CIA registers, in an image of an Amiga program.
+    fn hardware_register(&self, va: Va) -> Option<&str> {
+        if self.image.arch() != fd_image::Arch::M68k {
+            return None;
+        }
+        crate::amiga_hw::register(va.0)
+    }
+
     fn string_literal(&self, va: Va) -> Option<&[u8]> {
         // The data index's runs, in read-only data sections only: bytes of code that happen to
         // look like text are not a string.
