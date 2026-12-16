@@ -813,3 +813,21 @@ fn an_unreadable_fd_directory_is_an_error_and_bad_lines_are_reported() {
     let work = text(&session, "_work");
     assert!(work.contains("(fn_t)") && !work.contains("Open("), "{work}");
 }
+
+/// A call through an absolute address (`jsr f.l`, `jmp f.l`) carries a relocation in the code. The
+/// loader reports it as a pointer slot, which is no use of the address as a value: the callers of
+/// the function stay known, and one that none reads is `void`, as it is when the call is
+/// pc-relative. A function whose address is stored stays a value, and so does one a caller
+/// computes with (`voids.s`).
+#[test]
+fn a_relocated_call_operand_does_not_hide_the_callers() {
+    let (session, sink) = whole_program("voids");
+    for name in ["_store", "_store2", "_tail"] {
+        let text = final_text(&session, &sink, name);
+        assert!(text.contains(&format!("void {name}(")), "{name}: {text}");
+    }
+    for name in ["_kept", "_calc"] {
+        let text = final_text(&session, &sink, name);
+        assert!(text.contains(&format!("uint32_t {name}(")), "{name}: {text}");
+    }
+}

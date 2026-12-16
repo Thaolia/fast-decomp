@@ -175,8 +175,26 @@ fn callers(
     for entry in image.entry_points() {
         mark(entry.va, &mut open);
     }
+    // A relocated word inside a block of a processed function is an operand of one of its
+    // instructions: a call or jump target (`jsr f.l`, which makes the function no less known), or
+    // an address the function uses as a value, which its record's `taken` carries. Only the
+    // pointers that no processed code accounts for (a table, a data word) leave a target open.
+    let mut blocks: Vec<(u64, u64)> = Vec::new();
+    for (f, record) in records.iter().enumerate() {
+        if record.is_some() {
+            blocks
+                .extend(program.function(FuncId::from_u32(f as u32)).block_ranges().map(|(a, b)| (a.0, b.0)));
+        }
+    }
+    blocks.sort_unstable();
+    let in_processed_code = |va: u64| {
+        let at = blocks.partition_point(|b| b.0 <= va);
+        at > 0 && va < blocks[at - 1].1
+    };
     for slot in image.pointer_slots() {
-        mark(slot.target, &mut open);
+        if !in_processed_code(slot.slot) {
+            mark(slot.target, &mut open);
+        }
     }
     let mut forwards: Vec<(FuncId, FuncId, usize)> = Vec::new();
     let mut level = [vec![Use::None; n], vec![Use::None; n], vec![Use::None; n]];
