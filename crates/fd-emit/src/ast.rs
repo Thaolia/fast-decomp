@@ -216,6 +216,10 @@ pub struct Effect {
     pub vcall: Option<crate::facts::VcallFact>,
     /// The class the callee's first parameter points to (from the call's fact).
     pub this_cast: Option<u32>,
+    /// The callee returns a pair (`AbiDesc::second_result_out`): its second result register,
+    /// which the call passes as an output argument, a pointer to the variable that reads it or
+    /// null when nothing does.
+    pub second_out: Option<RegId>,
 }
 
 /// An operand of an [`Effect`].

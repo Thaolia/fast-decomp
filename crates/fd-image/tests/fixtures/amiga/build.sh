@@ -3,7 +3,7 @@
 # (http://sun.hasenbraten.de/vasm/, http://sun.hasenbraten.de/vlink/).
 set -e
 cd "$(dirname "$0")"
-for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall; do
+for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs; do
     vasmm68k_mot -quiet -no-opt -Fhunk -o "$name.o" "$name.s"
 done
 vlink -bamigahunk -o prog prog.o
@@ -28,4 +28,5 @@ vlink -bamigahunk -s -o strfn strfn.o
 vlink -bamigahunk -o index index.o
 vlink -bamigahunk -o libcall libcall.o
 vlink -bamigahunk -s -o libcall-stripped libcall.o
-rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o
+vlink -bamigahunk -o pairs pairs.o
+rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o

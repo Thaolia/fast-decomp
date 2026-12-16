@@ -173,6 +173,10 @@ pub struct ResultShape {
     /// function prints `void` unless a caller reads the register (INTERFACE.md section 3, "The
     /// function's result").
     pub weak: bool,
+    /// The function also returns a value in the ABI's second integer result register
+    /// (`AbiDesc::second_result_out`): the text passes it as an output parameter, and so does
+    /// every call. Only for `reg` the first integer result register.
+    pub pair: bool,
 }
 
 /// What a caller may assume about one function. `Summary::default()` (not `known`) means nothing:

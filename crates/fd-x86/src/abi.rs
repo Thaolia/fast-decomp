@@ -35,6 +35,7 @@ pub static SYSV: AbiDesc = AbiDesc {
     stack_align: 16,
     return_address_bytes: 8,
     signed_index_reaches_saves: false,
+    second_result_out: false,
     link: None,
     entry_values: &[(DF, 0)],
 };
@@ -61,6 +62,7 @@ pub static WIN64: AbiDesc = AbiDesc {
     stack_align: 16,
     return_address_bytes: 8,
     signed_index_reaches_saves: false,
+    second_result_out: false,
     link: None,
     entry_values: &[(DF, 0)],
 };

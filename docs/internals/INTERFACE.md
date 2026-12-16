@@ -575,7 +575,7 @@ store of the caller writes (a callee whose summary reads a slot its callers leav
 calls of import thunks whose jumps hand their callers' stack arguments on.
 
 *Results per call*: the callee's result register(s) whose `calldef` is used (`results`, primary
-first), those used other than by being returned unchanged (`semantic`; `likely_use` when only as
+first; both result registers of a callee that returns a pair, used or not, `ResultShape::pair`), those used other than by being returned unchanged (`semantic`; `likely_use` when only as
 `likely` arguments), and `forwards_result` (`return f(...)`, a tail call). For return demand,
 `result_use` records, for the ABI's first integer and first vector result register whatever the
 callee prints, what the function does with it: `Semantic` (computed with, stored, tested, a
@@ -1233,7 +1233,14 @@ instead of once per block; fixed (output unchanged).
   two words, Zig's error unions in `bun`) prints `rax`; what it computes into `rdx` for the
   result is left out of the text. `check_likely` compares only the first integer and vector
   result registers, so it does not see that (the routine check on `bun` before that choice: 888
-  functions with a chain in `rdx` or `xmm1` at a return).
+  functions with a chain in `rdx` or `xmm1` at a return). On an ABI with `AbiDesc::second_result_out`
+  (AmigaOS: `d0:d1`) the second integer result register is an output parameter instead:
+  `ResultShape::pair`, decided by `decide_pair` after the result marking, makes the function's
+  `ResultFact::regs` `[d0, d1]` (printed `uint32_t f(.., uint32_t *out_d1)`, `*out_d1 = e;` before
+  each `return`), and every call of it lists both registers in `CallArgs::results` whether or not
+  the caller reads `d1`, so the call passes `/*out d1*/ &v` or `NULL` (M68K.md, "Limits"). The
+  evidence is the callee's code alone, not return demand: see there for what it misses.
+  `check_likely` keeps the second register of a pair when it takes the likely result back.
 - A constant in an argument register counts as set for a call only when a call that changes the
   register lies between the constant's definition and the call (`set_again`): the IR keeps one
   instruction per constant, placed at its first use, so a caller's own `xor ecx, ecx` before its

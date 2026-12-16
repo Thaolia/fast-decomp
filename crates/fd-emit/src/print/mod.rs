@@ -95,6 +95,8 @@ pub(crate) struct Printer<'a> {
     bitwise: bool,
     next_number: u32,
     returns: Returns,
+    /// The second result register of a pair: the text takes it as the output parameter `out_<reg>`.
+    pair_out: Option<RegId>,
 }
 
 /// Whether `name` is a C identifier.
@@ -132,10 +134,12 @@ pub(crate) fn print(input: &EmitInput<'_>, ast: &Ast, out: &mut String, scratch:
         bitwise: false,
         next_number: 1,
         returns: Returns::Nothing,
+        pair_out: None,
     };
     printer.compute_reprs();
     printer.collect_labels();
     printer.returns = printer.return_shape();
+    printer.pair_out = printer.pair_out();
     // Parameters take their names before the body numbers the locals.
     printer.stmts(ast.body);
     if ast.unreachable_body.is_some() {
@@ -346,12 +350,34 @@ impl Printer<'_> {
 
     // ---- the head: comment, signature, declarations ----
 
+    /// The name of the output parameter of register `reg`.
+    pub(crate) fn pair_out_name(&mut self, reg: RegId) {
+        self.out.push_str("out_");
+        self.out.push_str(self.input.func.isa().reg_name(reg));
+    }
+
+    /// The second register of a pair result (`AbiDesc::second_result_out`).
+    fn pair_out(&self) -> Option<RegId> {
+        let abi = self.input.abi;
+        match self.facts.result?.regs {
+            [first, second]
+                if abi.second_result_out
+                    && abi.int_results.first() == Some(first)
+                    && abi.int_results.get(1) == Some(second) =>
+            {
+                Some(*second)
+            }
+            _ => None,
+        }
+    }
+
     fn return_shape(&self) -> Returns {
         let ast = self.ast;
         if let Some(result) = self.facts.result {
             return match result.regs {
                 [] => Returns::Nothing,
                 [reg] => Returns::Reg(*reg),
+                [reg, _] if self.pair_out().is_some() => Returns::Reg(*reg),
                 _ => Returns::Several,
             };
         }
@@ -596,6 +622,14 @@ impl Printer<'_> {
                     }
                 }
             }
+        }
+        if let Some(reg) = self.pair_out {
+            if core::mem::replace(&mut any, true) {
+                self.out.push_str(", ");
+            }
+            self.out.push_str(unsigned_type(isa.reg_ty(reg).map_or(32, |ty| ty.bits())));
+            self.out.push_str(" *");
+            self.pair_out_name(reg);
         }
         // Further arguments after the fixed ones. With none fixed, C (before C23) has no
         // prototype for it: the unprototyped `f()` says the same.
@@ -1383,6 +1417,20 @@ impl Printer<'_> {
             EffectKind::Return => match self.returns {
                 Returns::Nothing => self.out.push_str("return;"),
                 Returns::Reg(reg) => {
+                    if let Some(second) = self.pair_out {
+                        self.out.push('*');
+                        self.pair_out_name(second);
+                        self.out.push_str(" = ");
+                        match args.iter().find(|arg| arg.reg == second) {
+                            Some(arg) => self.expr(arg.value, Want::Int, Ctx::NONE),
+                            None => {
+                                self.out.push_str("__clobbered_");
+                                self.out.push_str(isa.reg_name(second));
+                            }
+                        }
+                        self.out.push_str(";\n");
+                        self.begin();
+                    }
                     // The register's value, shown or not: the function returns one.
                     match args.iter().find(|arg| arg.reg == reg) {
                         Some(arg) => {

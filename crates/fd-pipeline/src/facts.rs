@@ -292,6 +292,11 @@ impl FactBuffers {
             }
             (ResultKind::Value, Some(reg)) => {
                 self.result.push(reg);
+                // The second register of a pair (`AbiDesc::second_result_out`), an output
+                // parameter of the text.
+                if shape.pair {
+                    self.result.extend(abi.int_results.get(1));
+                }
                 let reg_bits = func.isa().reg(reg).map_or(64, |d| u32::from(d.bits));
                 let ty = if reg_is_vector(func.isa(), reg) {
                     let class = if shape.bits == 32 || shape.bits == 64 {
@@ -300,7 +305,8 @@ impl FactBuffers {
                         ValueClass::Int
                     };
                     type_hint(class, shape.bits)
-                } else if matches!(shape.bits, 8 | 16 | 32) && u32::from(shape.bits) < reg_bits {
+                } else if matches!(shape.bits, 8 | 16 | 32) && u32::from(shape.bits) < reg_bits && !shape.pair
+                {
                     // An integer narrower than the register: its own width; without sign
                     // evidence, signed like C's `int`.
                     let signed = matches!(types.result.kind, Kind::Int | Kind::Unknown)
