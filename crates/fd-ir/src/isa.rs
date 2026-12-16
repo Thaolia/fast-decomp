@@ -273,6 +273,14 @@ impl AbiDesc {
         (self.isa.ptr_bits / 8) as i64
     }
 
+    /// Whether a push may be narrower than a slot: the stack pointer is aligned to less than a
+    /// slot (m68k: 2 bytes against 4), so `move.w d0,-(sp)` takes two bytes and the arguments
+    /// after it are not on the slot grid `stack_slot` counts. (Where the alignment is at least a
+    /// slot, a narrower argument is widened to its slot and positions are a multiple of it.)
+    pub const fn narrow_pushes(&self) -> bool {
+        (self.stack_align as i64) < self.stack_slot()
+    }
+
     /// The result registers, integer and vector: what a call to an unknown callee writes.
     pub const fn call_results(&self) -> RegSet {
         RegSet::from_regs(self.int_results).union(RegSet::from_regs(self.vec_results))

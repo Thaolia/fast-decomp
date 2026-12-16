@@ -333,6 +333,36 @@ fn the_wide_fixture_verifies() {
     assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
 }
 
+/// A word pushed on the stack is two bytes, not a slot of four: the argument after it is two bytes
+/// late (`word.s`). The analysis counts slots of four bytes, so it cannot place that argument; the
+/// callee's stack parameters and the call that pushes the word say they are guessed, and the
+/// header says why, instead of printing the positions as proven.
+#[test]
+fn a_pushed_word_makes_the_stack_arguments_likely() {
+    let session = open("word");
+    let callee = text(&session, "_callee");
+    assert!(callee.contains("diagnostics:") && callee.contains("not slots of 4 bytes"), "{callee}");
+    assert!(callee.contains("[parameters likely"), "{callee}");
+    assert!(callee.contains("; parameter a1, a2, a3 (heuristic)"), "{callee}");
+    let caller = text(&session, "_caller");
+    assert!(body(&caller).contains("_callee(") && body(&caller).contains(") /* likely */;"), "{caller}");
+    // A callee that reads only the word at the start of its slot is not told from one that reads
+    // the high half of a long: its own list stays proven. The caller that pushes the word says so.
+    let wordonly = text(&session, "_wordonly");
+    assert!(wordonly.contains("[parameters proven"), "{wordonly}");
+    let callword = text(&session, "_callword");
+    assert!(
+        body(&callword).contains("_wordonly(") && body(&callword).contains(") /* likely */;"),
+        "{callword}"
+    );
+    // A byte in the middle of a long is a field of it (`(x >> 16) & 255`), not a pushed byte.
+    let midbyte = text(&session, "_midbyte");
+    assert!(midbyte.contains("[parameters proven") && !midbyte.contains("diagnostics:"), "{midbyte}");
+    // The slots of every other fixture stay proven.
+    let calc = text(&open("calc"), "_max");
+    assert!(calc.contains("[parameters proven"), "{calc}");
+}
+
 /// A string in the code hunk whose address the code loads is not a function: its bytes decode as
 /// instructions whose branches land on odd addresses (`strcode.s`).
 #[test]

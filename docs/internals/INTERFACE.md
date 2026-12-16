@@ -269,6 +269,7 @@ position, then stack):
 | with a stack parameter: every register position before it (Win64: the four positions; System V: the integer registers), unused where not read (without them the declaration numbered the first stack parameter as a register one: 2,551 functions of Godot, 388 of OpenTTD, 5 of SQLite's PE build) | proven |
 | width: an integer parameter used only through `trunc`/low `extract` is that wide; a vector one used as 32 or 64 bits is `float`/`double` | from the uses |
 | own prototype (global symbol named like a library function) | replaces the list (names, types) when consistent with the body; `likely` |
+| stack parameters of a function whose stack arguments are off the slot grid (`FrameInfo::unslotted_inputs`: a word was pushed, `AbiDesc::narrow_pushes` ABIs only, STACK.md section 6) | likely, and so are the calls of it (`ParamShape::stack_likely`) |
 | a register every direct caller sets for the function although the function only passes it on (`InterfaceContext::extra_params`, return demand's second pass; below) | likely |
 | Win64: a register whose entry value the function hands on, never touched, in a call of unknown code that prepares a stack argument (the fifth argument proves the four register positions; "Stack arguments prove the register positions", below) | likely |
 | an incoming stack slot the function neither writes nor reads that a tail call at the entry stack pointer hands on to a callee that reads it (`PresentScratch::handed_stack`; unused), and the register positions and unused slots below it | proven |
