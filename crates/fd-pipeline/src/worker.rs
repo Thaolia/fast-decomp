@@ -91,6 +91,9 @@ pub(crate) struct Demand {
     /// Argument slots every direct caller sets although the function only passes them on
     /// (`InterfaceContext::extra_params`).
     pub extra_params: u16,
+    /// Whether the function returns a pair, decided from its callers' reads of the second result
+    /// register (`InterfaceContext::pair`); `None` for a function that was no candidate.
+    pub pair: Option<bool>,
     /// Another implementation of the function's virtual slot is proven `void` and no caller
     /// reads its result: a value it leaves is no result, whatever the compiler keeps.
     pub slot_void: bool,
@@ -126,7 +129,7 @@ pub struct FuncOutput<'w> {
     /// (`CallArgs::extra_passed`, `extra_constant`, `extra_prepared`, `extra_set_again`, `extra_forwards` in two
     /// halves); empty when the analysis did not
     /// run.
-    pub uses: &'w [(Va, [Use; 2], [u16; 6])],
+    pub uses: &'w [(Va, [Use; 3], [u16; 6])],
     /// Per direct call of a callee the analysis had no summary of (a member of the function's
     /// own call-graph component): the target, the argument slots of the guessed list, the slots
     /// that hold the function's own entry value of that register, and whether the text shows
@@ -141,6 +144,8 @@ pub struct FuncOutput<'w> {
     pub addresses: &'w [u64],
     /// The function's result is a `likely` value that return demand may change.
     pub demand_sensitive: Option<u8>,
+    /// How the function could be a pair (`Interface::pair_candidates`).
+    pub pair_candidates: &'w fd_analysis::interface::PairCandidates,
     /// The type stage's facts (TYPES.md), for the whole-program merge; `None` when the analysis
     /// did not run.
     pub types: Option<&'w fd_analysis::types::Types>,
@@ -220,7 +225,7 @@ pub struct Worker {
     /// The frame ranges only the function's own accesses reach (`Facts::private_frame`).
     private_frame: Vec<(i64, u32)>,
     decl: crate::typedecl::DeclScratch,
-    uses: Vec<(Va, [Use; 2], [u16; 6])>,
+    uses: Vec<(Va, [Use; 3], [u16; 6])>,
     guesses: Vec<Guess>,
     vcall_uses: Vec<(u64, [Use; 2])>,
     demand_sensitive: Option<u8>,
@@ -498,6 +503,7 @@ impl Worker {
             vcall_uses: if ok { &self.vcall_uses } else { &[] },
             addresses: if ok { &self.facts.interface.addresses } else { &[] },
             demand_sensitive: self.demand_sensitive.filter(|_| ok),
+            pair_candidates: &self.facts.interface.pair_candidates,
             types: (ok && self.analyzed).then_some(&self.facts.types),
             data_uses: if ok { &self.data_uses } else { &[] },
             vcalls: if ok { &self.vcall_sites } else { &[] },
@@ -972,6 +978,7 @@ impl Worker {
                 written: Some(self.written),
                 verify: verify.is_some(),
                 result_demand: demand.result,
+                pair: demand.pair,
                 weak_unread_void: session.keeps_unread_results() && !demand.slot_void,
                 extra_params: demand.extra_params,
                 virtual_args: &virtual_args,
@@ -1367,7 +1374,8 @@ impl Worker {
             let mut args = 1u16;
             if let Some(call) = interface.calls.iter().find(|c| c.call == v.call) {
                 if v.class.is_some() && !call.tail {
-                    self.vcall_uses.push((self.func.inst_va(v.call).0, call.result_use));
+                    let [int, vec, _] = call.result_use;
+                    self.vcall_uses.push((self.func.inst_va(v.call).0, [int, vec]));
                 } else if v.class.is_some() {
                     // A jump: what the callee returns is what the function returns.
                     self.vcall_uses.push((self.func.inst_va(v.call).0, [Use::Forwarded; 2]));

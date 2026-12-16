@@ -535,6 +535,7 @@ impl Session {
                     output.addresses,
                     output.demand_sensitive,
                     kinds,
+                    output.pair_candidates,
                 );
                 let _ = cell.set(record);
             }
@@ -626,7 +627,7 @@ impl Session {
                             && all[f].is_some_and(|rec| rec.sensitive != Some(demand::UNUSED_VOIDS))
                     })
             };
-            let (demands, complete, slot_void) = {
+            let (demands, second_demands, complete, slot_void) = {
                 let families = crate::vcalls::slot_families(self, &all);
                 let proven_void = |f: usize| {
                     summaries[f].get().is_some_and(|s| {
@@ -646,6 +647,14 @@ impl Session {
                 )
             };
             let kinds = demand::kinds(n, &all);
+            // The functions that return a pair on their callers' evidence (and the callers of
+            // those, whose calls pass the output pointer now).
+            let seen_by_callers = |f: FuncId| {
+                let function = self.program().function(f);
+                function.thunk_import().is_none() && !self.imports.is_helper(f)
+            };
+            let pair_decisions =
+                demand::pairs(self.abi(), &summaries, &all, &second_demands, &demands, &seen_by_callers);
             // The two rules feed each other (a slot a function gains inside its component is
             // one its callers outside may pass their own parameter into): to a fixpoint.
             let mut extra_params = vec![0u16; n];
@@ -663,25 +672,28 @@ impl Session {
                 demand::presented_reruns(self.abi(), &schedule, &summaries, &all, &extra_params);
             // The callers of a function that gained passed-on parameters print them: their
             // second texts see its summary with those parameters, and each is processed again.
+            let gained = |f: usize| extra_params[f] != 0 || pair_decisions[f] == Some(true);
             gained_summaries = (0..n)
-                .filter(|&f| extra_params[f] != 0)
+                .filter(|&f| gained(f))
                 .filter_map(|f| {
                     let mut summary = *summaries[f].get()?;
-                    let gained = extra_params[f];
-                    summary.params.present |= gained;
-                    summary.params.likely |= gained;
-                    summary.params.extra &= !gained;
+                    let extra = extra_params[f];
+                    summary.params.present |= extra;
+                    summary.params.likely |= extra;
+                    summary.params.extra &= !extra;
+                    summary.result.pair |= pair_decisions[f] == Some(true);
                     Some((FuncId::from_u32(f as u32), summary))
                 })
                 .collect();
             let mut calls_gained = vec![false; n];
-            if !gained_summaries.is_empty() {
+            if !gained_summaries.is_empty() || self.abi().second_result_out {
                 for (f, record) in all.iter().enumerate() {
                     let Some(record) = record else { continue };
-                    calls_gained[f] = record
-                        .uses
-                        .iter()
-                        .any(|&(callee, _)| extra_params.get(callee.index()).is_some_and(|&e| e != 0));
+                    calls_gained[f] = record.uses.iter().any(|&(callee, _)| {
+                        gained(callee.index())
+                            || (self.abi().second_result_out
+                                && summaries[callee.index()].get().is_some_and(|s| s.result.pair))
+                    });
                 }
             }
             // Per function, its demand and whether it has virtual calls' arguments (`None`: not
@@ -712,14 +724,19 @@ impl Session {
                 let summary = summaries[f].get().filter(|_| all[f].is_some())?;
                 let kinds = demand::new_kinds(self.abi(), summary, kinds[f]);
                 let extra_params = extra_params[f];
+                let pair = pair_decisions[f];
                 let others = result.is_some()
                     || kinds != Default::default()
                     || extra_params != 0
+                    || pair.is_some()
                     || calls_gained[f]
                     || !virtual_args[f].is_empty();
                 let others = others || presented_reruns[f];
                 let slot_void = slot_void[f] && result.is_some_and(|d| d.int == ResultDemand::Unused);
-                Some((Demand { result: result.unwrap_or_default(), kinds, extra_params, slot_void }, others))
+                Some((
+                    Demand { result: result.unwrap_or_default(), kinds, extra_params, pair, slot_void },
+                    others,
+                ))
             };
             let known: Vec<(FuncId, Demand)> = (0..n)
                 .filter_map(|f| match demand_of(f) {

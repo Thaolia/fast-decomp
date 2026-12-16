@@ -273,10 +273,171 @@ fn a_pair_is_printed_the_same_way_on_both_sides_of_a_call() {
     assert_eq!(pick.matches("*out_d1 = ").count(), 2, "{pick}");
 }
 
+/// A whole-program run of `name`: return demand is computed, and texts are the final ones.
+fn whole_program(name: &str) -> (Session, MemorySink) {
+    let session = open(name);
+    let mut sink = MemorySink::default();
+    session.run(&RunOptions::default(), &mut sink).expect("run");
+    (session, sink)
+}
+
+fn final_text(session: &Session, sink: &MemorySink, name: &str) -> String {
+    sink.text(id(session, name)).unwrap_or_else(|| panic!("{name}: no text")).to_string()
+}
+
+/// A caller that uses the second register after the call is the evidence that its callee
+/// returns a pair, even when the callee's own code shows no value made for the caller (here `d1`
+/// is the value `d0` is computed from): the callee takes the output pointer, every caller passes
+/// one, a caller that ignores the half passes `NULL` (`pairs2.s`).
+#[test]
+fn a_caller_that_reads_the_second_register_makes_its_callee_a_pair() {
+    let (session, sink) = whole_program("pairs2");
+    let wide = final_text(&session, &sink, "_wide");
+    assert!(wide.contains("uint32_t _wide(uint32_t a1, uint32_t *out_d1)"), "{wide}");
+    assert!(wide.contains("*out_d1 = v1;") && wide.contains("return v1 << 1;"), "{wide}");
+    assert!(wide.contains("signature: i32@d0:d1 _wide("), "{wide}");
+    let sumw = final_text(&session, &sink, "_sumw");
+    assert!(sumw.contains("_wide(a1, /*out d1*/ &v2)"), "{sumw}");
+    assert!(sumw.contains("return v1 + v2;"), "{sumw}");
+    let incw = final_text(&session, &sink, "_incw");
+    assert!(incw.contains("_wide(a1, /*out d1*/ NULL) + 1"), "{incw}");
+}
+
+/// A read the call itself may make (an indirect call reads every register) is no evidence, and a
+/// function that returns with `d1` as it came in on some path does not define it (`pairs2.s`).
+#[test]
+fn a_likely_read_and_an_untouched_path_make_no_pair() {
+    let (session, sink) = whole_program("pairs2");
+    for name in ["_wide2", "_maybe"] {
+        let text = final_text(&session, &sink, name);
+        assert!(!text.contains("out_d1"), "{name}: {text}");
+    }
+    let lik = final_text(&session, &sink, "_lik");
+    assert!(!lik.contains("/*out"), "{lik}");
+}
+
+/// A chain of tail calls ends in a function whose only evidence is a reader of the chain's first
+/// link: each link takes the pointer and hands it on (`pairs2.s`).
+#[test]
+fn a_tail_call_chain_carries_the_second_register() {
+    let (session, sink) = whole_program("pairs2");
+    for (name, callee) in [("_tc1", "_wide3"), ("_tc2", "_tc1")] {
+        let text = final_text(&session, &sink, name);
+        assert!(text.contains(&format!("uint32_t {name}(uint32_t a1, uint32_t *out_d1)")), "{text}");
+        assert!(text.contains(&format!("return {callee}(a1 + 1, /*out d1*/ out_d1);")), "{text}");
+    }
+    let wide3 = final_text(&session, &sink, "_wide3");
+    assert!(wide3.contains("uint32_t *out_d1)") && wide3.contains("*out_d1 = v1;"), "{wide3}");
+    let tcuse = final_text(&session, &sink, "_tcuse");
+    assert!(tcuse.contains("_tc2(a1, /*out d1*/ &v2)") && tcuse.contains("return v1 + v2;"), "{tcuse}");
+}
+
+/// A pair that calls itself and uses both halves of the call (`d0 = fib(n)`, `d1 = fib(n - 1)`)
+/// is a pair like any other: the recursive call passes the pointer of its own variable
+/// (`pairs2.s`).
+#[test]
+fn a_recursive_pair_uses_both_halves_of_its_call() {
+    let (session, sink) = whole_program("pairs2");
+    let fibp = final_text(&session, &sink, "_fibp");
+    assert!(fibp.contains("uint32_t _fibp(uint32_t a1, uint32_t *out_d1)"), "{fibp}");
+    assert!(fibp.contains("_fibp(v1 - 1, /*out d1*/ &v3)"), "{fibp}");
+    assert_eq!(fibp.matches("*out_d1 = ").count(), 2, "{fibp}");
+    let fibsum = final_text(&session, &sink, "_fibsum");
+    assert!(fibsum.contains("_fibp(a1, /*out d1*/ &v2)"), "{fibsum}");
+}
+
+/// A call through a pointer hands on what the call left in both registers: a function that only
+/// returns it and whose callers read the second one is a pair; the pointer is passed on
+/// (`pairs2.s`).
+#[test]
+fn an_unknown_call_returned_as_it_is_hands_on_both_registers() {
+    let (session, sink) = whole_program("pairs2");
+    let viaptr = final_text(&session, &sink, "_viaptr");
+    assert!(viaptr.contains("uint32_t *out_d1)"), "{viaptr}");
+    assert!(viaptr.contains("/*out d1*/ &v3") && viaptr.contains("*out_d1 = v3;"), "{viaptr}");
+    let useptr = final_text(&session, &sink, "_useptr");
+    assert!(useptr.contains("_viaptr(a1, _wide, /*out d1*/ &v2)"), "{useptr}");
+}
+
+/// A call through a register that holds the callee's address is lifted with the ABI's defaults,
+/// the text calls the callee by name: it passes the output argument of a pair all the same
+/// (`pairs2.s`).
+#[test]
+fn a_call_through_a_register_passes_the_output_of_a_pair() {
+    let (session, sink) = whole_program("pairs2");
+    let cptr = final_text(&session, &sink, "_cptr");
+    assert!(cptr.contains("_wide(/*out d1*/ &v2)") && cptr.contains("return v1 + v2;"), "{cptr}");
+    let cptr2 = final_text(&session, &sink, "_cptr2");
+    assert!(cptr2.contains("_wide(/*out d1*/ NULL)"), "{cptr2}");
+}
+
+/// The top-level arguments of the call whose opening parenthesis is at `open`.
+fn call_arguments(text: &str, open: usize) -> Vec<&str> {
+    let (mut depth, mut start, mut args) = (0, open + 1, Vec::new());
+    for (i, c) in text[open..].char_indices().map(|(i, c)| (open + i, c)) {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    args.push(text[start..i].trim());
+                    return args;
+                }
+            }
+            ',' if depth == 1 => {
+                args.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    panic!("a call without its closing parenthesis");
+}
+
+/// The two sides of every call agree: a call of a function that takes `out_d1` passes the
+/// argument (`&v`, `NULL` or `out_d1`), a call of any other function does not pass `NULL` or
+/// `out_d1`.
+fn assert_calls_agree(name: &str) {
+    let (_, sink) = whole_program(name);
+    let texts: Vec<&str> = sink.texts().map(|(_, t)| body(t)).collect();
+    let signature = |text: &str| {
+        let head = text.lines().find(|l| l.contains('(') && !l.starts_with("//")).expect("a signature");
+        (head[..head.find('(').unwrap()].rsplit(' ').next().unwrap().to_string(), head.contains("*out_d1"))
+    };
+    let functions: Vec<(String, bool)> = texts.iter().map(|t| signature(t)).collect();
+    for text in &texts {
+        for (open, _) in text.match_indices('(') {
+            let callee = text[..open].rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap();
+            let line = &text[text[..open].rfind('\n').map_or(0, |i| i + 1)..];
+            if line.starts_with("uint32_t ") || line.starts_with("void ") {
+                continue;
+            }
+            let Some(&(_, pair)) = functions.iter().find(|f| f.0 == callee) else { continue };
+            let args = call_arguments(text, open);
+            let out = args.iter().find(|a| a.starts_with("/*out d1*/"));
+            if pair {
+                assert!(out.is_some(), "{name}: a call of the pair {callee} without it: {args:?}");
+            } else {
+                assert!(
+                    out.is_none_or(|a| a["/*out d1*/".len()..].trim_start().starts_with('&')),
+                    "{name}: a call of {callee}, no pair, passes {out:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_two_sides_of_a_call_agree_on_the_pair_fixtures() {
+    for name in ["pair", "pairs", "pairs2"] {
+        assert_calls_agree(name);
+    }
+}
+
 /// The text of every pair routine passes the equivalence check, the second register included.
 #[test]
 fn the_pair_fixtures_verify() {
-    for name in ["pair", "pairs"] {
+    for name in ["pair", "pairs", "pairs2"] {
         let session = open(name);
         let verify = RunOptions {
             func: FuncOptions {

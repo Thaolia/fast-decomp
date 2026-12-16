@@ -1949,7 +1949,7 @@ fn result_use_per_register() {
         &callees,
         None,
     );
-    assert_eq!(run.call(0).result_use, [ResultUse::None, ResultUse::Semantic]);
+    assert_eq!(run.call(0).result_use, [ResultUse::None, ResultUse::Semantic, ResultUse::None]);
 }
 
 /// `clamp_sum<double>`: `rax` and `xmm0` are both written at every exit; `xmm0` holds the

@@ -421,6 +421,15 @@ class flow runs after return demand, so the sites it alone types do not count. N
 state of its own in a resident session: both end in the per-function `Demand`
 (`extra_params`, `result`, `slot_void`).
 
+**Pairs by demand** (`demand::pairs`, M68K.md "Limits and next steps"). Where the ABI has a second
+result register (`AbiDesc::second_result_out`) each function's first run records, beside the
+demand, how it could be a pair (`DemandRecord::pair`: the callees that must be pairs for its own
+code to make it one, and for a caller's read of `d1` to). After the demands, a greatest fixpoint
+over those records decides which candidates are pairs (a recursion, a chain of tail calls). The
+pairs get a summary override with `result.pair`, run again with the decision in `Demand::pair`
+(`InterfaceContext::pair`), and every function that calls a pair runs again too: its calls pass
+the output argument.
+
 **Return demand** (`demand.rs`, INTERFACE.md section 5). In a run over every function
 (`select: None`, unless `RunOptions::no_demand`), each function records, per direct call and tail
 call, what it does with each of the callee's possible result registers, `rax` and `xmm0`

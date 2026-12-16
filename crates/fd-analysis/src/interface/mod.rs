@@ -424,6 +424,15 @@ pub trait CalleeFacts {
         let _ = (site, target);
         None
     }
+
+    /// Presentation only: whether the function at `target` returns a pair, for a call the facts
+    /// answer [`Callee::Unknown`] for although its target is known (made through a register
+    /// that holds the function's address; the text calls it by name). Such a call was lifted
+    /// with the ABI's defaults and stays so, but it passes the output argument of a pair.
+    fn pair_at(&self, target: Va) -> bool {
+        let _ = target;
+        false
+    }
 }
 
 /// String literals of the image.
@@ -456,6 +465,12 @@ pub struct InterfaceContext<'a> {
     /// What the callers do with the result registers (a second pass over the program supplies
     /// it).
     pub result_demand: ResultDemands,
+    /// Return demand decided whether the function returns a pair (`pair_candidates`), after the
+    /// first pass. `Some(true)`: it does, on the rules the first pass found it a candidate by
+    /// (the callers' read of the second register is the evidence of the demanded one);
+    /// `Some(false)`: it does not, whatever the summaries of its callees now say. `None`: the
+    /// function's own code decides.
+    pub pair: Option<bool>,
     /// The program's compiler keeps a result no caller reads (MSVC without link-time code
     /// generation cannot change a function's interface; gcc and clang drop the computation of
     /// a local function's unused result). Set by the pipeline by the program's compiler family
@@ -574,7 +589,10 @@ pub struct CallArgs {
     /// first integer and first vector result register, in that order), whatever the callee's
     /// printed result is: return demand reads these, so that a caller that reads `xmm0` after
     /// a call is a use of the callee's `double` even when the callee prints `rax`.
-    pub result_use: [ResultUse; 2],
+    ///
+    /// The third is the ABI's second integer result register (`AbiDesc::second_result_out`), the
+    /// other half of a pair; `None` where there is no such register.
+    pub result_use: [ResultUse; 3],
     /// Argument slots the callee reads beyond its printed parameters (its list is "at least
     /// these") that this call sets for it: a value defined only for this call (a constant, or a
     /// value whose only use is this snapshot). Printed as `likely` arguments; return demand's
@@ -718,6 +736,32 @@ pub struct Interface {
     /// a call target or a memory address: sorted, distinct. The pipeline takes those that are
     /// function entries as address-taken functions (their callers are not all known).
     pub addresses: Vec<u64>,
+    /// How the function could be a pair once return demand has spoken ([`PairCandidates`]).
+    pub pair_candidates: PairCandidates,
+}
+
+/// A function that is no pair yet but would be one, on a rule, when the callees listed were
+/// pairs; the pipeline settles the lists of all functions together after the first pass (a chain
+/// of tail calls, a recursion), then runs the function again with its decision
+/// (`InterfaceContext::pair`).
+#[derive(Clone, Debug, Default)]
+pub struct PairCandidates {
+    /// The function's own code makes it a pair when `own_needs` are pairs (`decide_pair`).
+    pub own: bool,
+    pub own_needs: Vec<Va>,
+    /// The function's own code and a caller that reads the second register make it a pair when
+    /// `demanded_needs` are (no callee: the callers' read is all it lacks).
+    pub demanded: bool,
+    pub demanded_needs: Vec<Va>,
+}
+
+impl PairCandidates {
+    pub fn clear(&mut self) {
+        self.own = false;
+        self.own_needs.clear();
+        self.demanded = false;
+        self.demanded_needs.clear();
+    }
 }
 
 impl Interface {
@@ -734,6 +778,7 @@ impl Interface {
         self.notes.clear();
         self.check = None;
         self.addresses.clear();
+        self.pair_candidates.clear();
     }
 
     /// The arguments the text shows of `call` (`CallArgs::shown`).
