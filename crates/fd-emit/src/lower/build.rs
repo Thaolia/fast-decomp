@@ -578,6 +578,9 @@ impl Lower<'_, '_> {
             va: func.inst_va(inst),
             vcall: fact.and_then(|fact| fact.vcall),
             this_cast: fact.and_then(|fact| fact.this_cast),
+            second_out: fact
+                .and_then(|fact| fact.results.get(1).copied())
+                .filter(|reg| self.abi.second_result_out && self.abi.int_results.get(1) == Some(reg)),
         })
     }
 

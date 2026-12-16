@@ -587,11 +587,22 @@ fn with_proven<R>(
         .collect();
     // A likely result (`void`, a register, a width): the ABI's first integer and first vector
     // result registers returned whole (the choice the analysis makes; a second result register,
-    // `rdx` of a pair, is a limit of the result model: INTERFACE.md section 8).
+    // `rdx` of a pair, is a limit of the result model: INTERFACE.md section 8, except where the
+    // ABI passes it as an output, below).
     let mut first = [fd_ir::RegId(0); 2];
     let mut n = 0;
     for &reg in [input.abi.int_results.first(), input.abi.vec_results.first()].into_iter().flatten() {
         first[n] = reg;
+        n += 1;
+    }
+    // The second register of a pair stays: callers pass it as an output (`AbiDesc::second_result_out`),
+    // so taking it back would leave the text and its calls disagreeing.
+    if let (Some(r), true, Some(&second)) =
+        (facts.result, input.abi.second_result_out, input.abi.int_results.get(1))
+        && r.regs.last() == Some(&second)
+        && n < first.len()
+    {
+        first[n] = second;
         n += 1;
     }
     let result = match facts.result {

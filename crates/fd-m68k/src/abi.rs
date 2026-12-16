@@ -27,6 +27,7 @@ pub static AMIGAOS: AbiDesc = AbiDesc {
     stack_align: 2,
     return_address_bytes: 4,
     signed_index_reaches_saves: true,
+    second_result_out: true,
     link: None,
     entry_values: &[],
 };

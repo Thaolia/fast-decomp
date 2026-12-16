@@ -250,6 +250,11 @@ pub struct AbiDesc {
     /// escapes (a signed index that is out of its array by design is not the compiler's code, but
     /// the states a check starts from are).
     pub signed_index_reaches_saves: bool,
+    /// A function that returns a value in the second integer result register beside the first
+    /// (`long long` in `d0:d1`) is presented with that register as an output parameter
+    /// (`uint32_t *out_d1`) of the function and of every call of it, the pointer passed after the
+    /// other arguments. Off, the second register stays a limit of the result model (x86-64: `rdx`).
+    pub second_result_out: bool,
     /// The register that holds the return address at function entry (AArch64 `x30`), if any.
     pub link: Option<RegId>,
     /// Registers the convention gives a fixed value at function entry and at every call: a
@@ -366,6 +371,7 @@ pub mod test_isa {
         stack_align: 16,
         return_address_bytes: 8,
         signed_index_reaches_saves: false,
+        second_result_out: false,
         link: None,
         entry_values: &[],
     };

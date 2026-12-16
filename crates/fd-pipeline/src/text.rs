@@ -833,6 +833,10 @@ pub(crate) fn write_interface(
             out.push_str(ty(class, result.bits));
             out.push('@');
             out.push_str(reg_name(reg));
+            if let (true, Some(&second)) = (result.pair, session.abi().int_results.get(1)) {
+                out.push(':');
+                out.push_str(reg_name(second));
+            }
         }
         _ => out.push('?'),
     }

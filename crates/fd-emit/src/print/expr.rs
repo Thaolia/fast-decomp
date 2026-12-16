@@ -1974,6 +1974,21 @@ impl Printer<'_> {
         if !with_outs {
             return;
         }
+        // The output argument of a callee that returns a pair, in the position its parameter has.
+        if let Some(second) = effect.second_out
+            && !ast.effect_outs(effect).iter().any(|out| out.reg == second && out.var.is_some())
+        {
+            if !core::mem::take(&mut first) {
+                self.out.push_str(", ");
+            }
+            write_reg_comment(self.out, "out ", isa.reg_name(second));
+            // A tail call hands on its callee's second result when the function has one.
+            if effect.kind == crate::EffectKind::TailCall && self.pair_out == Some(second) {
+                self.pair_out_name(second);
+            } else {
+                self.out.push_str("NULL");
+            }
+        }
         for (index, out) in ast.effect_outs(effect).iter().enumerate() {
             if effect.primary == Some(index as u32) || out.var.is_none() {
                 continue;

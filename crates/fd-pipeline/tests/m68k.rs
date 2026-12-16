@@ -231,6 +231,64 @@ fn the_second_result_register_is_a_result() {
     assert!(join.contains("_split(a1, /*out d1*/ &v2)"), "{join}");
     assert!(join.contains("return v1 + v2;"), "{join}");
     assert!(!join.contains("__clobbered"), "{join}");
+    assert!(join.contains("uint32_t _join(uint32_t a1)"), "{join}");
+}
+
+/// The callee of that call names the same output: its signature takes the pointer the caller
+/// passes, and each return assigns it before returning the first register (`pair.s`).
+#[test]
+fn the_second_result_register_is_an_output_parameter_of_the_callee() {
+    let session = open("pair");
+    let split = text(&session, "_split");
+    assert!(split.contains("uint32_t _split(uint32_t a1, uint32_t *out_d1)"), "{split}");
+    assert!(split.contains("*out_d1 = v1 & 0xffff;"), "{split}");
+    assert!(split.contains("signature: i32@d0:d1 _split("), "{split}");
+    assert!(!split.contains("__regs"), "{split}");
+}
+
+/// A computed pair, a caller that reads only the first register, a leftover constant in `d1`,
+/// calls that hand a pair on and a routine that returns the pair on two paths (`pairs.s`).
+#[test]
+fn a_pair_is_printed_the_same_way_on_both_sides_of_a_call() {
+    let session = open("pairs");
+    let mk = text(&session, "_mk");
+    assert!(mk.contains("uint32_t _mk(uint32_t a1, uint32_t a2, uint32_t *out_d1)"), "{mk}");
+    assert!(mk.contains("*out_d1 = v2 - v1;") && mk.contains("return v1 + v2;"), "{mk}");
+    // The caller reads d0 only: the call still passes the slot, with no variable behind it.
+    let sum = text(&session, "_sum");
+    assert!(sum.contains("uint32_t _sum(uint32_t a1, uint32_t a2)"), "{sum}");
+    assert!(sum.contains("return _mk(a1, a2, /*out d1*/ NULL) + 1;"), "{sum}");
+    // A constant left in d1 is no second result.
+    let zero1 = text(&session, "_zero1");
+    assert!(zero1.contains("uint32_t _zero1(uint32_t a1)") && !zero1.contains("out_d1"), "{zero1}");
+    // A call whose results the function returns unchanged, and a tail call, hand the pair on.
+    let wrap = text(&session, "_wrap");
+    assert!(wrap.contains("uint32_t _wrap(uint32_t a1, uint32_t a2, uint32_t *out_d1)"), "{wrap}");
+    assert!(wrap.contains("_mk(a1, a2, /*out d1*/ &v2);") && wrap.contains("*out_d1 = v2;"), "{wrap}");
+    let fwd = text(&session, "_fwd");
+    assert!(fwd.contains("uint32_t _fwd(uint32_t a1, uint32_t a2, uint32_t *out_d1)"), "{fwd}");
+    assert!(fwd.contains("return _mk(a1, a2, /*out d1*/ out_d1);"), "{fwd}");
+    let pick = text(&session, "_pick");
+    assert!(pick.contains("uint32_t *out_d1)"), "{pick}");
+    assert_eq!(pick.matches("*out_d1 = ").count(), 2, "{pick}");
+}
+
+/// The text of every pair routine passes the equivalence check, the second register included.
+#[test]
+fn the_pair_fixtures_verify() {
+    for name in ["pair", "pairs"] {
+        let session = open(name);
+        let verify = RunOptions {
+            func: FuncOptions {
+                verify: Some(VerifyOptions { equiv_runs: 200, ..VerifyOptions::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut sink = MemorySink::default();
+        let stats = session.run(&verify, &mut sink).expect("run");
+        assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0), "{name}");
+    }
 }
 
 /// A string in the code hunk whose address the code loads is not a function: its bytes decode as
