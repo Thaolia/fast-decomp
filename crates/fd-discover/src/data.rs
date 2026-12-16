@@ -41,11 +41,15 @@ pub(crate) enum Kind {
     /// not-taken successor, the block's end, belongs to another function. `Unknown` in the
     /// graph (no block end says it), but both targets are exits for the boundary rules.
     CondOut,
+    /// An exception return (`rte`): the function ends there and nothing follows it. In a system's
+    /// own code (a Kickstart ROM) that is what a handler or the dispatcher does; `Unknown` in the
+    /// graph, as a block end that is not followed, but no sign against the code being code.
+    ExceptionReturn,
 }
 
 impl Kind {
     fn from_u8(raw: u8) -> Kind {
-        const ALL: [Kind; 16] = [
+        const ALL: [Kind; 17] = [
             Kind::Fallthrough,
             Kind::Jump,
             Kind::CondJump,
@@ -62,6 +66,7 @@ impl Kind {
             Kind::Invalid,
             Kind::Unknown,
             Kind::CondOut,
+            Kind::ExceptionReturn,
         ];
         ALL.get(usize::from(raw)).copied().unwrap_or(Kind::Unknown)
     }

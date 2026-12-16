@@ -86,7 +86,7 @@ impl Cursor for M68kCursor<'_> {
         }
     }
 
-    fn suspicious(&self, _relaxed: bool) -> bool {
+    fn suspicious(&self, _relaxed: bool, supervisor: bool) -> bool {
         let Some(insn) = self.insn.as_ref() else { return false };
         match insn.op {
             Op::Reset
@@ -94,11 +94,10 @@ impl Cursor for M68kCursor<'_> {
             | Op::Rte
             | Op::Movec
             | Op::Moves
-            | Op::Bkpt
-            | Op::Illegal
             | Op::Pmove(_)
             | Op::Pflusha
-            | Op::Pflush => true,
+            | Op::Pflush => !supervisor,
+            Op::Bkpt | Op::Illegal => true,
             // `00 00 xx xx`, what zero bytes decode to: `ori.b #0,d0`.
             Op::Ori => matches!(
                 (insn.ops[0], insn.ops[1]),
@@ -217,6 +216,7 @@ impl Isa for M68k {
     const OVERLAPPING_ENTRIES: bool = true;
     const DETACHED_CODE_IS_CODE: bool = true;
     const ODD_ADDRESSES: bool = false;
+    const PADDING_BEFORE_ABSOLUTE_CANDIDATES: bool = false;
 
     /// Twelve printable characters in a row, mostly letters, with no `rts` or `unlk` among them (the
     /// end of the function that precedes, whose bytes are printable too): the register numbers
@@ -1027,9 +1027,9 @@ mod tests {
     fn zero_words_are_suspicious() {
         let mut cursor = M68k::cursor(&[0x00, 0x00, 0x00, 0x00, 0x4E, 0x75], 0);
         cursor.step();
-        assert!(cursor.suspicious(false));
+        assert!(cursor.suspicious(false, false));
         cursor.step();
-        assert!(!cursor.suspicious(false));
+        assert!(!cursor.suspicious(false, false));
     }
 
     /// `sub.l d1,d0 ; bmi.s .out ; <extra> ; cmpi.l #4,d0`, the path leaving `bmi` by `exit`.

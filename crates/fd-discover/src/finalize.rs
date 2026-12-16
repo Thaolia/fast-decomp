@@ -216,7 +216,8 @@ impl<I: Isa> Driver<'_, I> {
             stats.exits_on_frame += u64::from(data.exits_on_frame);
             for block in &data.blocks {
                 stats.invalid_blocks += u64::from(block.kind() == Kind::Invalid);
-                stats.unknown_blocks += u64::from(matches!(block.kind(), Kind::Unknown | Kind::CondOut));
+                stats.unknown_blocks +=
+                    u64::from(matches!(block.kind(), Kind::Unknown | Kind::CondOut | Kind::ExceptionReturn));
             }
             for d in &data.diags {
                 if d.code == DiagCode::Heuristic && d.what == CALL_CUT {

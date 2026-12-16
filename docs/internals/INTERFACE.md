@@ -1209,7 +1209,11 @@ instead of once per block; fixed (output unchanged).
   in `rax` merged across paths).
 - The summary's structural check (`check_summary`) does not look at the base of a partial register
   write (`insert`) taken directly from an entry register: whether its remaining bits matter is the
-  bit-precise marking's question. Copies of an entry register's bits it follows bit by bit.
+  bit-precise marking's question. Copies of an entry register's bits it follows bit by bit. A
+  computation that only feeds slots nobody can see is no read either (`unobserved_values`): a pure
+  operation whose every user is another such value, or a slot of a tail call to a function that
+  never returns and does not read that register. It was a false failure on a function that updates a
+  callee-saved register and jumps to a routine that ends in an endless loop (`noret.s`).
 - No differential test lifts a caller twice (ABI default against resolver) under an oracle that
   runs the callee's own IR; validity rests on the structural check, the verifier and the frame
   checkers on every corpus function.

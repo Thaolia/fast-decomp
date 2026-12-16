@@ -62,7 +62,10 @@ pub(crate) trait Cursor {
     /// to reject low-confidence function candidates.
     /// `relaxed`: for a candidate where a linker places functions, an instruction small data
     /// decodes to but code has too is not suspicious (x86: `00 02`, `add [rdx], al`).
-    fn suspicious(&self, relaxed: bool) -> bool;
+    /// `supervisor`: the image is a system's own code (a Kickstart ROM), where privileged
+    /// instructions are what exception handlers and the dispatcher are made of (m68k: `rte`,
+    /// `stop`, `move to sr`).
+    fn suspicious(&self, relaxed: bool, supervisor: bool) -> bool;
     /// What the instruction just decoded does to the stack pointer, the frame register and the
     /// epilogue's scratch register; `None` when it changes none of them. Calls are `None`
     /// (premise P4: a call returns with the stack pointer where it was) unless they clobber the
@@ -242,6 +245,13 @@ pub(crate) trait Isa {
     /// from a call, that jumps to one is data that decodes by chance (a string kept in the code
     /// hunk).
     const ODD_ADDRESSES: bool = true;
+
+    /// Whether, in an image without relocations, an address taken from data or code is a function
+    /// only when padding or a byte some function owns comes just before it (x86: `int3`, `nop`,
+    /// `ret`, the zeros between functions). An instruction set whose functions follow each other
+    /// without any (m68k: `rts` is the last word of one and the next begins at once) does not
+    /// have this rule.
+    const PADDING_BEFORE_ABSOLUTE_CANDIDATES: bool = true;
 
     /// Whether `bytes` start with a string (text kept in the code hunk, after a call that does
     /// not return). Never for the instruction sets that keep their strings elsewhere.

@@ -250,7 +250,7 @@ impl Cursor for X86Cursor<'_> {
         }
     }
 
-    fn suspicious(&self, relaxed: bool) -> bool {
+    fn suspicious(&self, relaxed: bool, _supervisor: bool) -> bool {
         let instr = &self.instr;
         use Mnemonic as M;
         match instr.mnemonic() {
@@ -872,17 +872,17 @@ mod tests {
         c.step();
         assert_eq!(c.address_operand(false), None);
         assert_eq!(c.address_operand(true), Some(0x401000));
-        assert!(!c.suspicious(false));
+        assert!(!c.suspicious(false, false));
         // out dx, al; add [rax], al
         let mut c = X86::cursor(&[0xEE, 0x00, 0x00], 0x1000);
         c.step();
-        assert!(c.suspicious(false) && c.suspicious(true));
+        assert!(c.suspicious(false, false) && c.suspicious(true, false));
         c.step();
-        assert!(c.suspicious(false) && c.suspicious(true));
+        assert!(c.suspicious(false, false) && c.suspicious(true, false));
         // add [rdx], al: real code (libpng's `png_do_read_intrapixel`)
         let mut c = X86::cursor(&[0x00, 0x02], 0x1000);
         c.step();
-        assert!(c.suspicious(false) && !c.suspicious(true));
+        assert!(c.suspicious(false, false) && !c.suspicious(true, false));
         // seek
         let mut c = X86::cursor(&[0x90, 0xC3], 0x1000);
         c.seek(1);

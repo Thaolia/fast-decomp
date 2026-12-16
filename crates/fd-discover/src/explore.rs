@@ -475,7 +475,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             if let Some(rva) = cursor.address_operand(ctx.absolute).and_then(|va| ctx.space.code_rva(va)) {
                 self.refs.push(rva);
             }
-            if self.candidate && cursor.suspicious(self.candidate_behind_fill) {
+            if self.candidate && cursor.suspicious(self.candidate_behind_fill, ctx.supervisor) {
                 self.flags |= flag::SUSPICIOUS;
             }
             if let Some(op) = cursor.stack_op() {
@@ -565,7 +565,8 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                 Flow::Stop => {
                     ip = next;
                     self.diag(DiagCode::FunctionBoundary, last, "control transfer that is not followed");
-                    break (Kind::Unknown, NONE);
+                    // A system's own code ends handlers this way: not a sign of data.
+                    break (if ctx.supervisor { Kind::ExceptionReturn } else { Kind::Unknown }, NONE);
                 }
                 Flow::Invalid => unreachable!("handled above"),
             }

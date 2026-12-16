@@ -125,6 +125,9 @@ pub(crate) struct Ctx<'a> {
     pub win64: bool,
     /// The image has no relocations: an absolute address in code or data is its raw bytes.
     pub absolute: bool,
+    /// The image is a system's own code (a Kickstart ROM): privileged instructions are not
+    /// evidence of data ([`Isa::suspicious`]).
+    pub supervisor: bool,
     /// Recover jump tables whose bound the code does not prove (`Options::unproven_tables`).
     pub unproven_tables: bool,
 }
@@ -161,6 +164,7 @@ impl<'a> Ctx<'a> {
             data,
             win64: image.abi() == Abi::Win64,
             absolute: image.pointer_slots().is_empty(),
+            supervisor: image.format() == fd_image::Format::AmigaRom,
             unproven_tables,
             space,
             image,

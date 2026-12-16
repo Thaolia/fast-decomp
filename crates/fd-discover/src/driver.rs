@@ -669,7 +669,7 @@ impl<'a, I: Isa> Driver<'a, I> {
                 return None;
             }
             leaves_stack &= cursor.stack_op().is_none();
-            only_junk &= cursor.suspicious(false);
+            only_junk &= cursor.suspicious(false, self.ctx.supervisor);
             after_call = matches!(step.flow, Flow::Call(_) | Flow::CallIndirect);
             pc += step.len;
         }
@@ -1228,7 +1228,7 @@ impl<'a, I: Isa> Driver<'a, I> {
         {
             return false;
         }
-        if !ctx.absolute || rva.is_multiple_of(16) {
+        if !ctx.absolute || rva.is_multiple_of(16) || !I::PADDING_BEFORE_ABSOLUTE_CANDIDATES {
             return true;
         }
         let Some(before) = rva.checked_sub(1).filter(|&b| ctx.space.is_code(b)) else { return true };
@@ -1553,7 +1553,12 @@ fn may_return(func: &Func, ctx: &Ctx<'_>) -> bool {
             }
         };
         match block.kind() {
-            Kind::Return | Kind::IndirectJump | Kind::Invalid | Kind::Unknown | Kind::TrapBreak => {
+            Kind::Return
+            | Kind::IndirectJump
+            | Kind::Invalid
+            | Kind::Unknown
+            | Kind::ExceptionReturn
+            | Kind::TrapBreak => {
                 return true;
             }
             Kind::TrapUndefined | Kind::NoReturnCall => {}

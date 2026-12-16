@@ -2,7 +2,7 @@
 //! summary was computed (INTERFACE.md section 6): what the IR plainly reads must be in `reads`,
 //! and a register an exit plainly changes must not be called preserved.
 
-use fd_ir::{AbiDesc, Function, Inst, Op, RegClass, RegSet, UndefReason};
+use fd_ir::{AbiDesc, Function, Inst, Op, RegClass, RegSet, UndefReason, Uses};
 
 use super::reads::tail_callee_sets;
 use super::{InterfaceContext, Summary};
@@ -32,6 +32,15 @@ pub fn check_summary(
     // reads some of its bits (`first_read_of_bits`).
     let mut bit_copies: Vec<(Inst, Option<Inst>)> = Vec::new();
     let mut masks: Vec<u128> = Vec::new();
+    let mut unseen: Option<Vec<bool>> = None;
+    // Whether the slot `k` of the tail call `inst` can be seen: the callee returns to whoever called
+    // this function, or reads that register (or `k` is its address).
+    let observed = |inst: Inst, k: usize| {
+        let (reads, _, returns) = tail_callee_sets(func, abi, ctx, inst);
+        let site_regs = func.site_reads(func.inst(inst).site());
+        let head = func.args(inst).len() - site_regs.len();
+        returns || k < head || site_regs.get(k - head).is_some_and(|&reg| reads.contains(reg))
+    };
     for block in func.blocks() {
         for inst in func.block_insts(block) {
             let op = func.op(inst);
@@ -86,7 +95,10 @@ pub fn check_summary(
                     let read = match bit_copies.iter().find(|(entry, _)| *entry == arg) {
                         Some(&(_, read)) => read,
                         None => {
-                            let read = first_read_of_bits(func, arg, &mut masks);
+                            let read = {
+                                let unseen = unseen.get_or_insert_with(|| unobserved_values(func, &observed));
+                                first_read_of_bits(func, arg, &mut masks, unseen)
+                            };
                             bit_copies.push((arg, read));
                             read
                         }
@@ -190,14 +202,56 @@ pub fn check_summary(
     Ok(())
 }
 
+/// The values nobody can see: pure operations whose every user is another such value or a slot of a
+/// tail call that `observed` says cannot be seen (the callee never returns and does not read that
+/// register). A function computes them for nothing, and a computation on an entry register that
+/// only they use is no read of it. Any other user, a block edge included, makes a value seen.
+/// (A greatest fixed point: the candidates are every pure operation with a user.)
+fn unobserved_values(func: &Function, observed: &dyn Fn(Inst, usize) -> bool) -> Vec<bool> {
+    let mut uses = Uses::new();
+    uses.compute(func);
+    let mut unseen = vec![false; func.num_insts()];
+    let mut candidates = Vec::new();
+    for block in func.blocks() {
+        for inst in func.block_insts(block) {
+            let op = func.op(inst);
+            if op.is_pure() && !op.may_trap() && uses.count(inst) > 0 {
+                unseen[inst.index()] = true;
+                candidates.push(inst);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &inst in &candidates {
+            if !unseen[inst.index()] {
+                continue;
+            }
+            let hidden = uses.users(inst).all(|user| match func.op(user) {
+                Op::TailCall => {
+                    func.args(user).iter().enumerate().all(|(k, &a)| a != inst || !observed(user, k))
+                }
+                _ => unseen[user.index()],
+            });
+            if !hidden {
+                unseen[inst.index()] = false;
+                changed = true;
+            }
+        }
+    }
+    unseen
+}
+
 /// The first instruction that reads bits of `entry` (an `EntryReg`), following its bits through
 /// the operations that only move them: truncations, extensions, extracts, the base and the value
 /// of an insert (which overwrites the base's bits it covers), and block parameters. Anything else
 /// that gets one of those bits, an exit included, reads it. `None`: every copy of every bit is
 /// overwritten before such a use (MSVC keeps a by-value empty lambda's byte, `r9b`, in `bl` and
 /// overwrites `bl` with a comparison result before reading it). Values wider than 128 bits are
-/// not followed: getting a bit counts as reading it.
-fn first_read_of_bits(func: &Function, entry: Inst, masks: &mut Vec<u128>) -> Option<Inst> {
+/// not followed: getting a bit counts as reading it. The one exception is a value in `unseen`
+/// ([`unobserved_values`]): computed for nothing, it reads nothing.
+fn first_read_of_bits(func: &Function, entry: Inst, masks: &mut Vec<u128>, unseen: &[bool]) -> Option<Inst> {
     let low = |bits: u32| if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
     masks.clear();
     masks.resize(func.num_insts(), 0);
@@ -216,6 +270,7 @@ fn first_read_of_bits(func: &Function, entry: Inst, masks: &mut Vec<u128>) -> Op
                 let data = func.inst(inst);
                 let bits = data.ty.bits();
                 let mask = match data.op {
+                    _ if unseen[inst.index()] => continue,
                     _ if bits > 128 => return Some(inst),
                     Op::Trunc | Op::ZExt => got(0) & low(bits),
                     Op::SExt => {

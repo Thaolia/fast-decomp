@@ -860,3 +860,68 @@ fn a_relocated_call_operand_does_not_hide_the_callers() {
         assert!(text.contains(&format!("uint32_t {name}(")), "{name}: {text}");
     }
 }
+
+/// A computation on an entry register whose only consumer is a slot of a tail call to a function
+/// that never returns and does not read that register is no read of the entry register: nobody
+/// can see the value (`noret.s`).
+#[test]
+fn a_value_only_a_noreturn_tail_callee_would_get_is_no_read() {
+    assert_verifies("noret");
+}
+
+/// A ROM has no relocations: the address a `move.l #addr,dn` holds is a code address when it falls
+/// in the ROM, and the function it names is one even when what comes just before it is code
+/// nothing found yet (an x86 rule asked for padding or a claimed byte in front of such a candidate;
+/// `exec_Schedule` of a Kickstart, entered only through an immediate, was lost to it).
+#[test]
+fn an_immediate_address_in_a_rom_is_a_function_whatever_comes_before_it() {
+    const BASE: u32 = 0xfc_0000;
+    let mut rom = vec![0u8; 256 << 10];
+    let mut put = |at: usize, bytes: &[u8]| rom[at..at + bytes.len()].copy_from_slice(bytes);
+    // The reset vectors: `jmp entry`.
+    put(0, &[0x11, 0x11, 0x4e, 0xf9]);
+    put(4, &(BASE + 0x10).to_be_bytes());
+    // entry: move.l #target,d0 ; rts
+    put(0x10, &[0x20, 0x3c]);
+    put(0x12, &(BASE + 0x104).to_be_bytes());
+    put(0x16, &[0x4e, 0x75]);
+    // Code nobody names (`nop ; rts`), and right behind it the function the immediate names.
+    put(0x100, &[0x4e, 0x71, 0x4e, 0x75]);
+    put(0x104, &[0x70, 0x01, 0x4e, 0x75]);
+    let image = fd_image::Image::parse(rom).expect("a ROM");
+    let options = Options { jobs: 2, ..Options::default() };
+    let session = Session::from_image(image, &options, std::time::Duration::ZERO).expect("session");
+    let target = session
+        .program()
+        .functions()
+        .find(|f| f.entry().0 == u64::from(BASE) + 0x104)
+        .expect("the function the immediate names");
+    assert_eq!(target.source(), fd_discover::Source::CodeRef);
+}
+
+/// A Kickstart is supervisor code: `rte`, `stop` and `move to sr` are what its dispatcher and its
+/// exception handlers are made of, so an address a ROM names is not data that happens to decode
+/// because the code behind it ends in one. In a program they still reject a candidate.
+#[test]
+fn a_rom_routine_that_ends_with_rte_is_a_function_when_an_address_names_it() {
+    const BASE: u32 = 0xfc_0000;
+    let mut rom = vec![0u8; 256 << 10];
+    let mut put = |at: usize, bytes: &[u8]| rom[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, &[0x11, 0x11, 0x4e, 0xf9]);
+    put(4, &(BASE + 0x10).to_be_bytes());
+    // entry: move.l #handler,d0 ; rts
+    put(0x10, &[0x20, 0x3c]);
+    put(0x12, &(BASE + 0x104).to_be_bytes());
+    put(0x16, &[0x4e, 0x75]);
+    // handler: move.w #$2700,sr ; moveq #1,d0 ; rte
+    put(0x104, &[0x46, 0xfc, 0x27, 0x00, 0x70, 0x01, 0x4e, 0x73]);
+    let image = fd_image::Image::parse(rom).expect("a ROM");
+    let options = Options { jobs: 2, ..Options::default() };
+    let session = Session::from_image(image, &options, std::time::Duration::ZERO).expect("session");
+    let handler = session
+        .program()
+        .functions()
+        .find(|f| f.entry().0 == u64::from(BASE) + 0x104)
+        .expect("the handler the immediate names");
+    assert_eq!(handler.source(), fd_discover::Source::CodeRef);
+}
