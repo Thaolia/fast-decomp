@@ -585,3 +585,30 @@ fn an_amiga_library_is_listed_by_its_resident_tags_and_its_vectors() {
     }
     c.finish();
 }
+
+/// The AGENTS.md of an Amiga image with resident tags says how to list them, and its requests run.
+#[test]
+fn agents_md_of_an_amiga_library_has_its_requests() {
+    let fixture = format!("{}/../fd-image/tests/fixtures/amiga/lib", env!("CARGO_MANIFEST_DIR"));
+    let dir = scratch("agents-amiga");
+    std::fs::copy(&fixture, dir.join("lib")).expect("copy the fixture");
+    run(&dir, &["project", "init", "lib"]);
+    let agents = std::fs::read_to_string(dir.join("lib.fdproj").join("AGENTS.md")).expect("AGENTS.md");
+    let section = agents.split("## Amiga libraries").nth(1).expect("an Amiga section");
+    let block =
+        section.split("```jsonl\n").nth(1).and_then(|b| b.split("```").next()).expect("a jsonl block");
+    let mut c = Client::start(&dir, &["serve", "lib"]);
+    let mut count = 0;
+    for line in block.lines().filter(|l| !l.trim().is_empty()) {
+        c.ok(line);
+        count += 1;
+    }
+    assert_eq!(count, 2, "{block}");
+    assert!(block.contains("sample.library"), "the example names a library of this image: {block}");
+    c.finish();
+    // An image without resident tags has no such section.
+    let Some(_) = project_fixture(&dir) else { return };
+    run(&dir, &["project", "init", "prog"]);
+    let plain = std::fs::read_to_string(dir.join("prog.fdproj").join("AGENTS.md")).expect("AGENTS.md");
+    assert!(!plain.contains("## Amiga libraries"));
+}

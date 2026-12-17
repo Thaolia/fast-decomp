@@ -194,6 +194,32 @@ fn session_examples(example: Option<&Example>) -> String {
     out
 }
 
+/// What an agent needs to know of an image that announces Amiga resident tags (libraries,
+/// devices and resources): the two operations, with the first auto-init library of this image as
+/// the example; empty for any other image.
+fn amiga_section(session: &Session) -> String {
+    let tags = session.image().resident_tags();
+    if tags.len() == 0 {
+        return String::new();
+    }
+    let library = tags.into_iter().find(|t| t.auto_init.is_some()).map_or("exec.library", |t| t.name);
+    format!(
+        "
+## Amiga libraries
+
+This image announces resident tags: the libraries, devices and resources that exec's `InitResident`
+sets up. `romtags` lists them; `library` lists the vectors of one auto-init library, device or
+resource: the offset a `jsr -n(a6)` call uses, the address and the function that starts there. Requests
+on this image (each answers `\"ok\": true`):
+
+```jsonl
+{{\"op\":\"romtags\"}}
+{{\"op\":\"library\",\"name\":\"{library}\"}}
+```
+"
+    )
+}
+
 pub(crate) fn generate(session: &Session, file: &str) -> String {
     let bin =
         std::path::Path::new(file).file_name().map_or(file.to_string(), |n| n.to_string_lossy().into_owned());
@@ -202,6 +228,7 @@ pub(crate) fn generate(session: &Session, file: &str) -> String {
     let (size, sha) = meta.as_ref().map_or((0, String::new()), |m| (m.size, m.sha256.clone()));
     let example = find_example(session);
     let requests = session_examples(example.as_ref());
+    let amiga = amiga_section(session);
     let _ = write!(
         s,
         "# The fast-decomp project of `{bin}`
@@ -242,7 +269,7 @@ Example requests on this binary (each answers `\"ok\": true`, in this order):
 
 ```jsonl
 {requests}```
-
+{amiga}
 ## The loop
 
 1. Read a function: `fast-decomp decompile {bin} --address ADDR` prints C; `--json` prints the

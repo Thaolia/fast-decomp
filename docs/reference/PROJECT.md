@@ -324,7 +324,10 @@ retraction; check, status, compact, functions, xrefs), the `--json` fields, and 
 (keys are addresses, identifiers must be free, local versus whole-program anchoring, `likely`
 marks as leads). Every command line of its `sh` block runs in order, every line of its `json`
 block reads as a record and its `c` block as a `types.h` without a finding (`tests/project.rs`, on
-the fixture and, with `FD_CORPUS`, on `small/cpp-gcc-O2` and `bin/sqlite-gcc-O2-stripped`).
+the fixture and, with `FD_CORPUS`, on `small/cpp-gcc-O2` and `bin/sqlite-gcc-O2-stripped`). An
+image that announces Amiga resident tags has one more section, "Amiga libraries": the `romtags`
+and `library` requests of [SERVE.md](SERVE.md), the second naming the first auto-init library of
+that image (`crates/fd-cli/tests/serve.rs` runs them on the `lib` fixture).
 
 ## 12. Measured
 
