@@ -23,6 +23,7 @@ mod invalidate;
 mod json;
 pub mod libsig;
 mod names;
+mod patched;
 mod project;
 mod recomp;
 mod rerun;
@@ -63,6 +64,7 @@ pub use json::{JsonWriter, escape as json_escape};
 pub use names::{
     FuncName, FunctionName, ImportName, MAX_STRING_LEN, MIN_STRING_LEN, NameForms, NameSource, Names,
 };
+pub use patched::patched_code;
 pub use project::{
     Bound, PlacedParam, PlacedSig, UserFunc, UserGlobal, abi_of, fingerprint, spell_sig, unanchored_records,
 };

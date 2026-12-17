@@ -118,6 +118,15 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   treats it as a separate project.
 - Self-modifying code and `SetFunction` patches: a patched vector goes through `fd_dispatch` only
   if its target was discovered; otherwise `fd_unresolved` is called. There is no interpreter
-  fallback yet.
+  fallback yet. Code that patches the operands of its own instructions is found, not handled:
+  `fd_pipeline::patched_code(&session)` returns the bytes of discovered instructions that an
+  instruction of the program stores to, as sorted, merged `(address, size)` ranges, for a host or a
+  later pass to treat as data (`cargo run --release -p fd-pipeline --example patched_code -- IMAGE`
+  prints them). It names an address by an absolute operand (`move.w d1,$3f7a0.l`) or by an address
+  register that holds a constant in the same block (`lea` of an address, `movea.l #imm`, then a
+  store through `(an)`, `(an)+`, `-(an)`, `d(an)`). A store through any other register, or an index,
+  is not found. On the Kickstart 1.3, 2.0, 3.0, 3.1 and CD32 ROMs, the AROS ROM, the KickSlopStart
+  ROM, another firmware ROM and the Lua 5.4 port it finds nothing; a demo's stages have a few
+  ranges each (`move.w #imm` operands changed by the program).
 - Linking to WebAssembly: `__int128` is used by the multiply-high and carry helpers, which needs
   the compiler runtime (`__multi3` and friends) at link time on wasm32.

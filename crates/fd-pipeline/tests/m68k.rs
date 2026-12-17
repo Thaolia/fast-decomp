@@ -1095,3 +1095,14 @@ fn a_selector_rebased_after_its_guards_indexes_a_bounded_table() {
     assert_eq!((stats.jump_tables, stats.jump_tables_unproven), (1, 0));
     assert!(session.program().functions().all(|f| !f.has_unresolved_jump()));
 }
+
+/// Stores into the program's own code (`patchself.s`): the word of the immediate of `patch` by an
+/// absolute store, the low byte of the immediate of `patch2` through a register that holds the
+/// address. The store to `var` (data) is not one. The ranges are sorted `(address, size)`.
+#[test]
+fn stores_into_the_programs_own_code_are_found() {
+    let session = open("patchself");
+    assert_eq!(fd_pipeline::patched_code(&session), [(0x200022, 2), (0x200029, 1)]);
+    // A program that writes only to its data has none.
+    assert!(fd_pipeline::patched_code(&open("calc")).is_empty());
+}
