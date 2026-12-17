@@ -1016,3 +1016,23 @@ fn an_interrupt_handler_the_program_installs_is_a_function() {
     let c = text_at(&session, entries[1]);
     assert!(c.contains("0xdff09c /* INTREQ */"), "{c}");
 }
+
+/// A function whose pieces were found apart (`fragweb.s`, stripped): the continuation of a call made
+/// by `pea cont(pc) ; move.l d0,-(a7) ; rts` is named by an address only, the tails the cases jump to
+/// are promoted, and the loop that sets the table's register is entered by pieces that are fragments
+/// themselves. One function reaches all of it, and the epilogue that releases its frame proves it:
+/// they are `_parent`'s code, with its table resolved.
+///
+/// Open: it reproduces the split (twelve functions). A rule that merges the pieces one function
+/// reaches (with `unlk` of a frame nothing linked as the proof) folds them and the continuation
+/// then jumps into the folded parts again: they are revived and folded, round after round.
+#[test]
+#[ignore = "open: reproduces the split of a function into pieces (docs/internals/M68K.md)"]
+fn pieces_that_only_one_function_reaches_are_that_functions_code() {
+    let session = open("fragweb");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries.len(), 2, "_main and _parent: {entries:x?}");
+    assert!(session.program().functions().all(|f| !f.has_unresolved_jump()));
+    let stats = session.program().stats();
+    assert_eq!((stats.jump_tables, stats.jump_tables_unproven), (1, 0));
+}
