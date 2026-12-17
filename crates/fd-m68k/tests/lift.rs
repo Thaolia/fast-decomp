@@ -398,3 +398,28 @@ fn move16_copies_an_aligned_line() {
     assert_eq!(long_at(&mut memory, 0x5000), 0x1111_1111);
     assert_eq!(long_at(&mut memory, 0x500c), 0x4444_4444);
 }
+
+const USP: RegId = RegId(22);
+const VBR: RegId = RegId(25);
+
+/// `move.l a0,usp` and `move.l usp,a1`: the user stack pointer is a register of its own.
+#[test]
+fn move_to_and_from_the_user_stack_pointer() {
+    let (out, _, _) = run_one(&[0x4e, 0x60], &[(A0, 0x1234_5670)], &[]);
+    assert_eq!(reg(&out, USP), 0x1234_5670);
+    let (out, _, _) = run_one(&[0x4e, 0x69], &[(USP, 0x0abc_def0)], &[]);
+    assert_eq!(reg(&out, A1), 0x0abc_def0);
+}
+
+/// `movec d0,vbr`, `movec vbr,d1` and `movec d2,usp`: the vector base and the user stack pointer
+/// move like any other register. The other control registers (cache and MMU ones, whose bits
+/// depend on the processor) stay unknown.
+#[test]
+fn movec_to_and_from_the_vector_base_and_the_user_stack_pointer() {
+    let (out, _, _) = run_one(&[0x4e, 0x7b, 0x08, 0x01], &[(D0, 0x0004_0000)], &[]);
+    assert_eq!(reg(&out, VBR), 0x0004_0000);
+    let (out, _, _) = run_one(&[0x4e, 0x7a, 0x18, 0x01], &[(VBR, 0x00ff_0000)], &[]);
+    assert_eq!(reg(&out, D1), 0x00ff_0000);
+    let (out, _, _) = run_one(&[0x4e, 0x7b, 0x28, 0x00], &[(D2, 0x7000)], &[]);
+    assert_eq!(reg(&out, USP), 0x7000);
+}

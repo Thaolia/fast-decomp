@@ -40,6 +40,9 @@ const ZF: RegId = RegId(18);
 const VF: RegId = RegId(19);
 const CF: RegId = RegId(20);
 const SR_SYS: RegId = RegId(21);
+const USP: RegId = RegId(22);
+/// The user stack pointer both sides start from (the CPU is in supervisor mode).
+const USER_STACK: u32 = 0x00fb_6440;
 /// The flags in CCR bit order, bit 4 (X) to bit 0 (C).
 const FLAGS: [(u32, RegId); 5] = [(4, XF), (3, NF), (2, ZF), (1, VF), (0, CF)];
 
@@ -214,6 +217,8 @@ impl Oracle for Fill {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct State {
     regs: [u32; 16],
+    /// The user stack pointer (the CPU runs in supervisor mode).
+    usp: u32,
     ccr: u8,
     pc: u32,
     /// The exception raised, if any (then `pc` is not compared).
@@ -458,6 +463,7 @@ impl V1 {
             regs.set_u64(reg, u64::from(case.ccr >> bit & 1));
         }
         regs.set_u64(SR_SYS, u64::from(SR_HIGH));
+        regs.set_u64(USP, u64::from(USER_STACK));
         regs
     }
 
@@ -474,7 +480,8 @@ impl V1 {
         }
         self.memory.record_accesses(false);
         let out = self.interp.regs();
-        let mut state = State { regs: [0; 16], ccr: 0, pc: 0, trap: None, mem: BTreeMap::new() };
+        let mut state = State { regs: [0; 16], usp: 0, ccr: 0, pc: 0, trap: None, mem: BTreeMap::new() };
+        state.usp = out[USP.index()].low_u64() as u32;
         for i in 0..16 {
             state.regs[i] = out[i].low_u64() as u32;
         }
@@ -552,11 +559,13 @@ impl V1 {
         core.processing_state = ProcessingState::Normal;
         core.sr_to_flags(SR_HIGH << 8 | u16::from(case.ccr));
         core.dar = case.regs;
+        core.inactive_usp = USER_STACK;
         core.jump(case.insn.pc);
         let mut catch = Catch::default();
         core.execute_with_state(1, &mut catch);
         let mut state = State {
             regs: core.dar,
+            usp: core.inactive_usp,
             ccr: core.condition_code_register() as u8,
             pc: core.pc,
             trap: None,

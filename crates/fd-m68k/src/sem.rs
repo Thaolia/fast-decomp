@@ -426,6 +426,16 @@ impl Lifter<'_, '_, '_> {
                     let loc = self.resolve(dst, Size::Word);
                     self.write(loc, Size::Word, sr);
                 }
+                // The user stack pointer is a register of its own (privileged: the program is in
+                // supervisor mode when this runs).
+                (Operand::Ea(Ea::A(r)), Operand::Usp) => {
+                    let v = self.get(gpr(r));
+                    self.set(regs::USP, v);
+                }
+                (Operand::Usp, Operand::Ea(Ea::A(r))) => {
+                    let v = self.get(regs::USP);
+                    self.set(gpr(r), v);
+                }
                 (Operand::Quick(q), Operand::Ea(Ea::D(r))) => {
                     let v = self.c32(q as u32);
                     self.set(gpr(r), v);
@@ -651,6 +661,22 @@ impl Lifter<'_, '_, '_> {
             }
             Op::Divu | Op::Divs | Op::Divul | Op::Divsl if size == Size::Long => return self.divide_long(i),
             Op::Move16 => return self.move16(i),
+            // The control registers whose value does not depend on the processor: the user stack
+            // pointer and the vector base. The cache and MMU registers keep only the bits their
+            // processor has, so a write to them stays unknown.
+            Op::Movec => match (a, b) {
+                (Operand::Ctrl(code), Operand::Ea(Ea::D(r) | Ea::A(r))) => {
+                    let Some(control) = movec_register(code) else { return false };
+                    let v = self.get(control);
+                    self.set(gpr(r), v);
+                }
+                (Operand::Ea(Ea::D(r) | Ea::A(r)), Operand::Ctrl(code)) => {
+                    let Some(control) = movec_register(code) else { return false };
+                    let v = self.get(gpr(r));
+                    self.set(control, v);
+                }
+                _ => return false,
+            },
             Op::Bftst
             | Op::Bfextu
             | Op::Bfexts
@@ -1543,6 +1569,16 @@ fn fpu_ctl_reg(mask: u8) -> Option<fd_ir::RegId> {
         fpctl::FPCR => Some(regs::FPCR),
         fpctl::FPSR => Some(regs::FPSR),
         fpctl::FPIAR => Some(regs::FPIAR),
+        _ => None,
+    }
+}
+
+/// The root register of a `movec` control register code that holds a plain 32-bit value: `$800`
+/// the user stack pointer, `$801` the vector base.
+fn movec_register(code: u16) -> Option<RegId> {
+    match code {
+        0x800 => Some(regs::USP),
+        0x801 => Some(regs::VBR),
         _ => None,
     }
 }
