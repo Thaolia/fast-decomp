@@ -292,3 +292,86 @@ fn divide_long_by_zero_traps() {
     let (_, _, end) = run_one(&[0x4c, 0x41, 0x34, 0x02], &[(D1, 0)], &[]);
     assert_eq!(end, EventKind::Trap(TrapKind::DivideError));
 }
+
+const A0_: u32 = 0x2000;
+
+/// The bit fields of a data register: the field is counted from bit 31 and wraps around the
+/// register. `bfextu`/`bfexts` load it zero- or sign-extended, N and Z are those of the field.
+#[test]
+fn bit_field_extract_from_a_register() {
+    let value = 0x1234_5678;
+    // bfextu d0{4:8},d1: the byte after the first nibble.
+    let (out, _, _) = run_one(&[0xe9, 0xc0, 0x11, 0x08], &[(D0, value)], &[]);
+    assert_eq!((reg(&out, D1), reg(&out, NF), reg(&out, ZF)), (0x23, 0, 0));
+    // bfextu d0{28:8},d1: the field wraps around the register: the last nibble (8), then the first (1).
+    let (out, _, _) = run_one(&[0xe9, 0xc0, 0x17, 0x08], &[(D0, value)], &[]);
+    assert_eq!((reg(&out, D1), reg(&out, NF)), (0x81, 1));
+    // bfexts: the same field sign-extended.
+    let (out, _, _) = run_one(&[0xeb, 0xc0, 0x17, 0x08], &[(D0, value)], &[]);
+    assert_eq!((reg(&out, D1), reg(&out, NF)), (0xffff_ff81, 1));
+    // A width of 0 is 32.
+    let (out, _, _) = run_one(&[0xe9, 0xc0, 0x10, 0x00], &[(D0, value)], &[]);
+    assert_eq!(reg(&out, D1), u64::from(value));
+    // bfextu d0{d2:d3},d1: offset and width from registers; a width register of 0 is 32.
+    let (out, _, _) = run_one(&[0xe9, 0xc0, 0x18, 0xa3], &[(D0, value), (D2, 4), (D3, 8)], &[]);
+    assert_eq!(reg(&out, D1), 0x23);
+    let (out, _, _) = run_one(&[0xe9, 0xc0, 0x18, 0xa3], &[(D0, value), (D2, 0), (D3, 0)], &[]);
+    assert_eq!(reg(&out, D1), u64::from(value));
+    // A field of zero sets Z.
+    let (out, _, _) = run_one(&[0xe9, 0xc0, 0x11, 0x08], &[(D0, 0x1004_5678)], &[]);
+    assert_eq!((reg(&out, D1), reg(&out, ZF)), (0, 1));
+}
+
+/// `bfchg`, `bfclr`, `bfset` and `bfins` on a register: the other bits stay, flags are those of
+/// the old field (`bfins`: of the inserted one).
+#[test]
+fn bit_field_changes_in_a_register() {
+    let value = 0x1234_5678;
+    let (out, _, _) = run_one(&[0xea, 0xc0, 0x02, 0x08], &[(D0, value)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, NF), reg(&out, ZF)), (0x12cb_5678, 0, 0));
+    let (out, _, _) = run_one(&[0xec, 0xc0, 0x02, 0x08], &[(D0, value)], &[]);
+    assert_eq!(reg(&out, D0), 0x1200_5678);
+    let (out, _, _) = run_one(&[0xee, 0xc0, 0x02, 0x08], &[(D0, value)], &[]);
+    assert_eq!(reg(&out, D0), 0x12ff_5678);
+    // bfins d1,d0{8:8}: the low byte of d1 goes in; N from the inserted byte.
+    let (out, _, _) = run_one(&[0xef, 0xc0, 0x12, 0x08], &[(D0, value), (D1, 0xffff_ffab)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, NF), reg(&out, ZF)), (0x12ab_5678, 1, 0));
+    // bfins d1,d0{28:8}: the field wraps: 0x12345678 with its wrapped byte replaced.
+    let (out, _, _) = run_one(&[0xef, 0xc0, 0x17, 0x08], &[(D0, value), (D1, 0xab)], &[]);
+    assert_eq!(reg(&out, D0), 0xb234_567a);
+}
+
+/// `bfffo d0{4:8},d1`: the offset plus the number of zero bits before the first one in the field
+/// (the offset plus the width when the field is zero).
+#[test]
+fn bit_field_find_first_one() {
+    // The field is 0x23 = 0010 0011: two zeros.
+    let (out, _, _) = run_one(&[0xed, 0xc0, 0x11, 0x08], &[(D0, 0x1234_5678)], &[]);
+    assert_eq!(reg(&out, D1), 6);
+    let (out, _, _) = run_one(&[0xed, 0xc0, 0x10, 0x00], &[(D0, 0x0001_0000)], &[]);
+    assert_eq!(reg(&out, D1), 15);
+    let (out, _, _) = run_one(&[0xed, 0xc0, 0x10, 0x00], &[(D0, 0)], &[]);
+    assert_eq!((reg(&out, D1), reg(&out, ZF)), (32, 1));
+}
+
+/// A bit field in memory starts at the byte `offset >> 3` from the address (a register offset is
+/// a signed bit count) and may run into the next bytes; only the bits of the field change.
+#[test]
+fn bit_fields_in_memory() {
+    let mem = [(A0_, 0x1234_5678), (A0_ + 4, 0xdead_beef)];
+    // bfextu (a0){4:8},d1.
+    let (out, _, _) = run_one(&[0xe9, 0xd0, 0x11, 0x08], &[(A0, A0_)], &mem);
+    assert_eq!(reg(&out, D1), 0x23);
+    // bfextu (a0){d2:8},d1 with a0 at the second long and d2 = -4: it starts in the last byte of the
+    // first one (0x78) at bit 4: its low nibble, then the high nibble of 0xde: 0x8d.
+    let (out, _, _) = run_one(&[0xe9, 0xd0, 0x18, 0x88], &[(A0, A0_ + 4), (D2, 0xffff_fffc)], &mem);
+    assert_eq!(reg(&out, D1), 0x8d);
+    // bfins d1,(a0){4:8}: 0xff over the low nibble of byte 0 and the high nibble of byte 1.
+    let (out, mut memory, _) = run_one(&[0xef, 0xd0, 0x11, 0x08], &[(A0, A0_), (D1, 0xff)], &mem);
+    let _ = out;
+    assert_eq!(long_at(&mut memory, A0_), 0x1ff4_5678);
+    assert_eq!(long_at(&mut memory, A0_ + 4), 0xdead_beef, "the bytes after the field are intact");
+    // bfffo (a0){d2:8},d1 with d2 = 8: the byte 0x34 = 0011 0100, offset 8 + 2 zeros.
+    let (out, _, _) = run_one(&[0xed, 0xd0, 0x18, 0x88], &[(A0, A0_), (D2, 8)], &mem);
+    assert_eq!(reg(&out, D1), 10);
+}

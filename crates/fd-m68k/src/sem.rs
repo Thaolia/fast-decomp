@@ -4,7 +4,7 @@
 
 use fd_ir::{Inst, IntCC, MemEffect, RegId, SiteData, TrapKind, Ty, UndefReason, UnknownReason};
 
-use crate::insn::{Base, Cond, Ea, Index, Indexed, Insn, Op, Operand, Size};
+use crate::insn::{Base, BfValue, Cond, Ea, Index, Indexed, Insn, Op, Operand, Size};
 use crate::lift::Lifter;
 use crate::regs::{self, CCR_SET, FPU_SET, GPR_SET, SYSTEM_SET, gpr};
 
@@ -650,6 +650,14 @@ impl Lifter<'_, '_, '_> {
                 self.set_logic_flags(p);
             }
             Op::Divu | Op::Divs | Op::Divul | Op::Divsl if size == Size::Long => return self.divide_long(i),
+            Op::Bftst
+            | Op::Bfextu
+            | Op::Bfexts
+            | Op::Bfffo
+            | Op::Bfchg
+            | Op::Bfclr
+            | Op::Bfset
+            | Op::Bfins => return self.bit_field(i),
             Op::Divu | Op::Divs if size == Size::Word => {
                 let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
                 self.divide_word(src, r, i.op == Op::Divs);
@@ -898,6 +906,165 @@ impl Lifter<'_, '_, '_> {
         self.set_flag(regs::ZF, z);
         self.set_flag(regs::VF, overflow);
         self.set_flag_const(regs::CF, false);
+    }
+
+    /// The eight bit field instructions. The field is `width` bits (1 to 32, a register's value
+    /// modulo 32 with 0 meaning 32) from bit `offset`, counted from the most significant bit.
+    /// In a data register the offset is taken modulo 32 and the field wraps around the register. In
+    /// memory the offset is a signed bit count from the address: the field starts in the byte
+    /// `offset >> 3` and, at 32 bits, spans up to five bytes. All five are read, and the five are
+    /// written back by an instruction that changes the field (the bytes outside it keep their
+    /// value). N and Z are those of the field (`bfins`: of the inserted value), V and C are cleared.
+    /// `bfffo` of a register with a register offset stays unknown (the PRM does not say whether the
+    /// result adds the offset or its value modulo 32).
+    fn bit_field(&mut self, i: Insn) -> bool {
+        let (target, field, source) =
+            if i.op == Op::Bfins { (i.ops[1], i.ops[2], i.ops[0]) } else { (i.ops[0], i.ops[1], i.ops[2]) };
+        let (Some(ea), Operand::BitField { offset, width }) = (Self::ea_of(target), field) else {
+            return false;
+        };
+        let dn = match source {
+            Operand::Ea(Ea::D(r)) => Some(r),
+            _ => None,
+        };
+        let register = match ea {
+            Ea::D(t) => Some(t),
+            _ => None,
+        };
+        if i.op == Op::Bfffo && register.is_some() && matches!(offset, BfValue::D(_)) {
+            return false;
+        }
+        let off = match offset {
+            BfValue::Imm(n) => self.c32(u32::from(n)),
+            BfValue::D(r) => self.get(gpr(r)),
+        };
+        let wid = match width {
+            BfValue::Imm(n) => self.c32(u32::from(n)),
+            BfValue::D(r) => {
+                let d = self.get(gpr(r));
+                let low = self.c32(31);
+                let m = self.b.and(d, low);
+                let is_zero = self.is_zero(m);
+                let full = self.c32(32);
+                self.b.select(is_zero, full, m)
+            }
+        };
+        let thirty_two = self.c32(32);
+        let unused = self.b.sub(thirty_two, wid);
+        let ones = self.c32(u32::MAX);
+        let mask = self.b.lshr(ones, unused);
+        // Where the field is, and its value (`width` bits, zero-extended).
+        enum Home {
+            Reg { t: u8, o: Inst, rot: Inst },
+            Mem { addr: Inst, window: Inst, shift: Inst },
+        }
+        let (home, value, offset_used) = if let Some(t) = register {
+            let d = self.get(gpr(t));
+            let low = self.c32(31);
+            let o = self.b.and(off, low);
+            let rot = self.b.rol(d, o);
+            let value = self.b.lshr(rot, unused);
+            (Home::Reg { t, o, rot }, value, o)
+        } else {
+            let base = self.address_of(ea);
+            let three = self.c32(3);
+            let bytes = self.b.ashr(off, three);
+            let addr = self.b.add(base, bytes);
+            let seven = self.c32(7);
+            let bit = self.b.and(off, seven);
+            let high = self.b.load(Ty::I32, addr);
+            let four = self.c32(4);
+            let last_at = self.b.add(addr, four);
+            let last = self.b.load(Ty::I8, last_at);
+            let high = self.b.zext(Ty::I64, high);
+            let last = self.b.zext(Ty::I64, last);
+            let eight = self.c(Ty::I64, 8);
+            let high = self.b.shl(high, eight);
+            let window = self.b.or(high, last);
+            let forty = self.c(Ty::I64, 40);
+            let bit64 = self.b.zext(Ty::I64, bit);
+            let wid64 = self.b.zext(Ty::I64, wid);
+            let skipped = self.b.add(bit64, wid64);
+            let shift = self.b.sub(forty, skipped);
+            let moved = self.b.lshr(window, shift);
+            let mask64 = self.b.zext(Ty::I64, mask);
+            let field64 = self.b.and(moved, mask64);
+            let value = self.b.trunc(Ty::I32, field64);
+            (Home::Mem { addr, window, shift }, value, off)
+        };
+        let new_value = match i.op {
+            Op::Bfchg => Some(self.b.xor(value, mask)),
+            Op::Bfclr => Some(self.c32(0)),
+            Op::Bfset => Some(mask),
+            Op::Bfins => {
+                let Some(r) = dn else { return false };
+                let d = self.get(gpr(r));
+                Some(self.b.and(d, mask))
+            }
+            _ => None,
+        };
+        // Flags: of the inserted value for `bfins`, of the field otherwise.
+        let tested = if i.op == Op::Bfins { new_value.unwrap_or(value) } else { value };
+        let one = self.c32(1);
+        let top = self.b.sub(wid, one);
+        let top_bit = self.b.lshr(tested, top);
+        let top_bit = self.b.and(top_bit, one);
+        let zero = self.c32(0);
+        let n = self.b.icmp(IntCC::Ne, top_bit, zero);
+        let z = self.is_zero(tested);
+        self.set_flag(regs::NF, n);
+        self.set_flag(regs::ZF, z);
+        self.set_flag_const(regs::VF, false);
+        self.set_flag_const(regs::CF, false);
+        // What goes to the data register.
+        match (i.op, dn) {
+            (Op::Bfextu, Some(r)) => self.set(gpr(r), value),
+            (Op::Bfexts, Some(r)) => {
+                let up = self.b.shl(value, unused);
+                let signed = self.b.ashr(up, unused);
+                self.set(gpr(r), signed);
+            }
+            (Op::Bfffo, Some(r)) => {
+                let leading = self.b.clz(value);
+                let zeros = self.b.sub(leading, unused);
+                let result = self.b.add(offset_used, zeros);
+                self.set(gpr(r), result);
+            }
+            _ => {}
+        }
+        // The field written back.
+        if let Some(new_value) = new_value {
+            let new_value = self.b.and(new_value, mask);
+            match home {
+                Home::Reg { t, o, rot } => {
+                    let place = self.b.shl(mask, unused);
+                    let keep = self.b.not(place);
+                    let kept = self.b.and(rot, keep);
+                    let put = self.b.shl(new_value, unused);
+                    let rotated = self.b.or(kept, put);
+                    let back = self.b.ror(rotated, o);
+                    self.set(gpr(t), back);
+                }
+                Home::Mem { addr, window, shift } => {
+                    let mask64 = self.b.zext(Ty::I64, mask);
+                    let place = self.b.shl(mask64, shift);
+                    let keep = self.b.not(place);
+                    let kept = self.b.and(window, keep);
+                    let value64 = self.b.zext(Ty::I64, new_value);
+                    let put = self.b.shl(value64, shift);
+                    let merged = self.b.or(kept, put);
+                    let eight = self.c(Ty::I64, 8);
+                    let high = self.b.lshr(merged, eight);
+                    let high = self.b.trunc(Ty::I32, high);
+                    let last = self.b.trunc(Ty::I8, merged);
+                    self.b.store(addr, high);
+                    let four = self.c32(4);
+                    let last_at = self.b.add(addr, four);
+                    self.b.store(last_at, last);
+                }
+            }
+        }
+        true
     }
 
     /// `divu.l`/`divs.l`/`divul.l`/`divsl.l`. The forms: `<ea>,Dq` (32 by 32 bits, the quotient in
