@@ -328,6 +328,28 @@ fn kickstart_roms_are_mapped_where_the_cpu_sees_them() {
     }
 }
 
+/// A ROM that starts with the vector table the CPU reads at reset (the stack pointer, then the
+/// program counter) instead of a Kickstart header: another firmware for the same machine. It is
+/// mapped like a Kickstart, and the checks that only a Kickstart has (the checksum, the size
+/// long) are not made.
+#[test]
+fn a_rom_that_starts_with_the_reset_vectors_is_mapped_like_a_kickstart() {
+    let mut rom = Rom::new(512 << 10);
+    rom.bytes[..0x10].fill(0);
+    rom.put32(0, 0x8000);
+    rom.put32(4, 0xf8_0010);
+    let image = Image::parse(rom.bytes.clone()).unwrap();
+    assert_eq!((image.format(), image.arch(), image.abi()), (Format::AmigaRom, Arch::M68k, Abi::AmigaOs));
+    assert_eq!(image.warnings(), [], "no Kickstart checksum to check");
+    assert_eq!((image.image_base(), image.entry()), (0xf8_0000, Some(0xf8_0010)));
+    // Not a ROM: a stack in the ROM's own block, an odd program counter, a program counter in RAM.
+    for (sp, pc) in [(0xf8_1000u32, 0xf8_0010u32), (0x8000, 0xf8_0011), (0x8000, 0x0001_0000)] {
+        rom.put32(0, sp);
+        rom.put32(4, pc);
+        assert!(Image::parse(rom.bytes.clone()).is_err(), "{sp:#x} {pc:#x}");
+    }
+}
+
 #[test]
 fn rom_tags_seed_functions_and_name_them() {
     let image = Image::parse(Rom::new(256 << 10).bytes).unwrap();

@@ -7,6 +7,11 @@
 //! block that holds this PC (`$FC0000` or `$F80000`). Two checks report a damaged or patched
 //! image without refusing it: the checksum (the sum of every long word with the carries added
 //! back in is `$FFFFFFFF`) and the size long 20 bytes before the end.
+//!
+//! Another firmware for the same machine starts with the vectors the CPU reads at reset instead:
+//! the initial stack pointer (an even address in RAM), then the initial PC (an even address in the
+//! ROM's own block, at `$E00000` or above). It is mapped the same way, without the two checks that
+//! only a Kickstart passes.
 
 use crate::build::{Builder, SectionRow};
 use crate::read;
@@ -23,9 +28,25 @@ fn signature(head: [u8; 4]) -> bool {
 
 pub(crate) fn is_rom(data: &[u8]) -> bool {
     match data {
-        [a, b, c, d, ..] => SIZES.contains(&data.len()) && signature([*a, *b, *c, *d]),
+        [a, b, c, d, ..] => {
+            (SIZES.contains(&data.len()) && signature([*a, *b, *c, *d])) || is_vector_rom(data)
+        }
         _ => false,
     }
+}
+
+/// The reset vectors of a ROM that has no Kickstart header: a stack pointer in RAM and a program
+/// counter inside the block the ROM is mapped at, both even.
+fn is_vector_rom(data: &[u8]) -> bool {
+    let (Some(sp), Some(pc)) = (read::u32_be(data, 0), read::u32_be(data, 4)) else { return false };
+    let size = data.len() as u32;
+    SIZES.contains(&data.len())
+        && sp != 0
+        && sp & 1 == 0
+        && sp < 0xe0_0000
+        && pc & 1 == 0
+        && (0xe0_0000..0x100_0000).contains(&pc)
+        && (pc & !(size - 1)) + size <= 0x100_0000
 }
 
 /// A Kickstart whose 16-bit words have their two bytes exchanged (some ROM readers write that).
@@ -68,11 +89,13 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     });
     b.entry(pc, EntryKind::Main);
 
-    if checksum(data) != 0xFFFF_FFFF {
-        b.warn(Table::Headers, "Kickstart checksum does not match", size - 24);
-    }
-    if read::u32_be(data, size - 20).map(u64::from) != Some(size) {
-        b.warn(Table::Headers, "Kickstart size field does not match the file size", size - 20);
+    if signature([data[0], data[1], data[2], data[3]]) {
+        if checksum(data) != 0xFFFF_FFFF {
+            b.warn(Table::Headers, "Kickstart checksum does not match", size - 24);
+        }
+        if read::u32_be(data, size - 20).map(u64::from) != Some(size) {
+            b.warn(Table::Headers, "Kickstart size field does not match the file size", size - 20);
+        }
     }
     crate::romtag::scan(&mut b);
     Ok(b)
