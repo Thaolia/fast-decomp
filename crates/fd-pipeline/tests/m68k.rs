@@ -1083,3 +1083,13 @@ fn a_table_guarded_by_signed_comparisons_is_bounded() {
     let c = text_at(&session, session.program().functions().next().unwrap().entry().0);
     assert!(c.contains("switch"), "{c}");
 }
+
+/// A switch whose cases start at 257 (`offtab.s`): two signed comparisons hold the selector between
+/// 257 and 262, and `subi.l #257` rebases it before it is doubled. The six entries are the table.
+#[test]
+fn a_selector_rebased_after_its_guards_indexes_a_bounded_table() {
+    let session = open("offtab");
+    let stats = session.program().stats();
+    assert_eq!((stats.jump_tables, stats.jump_tables_unproven), (1, 0));
+    assert!(session.program().functions().all(|f| !f.has_unresolved_jump()));
+}

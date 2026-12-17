@@ -593,8 +593,19 @@ fn guard_entries(before: &[(Insn, Option<ChainExit>)], reg: u8, long: bool, scal
         let Some((guarded, size, max)) = guard_max(&before[..i], insn.cond, exit == ChainExit::Taken) else {
             continue;
         };
+        // The selector may be rebased before it indexes: `subi.l #lo,dn` after a guard that holds
+        // it between `lo` and `max` leaves it between zero and `max - lo`.
+        let (mut start, mut max) = (i + 1, max);
+        if let (Guarded::Reg(g), Size::Long) = (guarded, size)
+            && let Some(j) = (i + 1..before.len()).find(|&j| writes(&before[j].0, g))
+            && let Some(k) = subtracted_constant(&before[j].0, g)
+            && max >= k
+            && lower_bound(&before[..j], g).is_some_and(|(lo, _)| lo >= k)
+        {
+            (start, max) = (j + 1, max - k);
+        }
         let factor =
-            multiple_after_within(&before[i + 1..], guarded, size, usize::from(reg), u64::from(max))?;
+            multiple_after_within(&before[start..], guarded, size, usize::from(reg), u64::from(max))?;
         // A word index is the whole register only while the doubled value is a positive word.
         if factor.checked_mul(u64::from(scale)) == Some(2) && (long || 2 * u64::from(max) < 0x8000) {
             return Some(u64::from(max) + 1);
@@ -843,7 +854,52 @@ fn clobbers(insn: &Insn, reg: usize) -> bool {
 /// non-negative (see [`non_negative`]).
 fn signed_bound_applies(before: &[(Insn, Option<ChainExit>)], guarded: Guarded, size: Size, n: u32) -> bool {
     let (Guarded::Reg(reg), Size::Long, true) = (guarded, size, n < 0x8000_0000) else { return false };
-    non_negative(&before[..before.len().saturating_sub(1)], reg)
+    let path = &before[..before.len().saturating_sub(1)];
+    non_negative(path, reg) || matches!(lower_bound(path, reg), Some((lo, true)) if lo < 0x8000_0000)
+}
+
+/// The constant the path that ends with `before` shows the long register `reg` to be at least, and
+/// whether that bound is a signed one: `cmpi.l #lo,reg` and the branch that leaves the path when
+/// the register is smaller (`blt` or `bcs` not taken, `bge` or `bcc` taken), with nothing after
+/// the branch that writes the register.
+fn lower_bound(before: &[(Insn, Option<ChainExit>)], reg: usize) -> Option<(u32, bool)> {
+    for i in (1..before.len()).rev() {
+        let (insn, exit) = before[i];
+        let (Op::Bcc, Some(exit @ (ChainExit::Taken | ChainExit::NotTaken))) = (insn.op, exit) else {
+            if writes(&insn, reg) {
+                return None;
+            }
+            continue;
+        };
+        let held = match (insn.cond, exit) {
+            (Cond::Lt, ChainExit::NotTaken) | (Cond::Ge, ChainExit::Taken) => Some(true),
+            (Cond::Cs, ChainExit::NotTaken) | (Cond::Cc, ChainExit::Taken) => Some(false),
+            _ => None,
+        };
+        let (cmp, _) = before[i - 1];
+        if let (Some(signed), Op::Cmpi, Size::Long, Operand::Ea(Ea::Imm(imm)), Operand::Ea(Ea::D(r))) =
+            (held, cmp.op, cmp.size, cmp.ops[0], cmp.ops[1])
+            && usize::from(r) == reg
+        {
+            return Some((imm.value as u32, signed));
+        }
+    }
+    None
+}
+
+/// The constant `insn` subtracts from the long register `reg` (`subi.l #n,reg`, `subq.l #n,reg`).
+fn subtracted_constant(insn: &Insn, reg: usize) -> Option<u32> {
+    if insn.size != Size::Long
+        || reg_of(insn.ops[1]) != Some(reg)
+        || !matches!(insn.ops[1], Operand::Ea(Ea::D(_)))
+    {
+        return None;
+    }
+    match (insn.op, insn.ops[0]) {
+        (Op::Subi, Operand::Ea(Ea::Imm(imm))) => Some(imm.value as u32),
+        (Op::Subq, Operand::Quick(n)) => u32::try_from(n).ok(),
+        _ => None,
+    }
 }
 
 /// Whether the path that ends with `before` leaves the long register `reg` non-negative: the last
