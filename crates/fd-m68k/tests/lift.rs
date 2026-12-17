@@ -36,6 +36,7 @@ use fd_ir::{EventKind, HashOracle, Interp, Memory, RegId, RegState, Trace, TrapK
 const D0: RegId = RegId(0);
 const D1: RegId = RegId(1);
 const A0: RegId = RegId(8);
+const A1: RegId = RegId(9);
 const A6: RegId = RegId(14);
 const SP: RegId = RegId(15);
 const NF: RegId = RegId(17);
@@ -374,4 +375,26 @@ fn bit_fields_in_memory() {
     // bfffo (a0){d2:8},d1 with d2 = 8: the byte 0x34 = 0011 0100, offset 8 + 2 zeros.
     let (out, _, _) = run_one(&[0xed, 0xd0, 0x18, 0x88], &[(A0, A0_), (D2, 8)], &mem);
     assert_eq!(reg(&out, D1), 10);
+}
+
+/// `move16` copies one 16-byte line; both addresses are cut down to a multiple of 16, and a
+/// postincremented register moves on by 16.
+#[test]
+fn move16_copies_an_aligned_line() {
+    let line = [(0x2000, 0x1111_1111), (0x2004, 0x2222_2222), (0x2008, 0x3333_3333), (0x200c, 0x4444_4444)];
+    // move16 (a0)+,(a1)+ with both registers inside their lines.
+    let (out, mut memory, _) = run_one(&[0xf6, 0x20, 0x90, 0x00], &[(A0, 0x2008), (A1, 0x3004)], &line);
+    assert_eq!((reg(&out, A0), reg(&out, A1)), (0x2018, 0x3014));
+    for (k, (_, value)) in line.iter().enumerate() {
+        assert_eq!(long_at(&mut memory, 0x3000 + 4 * k as u32), *value);
+    }
+    // move16 (a0),$4000.l: no postincrement.
+    let (out, mut memory, _) = run_one(&[0xf6, 0x10, 0x00, 0x00, 0x40, 0x00], &[(A0, 0x200d)], &line);
+    assert_eq!(reg(&out, A0), 0x200d);
+    assert_eq!(long_at(&mut memory, 0x400c), 0x4444_4444);
+    // move16 $2000.l,(a0)+: into the line of a0, which then moves by 16.
+    let (out, mut memory, _) = run_one(&[0xf6, 0x08, 0x00, 0x00, 0x20, 0x00], &[(A0, 0x5003)], &line);
+    assert_eq!(reg(&out, A0), 0x5013);
+    assert_eq!(long_at(&mut memory, 0x5000), 0x1111_1111);
+    assert_eq!(long_at(&mut memory, 0x500c), 0x4444_4444);
 }

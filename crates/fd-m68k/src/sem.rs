@@ -650,6 +650,7 @@ impl Lifter<'_, '_, '_> {
                 self.set_logic_flags(p);
             }
             Op::Divu | Op::Divs | Op::Divul | Op::Divsl if size == Size::Long => return self.divide_long(i),
+            Op::Move16 => return self.move16(i),
             Op::Bftst
             | Op::Bfextu
             | Op::Bfexts
@@ -906,6 +907,47 @@ impl Lifter<'_, '_, '_> {
         self.set_flag(regs::ZF, z);
         self.set_flag(regs::VF, overflow);
         self.set_flag_const(regs::CF, false);
+    }
+
+    /// `move16`: one 16-byte line from the source to the destination, both addresses cut down to a
+    /// multiple of 16; a postincremented register moves on by 16. With the same register at both
+    /// ends of `(ax)+,(ay)+` the manual leaves the result open: that form stays unknown.
+    fn move16(&mut self, i: Insn) -> bool {
+        let (Operand::Ea(src), Operand::Ea(dst)) = (i.ops[0], i.ops[1]) else { return false };
+        if matches!((src, dst), (Ea::PostInc(a), Ea::PostInc(b)) if a == b) {
+            return false;
+        }
+        let mut addresses = [None, None];
+        for (k, ea) in [src, dst].into_iter().enumerate() {
+            let address = match ea {
+                Ea::PostInc(r) | Ea::Ind(r) => self.get(gpr(r)),
+                Ea::AbsL(a) => self.c32(a),
+                _ => return false,
+            };
+            let line = self.c32(!15);
+            addresses[k] = Some(self.b.and(address, line));
+        }
+        let [Some(from), Some(to)] = addresses else { return false };
+        let mut words = [from; 4];
+        for (k, word) in words.iter_mut().enumerate() {
+            let step = self.c32(4 * k as u32);
+            let at = self.b.add(from, step);
+            *word = self.b.load(Ty::I32, at);
+        }
+        for (k, word) in words.into_iter().enumerate() {
+            let step = self.c32(4 * k as u32);
+            let at = self.b.add(to, step);
+            self.b.store(at, word);
+        }
+        for ea in [src, dst] {
+            if let Ea::PostInc(r) = ea {
+                let old = self.get(gpr(r));
+                let sixteen = self.c32(16);
+                let next = self.b.add(old, sixteen);
+                self.set(gpr(r), next);
+            }
+        }
+        true
     }
 
     /// The eight bit field instructions. The field is `width` bits (1 to 32, a register's value
