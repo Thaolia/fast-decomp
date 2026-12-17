@@ -853,18 +853,25 @@ fn signed_bound_applies(before: &[(Insn, Option<ChainExit>)], guarded: Guarded, 
 fn non_negative(before: &[(Insn, Option<ChainExit>)], reg: usize) -> bool {
     for i in (0..before.len()).rev() {
         let (insn, exit) = before[i];
-        let passes = matches!(
+        let on_n = matches!(
             (insn.op, insn.cond, exit),
             (Op::Bcc, Cond::Mi, Some(ChainExit::NotTaken)) | (Op::Bcc, Cond::Pl, Some(ChainExit::Taken))
         );
-        if passes {
+        // `blt` / `bge` read `N` xor `V`: the same as `N` after an instruction that clears `V`.
+        let on_signed = matches!(
+            (insn.op, insn.cond, exit),
+            (Op::Bcc, Cond::Lt, Some(ChainExit::NotTaken)) | (Op::Bcc, Cond::Ge, Some(ChainExit::Taken))
+        );
+        if on_n || on_signed {
             let Some(&(setter, _)) = i.checked_sub(1).and_then(|j| before.get(j)) else { return false };
             let sets_n = setter.size == Size::Long
                 && match setter.op {
-                    Op::Sub | Op::Subi | Op::Subq | Op::Add | Op::Addi | Op::Addq | Op::Move => {
+                    Op::Move => reg_of(setter.ops[1]) == Some(reg),
+                    Op::Tst => reg_of(setter.ops[0]) == Some(reg),
+                    // These may set `V`: only `N` alone says the result is negative.
+                    Op::Sub | Op::Subi | Op::Subq | Op::Add | Op::Addi | Op::Addq if !on_signed => {
                         reg_of(setter.ops[1]) == Some(reg)
                     }
-                    Op::Tst => reg_of(setter.ops[0]) == Some(reg),
                     _ => false,
                 };
             return sets_n;

@@ -1070,3 +1070,16 @@ fn a_jump_through_an_address_register_with_the_stack_balanced_is_a_tail_call() {
     let call = text(&session, "_call");
     assert!(!call.contains("__indirect_jump"), "{call}");
 }
+
+/// A switch guarded by a pair of signed comparisons (`signedtab.s`): the selector comes from a
+/// `move.l`, whose flags a `blt` reads as the sign, and a `cmp.l` against a register that holds the
+/// largest case bounds the other side. The table has six entries and no unresolved jump is left.
+#[test]
+fn a_table_guarded_by_signed_comparisons_is_bounded() {
+    let session = open("signedtab");
+    let stats = session.program().stats();
+    assert_eq!((stats.jump_tables, stats.jump_tables_unproven), (1, 0));
+    assert!(session.program().functions().all(|f| !f.has_unresolved_jump()));
+    let c = text_at(&session, session.program().functions().next().unwrap().entry().0);
+    assert!(c.contains("switch"), "{c}");
+}
