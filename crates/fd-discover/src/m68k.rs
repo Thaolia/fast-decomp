@@ -244,6 +244,7 @@ impl Isa for M68k {
     type Cursor<'a> = M68kCursor<'a>;
     const OVERLAPPING_ENTRIES: bool = true;
     const DETACHED_CODE_IS_CODE: bool = true;
+    const RELATIVE_POINTER_TAIL_CALLS: bool = true;
     const EXCEPTION_RETURN_ENDS_CODE: bool = true;
     const ODD_ADDRESSES: bool = false;
     const PADDING_BEFORE_ABSOLUTE_CANDIDATES: bool = false;

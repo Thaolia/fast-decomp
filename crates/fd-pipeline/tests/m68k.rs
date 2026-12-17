@@ -1061,12 +1061,14 @@ fn the_pieces_a_call_by_return_address_used_to_split_off_are_one_function() {
 /// A jump through an address register that no table feeds (`regjump.s`): `_call` restores what it
 /// saved and jumps to the routine it loaded, with the stack as it found it, a tail call through
 /// the register. `_leave` jumps to the address it popped (the stack is below where it found it): a
-/// return, which stays an unresolved jump.
+/// return, which stays an unresolved jump. Nothing says what the stack held when `hidden` was
+/// entered (no caller, found by its code alone); it pushes two registers and pops them before its
+/// jump, which leaves the stack where it started: a tail call too.
 #[test]
 fn a_jump_through_an_address_register_with_the_stack_balanced_is_a_tail_call() {
     let session = open("regjump");
     let flagged: Vec<bool> = session.program().functions().map(|f| f.has_unresolved_jump()).collect();
-    assert_eq!(flagged, [false, true], "_call, _leave");
+    assert_eq!(flagged, [false, true, false], "_call, _leave, hidden");
     let call = text(&session, "_call");
     assert!(!call.contains("__indirect_jump"), "{call}");
 }

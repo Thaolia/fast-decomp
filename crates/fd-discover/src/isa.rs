@@ -248,6 +248,13 @@ pub(crate) trait Isa {
     /// ends in a call whose callee is not yet known to never return decodes into data after it).
     const DETACHED_CODE_IS_CODE: bool = false;
 
+    /// Whether a jump through a register with the stack where the routine found it is a tail call
+    /// even when nothing says what the stack held at the routine's entry (a candidate found by
+    /// the scan of the gaps or by a pointer): the depth is then taken from the routine's own
+    /// first instruction, so a jump that follows pops of what the routine pushed is balanced,
+    /// and one that pops the return address is not.
+    const RELATIVE_POINTER_TAIL_CALLS: bool = false;
+
     /// Whether the instruction that returns from an exception (m68k `rte`) ends a function in any
     /// image, not only in a system's own code: a program installs handlers of its own (an interrupt
     /// level, a trap vector) and nothing calls them, and they end with it.

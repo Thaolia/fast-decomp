@@ -1264,15 +1264,34 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         targets
     }
 
+    /// The depths again with the entry at zero, for an entry whose depth nothing tells
+    /// ([`Isa::RELATIVE_POINTER_TAIL_CALLS`]); `None` when the depths already are the ones of an
+    /// entry at zero.
+    fn relative_depths(&self) -> Option<Depths> {
+        if !I::RELATIVE_POINTER_TAIL_CALLS
+            || self.ctx.entry_depth.get(&self.entry).copied() != Some(crate::depth::UNKNOWN)
+        {
+            return None;
+        }
+        let entry = self.block_at(self.entry)?;
+        let ops: Vec<(u32, StackOp)> =
+            self.stack_ops.iter().copied().filter(|op| !matches!(op.1, StackOp::Anchor(_))).collect();
+        let mut depths = Depths::default();
+        depths.analyze(&self.blocks, Some(entry), 0, &ops, |index, f| self.for_successors(index, f));
+        Some(depths)
+    }
+
     /// Classifies the unresolved indirect jumps whose target has the shape of a code pointer
     /// and that leave with the stack at its entry depth as tail calls through that pointer: a
     /// jump at any other or an unknown depth stays `IndirectJump`. Returns how many.
     fn classify_indirect_tail_calls(&mut self) -> u32 {
+        let relative = self.relative_depths();
+        let at_end = relative.as_ref().map_or(&self.depths.at_end, |d| &d.at_end);
         let mut count = 0;
         for (index, block) in self.blocks.iter_mut().enumerate() {
             if block.kind() == Kind::IndirectJump
                 && block.payload & unresolved::POINTER != 0
-                && self.depths.at_end[index] == 0
+                && at_end[index] == 0
             {
                 block.set_kind(Kind::TailCall);
                 block.payload = NONE;
