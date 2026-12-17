@@ -28,7 +28,9 @@ decodes the result with fast-decomp and keeps a mark only where the code needs i
   - inside a decoded instruction the long is an operand (`jsr $60000.l`, `move.l #$60b8e,$80(a6)`,
     `lea $bf0.l,a0`) only if the instruction's text shows the relocated address; `btst #6,2(a6)` is
     `082e 0006 0002`, whose last two words look like the address $60002, and loses its mark;
-  - outside every decoded instruction (data: pointer tables, structures) the mark stays.
+  - overlapping no decoded instruction (data: pointer tables, structures) the mark stays; one that
+    overlaps an instruction without being its operand (the padding word before a function and its
+    first opcode, `0000 48e7`) goes too.
 
 Dropping a mark changes what discovery finds, so this repeats until no mark falls. What stays wrong:
 a data long that merely looks like an address (a bitmap word pair) is relocated, which is harmless to
@@ -153,15 +155,23 @@ def refine(fd, path, regions, entry_region, entry_offset, relocs):
         for i in range(len(regions)):
             for offset, (target, value) in list(relocs[i].items()):
                 at = bases[i] + offset
-                k = bisect.bisect_right(starts, at) - 1
-                if k < 0:
+                # The decoded instructions that overlap the four bytes: none, the long is data.
+                k = max(bisect.bisect_right(starts, at) - 1, 0)
+                touching = []
+                while k < len(instructions) and instructions[k][0] < at + 4:
+                    address, length, text = instructions[k]
+                    if address + length > at:
+                        touching.append((address, length, text))
+                    k += 1
+                if not touching:
                     continue
-                address, length, text = instructions[k]
-                if at >= address + length:
-                    continue  # no instruction there: data
-                if at - address < 2 or not re.search(r'\$%x\b' % (bases[target] + value), text):
-                    del relocs[i][offset]
-                    dropped += 1
+                # Else it is an operand: inside one instruction's extension words, shown relocated.
+                if len(touching) == 1:
+                    address, length, text = touching[0]
+                    if at - address >= 2 and at + 4 <= address + length and re.search(r'\$%x\b' % (bases[target] + value), text):
+                        continue
+                del relocs[i][offset]
+                dropped += 1
         print(f'amiga_disk_image: {sum(len(r) for r in relocs)} pointers, {dropped} dropped', file=sys.stderr)
         if not dropped:
             return
