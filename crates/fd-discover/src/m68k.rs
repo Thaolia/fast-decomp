@@ -27,11 +27,16 @@ pub(crate) struct M68kCursor<'a> {
     va: u64,
     pos: usize,
     insn: Option<Insn>,
+    /// The two instructions decoded before it since the last `seek`.
+    before: [Option<Insn>; 2],
+    /// The `rts` just decoded ends a [`fd_m68k::ReturnCall`].
+    return_call: bool,
 }
 
 impl Cursor for M68kCursor<'_> {
     fn seek(&mut self, offset: usize) {
         self.pos = offset;
+        self.before = [None, None];
     }
 
     fn step(&mut self) -> Step {
@@ -44,11 +49,24 @@ impl Cursor for M68kCursor<'_> {
             // the call).
             self.pos = at + len;
             self.insn = None;
+            self.return_call = false;
+            self.before = [None, None];
             return Step { len: len as u32, flow: Flow::Trap(Trap::Break) };
         }
         let Ok(insn) = fd_m68k::decode(rest, pc) else { return self.invalid() };
         self.pos = at + usize::from(insn.len);
+        // `pea cont(pc) ; move.l callee,-(a7) ; rts` calls the callee and goes on at `cont`: the
+        // `rts` is a jump there.
+        let continuation = match self.before {
+            [Some(pea), Some(push)] if insn.op == Op::Rts => fd_m68k::return_call(&pea, &push, &insn),
+            _ => None,
+        };
+        self.return_call = continuation.is_some();
+        self.before = [self.before[1], Some(insn)];
         self.insn = Some(insn);
+        if let Some(call) = continuation {
+            return Step { len: u32::from(insn.len), flow: Flow::Jump(u64::from(call.continuation)) };
+        }
         let flow = match insn.flow {
             MFlow::Next => Flow::Next,
             MFlow::Jump(t) => Flow::Jump(u64::from(t)),
@@ -113,6 +131,10 @@ impl Cursor for M68kCursor<'_> {
     }
 
     fn stack_op(&mut self) -> Option<StackOp> {
+        // The two pushes of the call are popped, the callee's return pops the address pushed first.
+        if self.return_call {
+            return Some(StackOp::Grow(-8));
+        }
         stack_op(self.insn.as_ref()?)
     }
 }
@@ -120,6 +142,8 @@ impl Cursor for M68kCursor<'_> {
 impl M68kCursor<'_> {
     fn invalid(&mut self) -> Step {
         self.insn = None;
+        self.return_call = false;
+        self.before = [None, None];
         Step { len: 0, flow: Flow::Invalid }
     }
 }
@@ -236,7 +260,7 @@ impl Isa for M68k {
     }
 
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> M68kCursor<'a> {
-        M68kCursor { bytes, va, pos: 0, insn: None }
+        M68kCursor { bytes, va, pos: 0, insn: None, before: [None, None], return_call: false }
     }
 
     /// Words of `nop`, `$0000` and `$FFFF`: what assemblers and ROM builders pad with.

@@ -10,7 +10,8 @@ use fd_ir::{
 };
 
 use crate::decode::decode;
-use crate::insn::{Base, Ea, Flow, Index, Indexed, Insn, Op, Operand};
+use crate::idiom::{ReturnCall, return_call};
+use crate::insn::{Base, Ea, Flow, Index, Indexed, Insn, Op, Operand, Size};
 use crate::regs::{self, CCR_SET, ISA};
 
 /// Lifting options.
@@ -195,6 +196,18 @@ fn lift_block(lifter: &mut Lifter<'_, '_, '_>, graph: &FuncGraph, id: FgBlock, s
     };
     let mut calls = graph.calls(id).iter().peekable();
     for k in 0..count {
+        if k + 3 == count && stop.is_none() && data.end_kind == BlockEnd::Jump {
+            let at = (first + k) as usize;
+            let [pea, push, rts] =
+                [lifter.scratch.insts[at], lifter.scratch.insts[at + 1], lifter.scratch.insts[at + 2]];
+            if let (Some(call), [edge]) = (return_call(&pea, &push, &rts), graph.succs(id)) {
+                lifter.b.set_va(Va(u64::from(pea.pc)));
+                lift_return_call(lifter, &push, &rts, call, ir_block(edge.target));
+                stats.machine_insts += 3;
+                stats.exact += 3;
+                return;
+            }
+        }
         let insn = lifter.scratch.insts[(first + k) as usize];
         lifter.insn = Some(insn);
         lifter.b.set_va(Va(u64::from(insn.pc)));
@@ -422,8 +435,19 @@ fn lift_call(lifter: &mut Lifter<'_, '_, '_>, site: Option<&CallSite>, last_nore
         Flow::Call(t) => Some(Va(u64::from(t))),
         _ => None,
     });
-    let mut noreturn = site.is_some_and(|site| site.noreturn) || last_noreturn;
-    let spec = lifter.resolver.and_then(|resolver| resolver.resolve(Va(u64::from(insn.pc)), direct, false));
+    let noreturn = site.is_some_and(|site| site.noreturn) || last_noreturn;
+    emit_call(lifter, Va(u64::from(insn.pc)), target, direct, noreturn)
+}
+
+/// The call to `target` made by the instruction at `pc`.
+fn emit_call(
+    lifter: &mut Lifter<'_, '_, '_>,
+    pc: Va,
+    target: Inst,
+    direct: Option<Va>,
+    mut noreturn: bool,
+) -> Outcome {
+    let spec = lifter.resolver.and_then(|resolver| resolver.resolve(pc, direct, false));
     match spec {
         None => {
             let (writes, clobbers) = (lifter.scratch.call_writes, lifter.scratch.call_clobbers);
@@ -447,6 +471,29 @@ fn lift_call(lifter: &mut Lifter<'_, '_, '_>, site: Option<&CallSite>, last_nore
         Outcome::Terminated
     } else {
         Outcome::Continues
+    }
+}
+
+/// `pea cont(pc) ; move.l callee,-(a7) ; rts`: a call of `callee` that returns to `cont`. The
+/// two pushes and the `rts` leave the stack pointer where it was, as the call does (premise P4),
+/// so none of them is lifted; the call is, and then the jump to `cont`.
+fn lift_return_call(
+    lifter: &mut Lifter<'_, '_, '_>,
+    push: &Insn,
+    rts: &Insn,
+    call: ReturnCall,
+    continuation: Block,
+) {
+    lifter.insn = Some(*push);
+    lifter.b.set_va(Va(u64::from(rts.pc)));
+    let loc = lifter.resolve(call.callee, Size::Long);
+    let target = lifter.read(loc, Size::Long);
+    let direct = match call.callee {
+        Ea::Imm(imm) => Some(Va(u64::from(imm.value as u32))),
+        _ => None,
+    };
+    if emit_call(lifter, Va(u64::from(rts.pc)), target, direct, false) == Outcome::Continues {
+        lifter.b.jump(continuation);
     }
 }
 

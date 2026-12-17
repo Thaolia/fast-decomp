@@ -6,6 +6,7 @@
 mod abi;
 mod decode;
 mod fmt;
+mod idiom;
 mod insn;
 mod lift;
 pub mod regs;
@@ -15,6 +16,7 @@ pub use abi::{AMIGAOS, call_sets};
 pub use decode::{Error, ctrl_name, decode};
 pub use fd_ir::lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
 pub use fmt::{op_name, write_insn};
+pub use idiom::{ReturnCall, return_call};
 pub use insn::*;
 pub use lift::{LiftOptions, LiftScratch, lift};
 pub use regs::ISA;

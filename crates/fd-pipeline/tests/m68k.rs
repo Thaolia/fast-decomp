@@ -1017,18 +1017,39 @@ fn an_interrupt_handler_the_program_installs_is_a_function() {
     assert!(c.contains("0xdff09c /* INTREQ */"), "{c}");
 }
 
-/// A function whose pieces were found apart (`fragweb.s`, stripped): the continuation of a call made
-/// by `pea cont(pc) ; move.l d0,-(a7) ; rts` is named by an address only, the tails the cases jump to
-/// are promoted, and the loop that sets the table's register is entered by pieces that are fragments
-/// themselves. One function reaches all of it, and the epilogue that releases its frame proves it:
-/// they are `_parent`'s code, with its table resolved.
-///
-/// Open: it reproduces the split (twelve functions). A rule that merges the pieces one function
-/// reaches (with `unlk` of a frame nothing linked as the proof) folds them and the continuation
-/// then jumps into the folded parts again: they are revived and folded, round after round.
+/// A call made by pushing the address to return to and the address to call, then `rts` (`retcall.s`):
+/// `rts` enters the callee and the callee returns to the pushed address, so the code after the
+/// `rts` is `_main`'s own, the callee is called, and `_main` returns what the code after the calls
+/// computes (5 + 2 + 1 + 2 + 3).
 #[test]
-#[ignore = "open: reproduces the split of a function into pieces (docs/internals/M68K.md)"]
-fn pieces_that_only_one_function_reaches_are_that_functions_code() {
+fn a_call_by_pushing_the_return_address_continues_at_that_address() {
+    let session = open("retcall");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries.len(), 2, "_main and _helper: {entries:x?}");
+    assert!(session.program().functions().all(|f| !f.has_unresolved_jump()));
+    let verify = RunOptions {
+        func: FuncOptions {
+            verify: Some(VerifyOptions { equiv_runs: 8, ..VerifyOptions::default() }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut sink = MemorySink::default();
+    let stats = session.run(&verify, &mut sink).expect("run");
+    assert_eq!((stats.verify_failures(), stats.internal_errors()), (0, 0));
+    let main = text(&session, "_main");
+    let main = body(&main);
+    assert_eq!(main.matches("_helper(").count(), 2, "{main}");
+    assert!(!main.contains("return 5;"), "{main}");
+}
+
+/// A function the compiler left as a web of labels (`fragweb.s`, stripped): a loop dispatches through
+/// a table whose base a register holds, and a case calls a routine by `pea cont(pc) ; move.l
+/// d0,-(a7) ; rts`. The continuation is reached by no instruction, only by that address; before it
+/// was a jump of the `rts`, it was found apart and the tails and parts around it were promoted to
+/// functions (twelve of them, the table unresolved).
+#[test]
+fn the_pieces_a_call_by_return_address_used_to_split_off_are_one_function() {
     let session = open("fragweb");
     let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
     assert_eq!(entries.len(), 2, "_main and _parent: {entries:x?}");
