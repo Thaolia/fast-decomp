@@ -66,7 +66,7 @@ hand are applied at the next request.
 `fast-decomp mcp BIN` serves the same operations as MCP tools over standard input and output
 (protocol revisions 2024-11-05 to 2025-11-25 by handshake, and the per-request revision
 2026-07-28). The tools are `info`, `functions`, `decompile`, `disasm`, `xrefs`, `strings`,
-`globals`, `classes`, `class`, `vtables`, `callers`, `callees`, `common_refs`, `annotate`,
+`globals`, `classes`, `class`, `vtables`, `romtags`, `library`, `callers`, `callees`, `common_refs`, `annotate`,
 `project_init`, `project_check`, `project_status` and `changes_since`; all but `annotate` and
 `project_init` are marked read-only. A tool's text answer puts the C first and the JSON after it.
 

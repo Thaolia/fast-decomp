@@ -178,6 +178,16 @@ pub(crate) const OPS: &[Op] = &[
         ],
     },
     Op {
+        name: "romtags",
+        about: "The Amiga resident tags (RomTags) of the image: address, name, id_string, version, type, priority, flags, init (rt_Init as stored) and, for an auto-init tag, auto_init {routine, vectors (the count), table_at, table (relative or absolute), data_size}; null otherwise. Not paged.",
+        params: &[],
+    },
+    Op {
+        name: "library",
+        about: "The vectors of an auto-init resident library, device or resource: the tag, then one row per vector with its index, lvo (the offset a `jsr -n(a6)` uses: -6, -12, ...), address and function (the function that starts there, `-` when none does). `name` is the tag's name or a part of it (ignoring case); it must match exactly one tag.",
+        params: &[req("name", Kind::Str, "the tag's name (`exec.library`) or a part of it")],
+    },
+    Op {
         name: "vtables",
         about: "Virtual function tables: table, class, evidence, slot, function, name, installers. Paged.",
         params: &[
@@ -632,6 +642,8 @@ impl Server {
             "classes" => self.classes(&mut j, params)?,
             "class" => self.class(&mut j, params)?,
             "vtables" => self.vtables(&mut j, params)?,
+            "romtags" => self.romtags(&mut j),
+            "library" => self.library(&mut j, params)?,
             "callers" => self.graph(&mut j, params, true)?,
             "callees" => self.graph(&mut j, params, false)?,
             "common_refs" => self.common_refs(&mut j, params)?,
@@ -947,6 +959,93 @@ impl Server {
         let rows: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
         tsv_array(j, "strings", &header, &rows);
         write_page_end(j, chosen.len(), next);
+        Ok(())
+    }
+
+    /// The resident tags of an Amiga image.
+    fn romtags(&self, j: &mut JsonWriter) {
+        let tags = self.session().image().resident_tags();
+        j.u64_field("total", tags.len() as u64);
+        j.array_field("tags");
+        for tag in tags {
+            j.begin_object();
+            j.str_field("address", &format!("{:#x}", tag.va));
+            j.str_field("name", tag.name);
+            j.str_field("id_string", tag.id_string.trim_end());
+            j.u64_field("version", u64::from(tag.version));
+            j.str_field("type", &tag.node_type_name());
+            j.i64_field("priority", i64::from(tag.pri));
+            j.u64_field("flags", u64::from(tag.flags));
+            j.str_field("init", &format!("{:#x}", tag.init));
+            match tag.auto_init {
+                Some(a) => {
+                    j.object_field("auto_init");
+                    j.str_field("routine", &format!("{:#x}", a.init_fn));
+                    j.u64_field("vectors", a.functions.len() as u64);
+                    j.str_field("table_at", &format!("{:#x}", a.vectors));
+                    j.str_field("table", if a.relative { "relative" } else { "absolute" });
+                    j.u64_field("data_size", u64::from(a.data_size));
+                    j.end_object();
+                }
+                None => j.null_field("auto_init"),
+            }
+            j.end_object();
+        }
+        j.end_array();
+    }
+
+    /// The vectors of one resident library, device or resource.
+    fn library(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let session = self.session();
+        let Some(name) = params.str("name")? else {
+            return Err(bad("bad-param", "`name` is required: a resident tag's name or a part of it"));
+        };
+        let lower = name.to_lowercase();
+        let tags = session.image().resident_tags();
+        let matching: Vec<_> = tags.into_iter().filter(|t| t.name.to_lowercase().contains(&lower)).collect();
+        let tag = match matching.as_slice() {
+            [] => {
+                return Err(bad(
+                    "not-found",
+                    format!("no resident tag is named like `{name}` (`romtags` lists them)"),
+                ));
+            }
+            [one] => *one,
+            many => {
+                let names: Vec<&str> = many.iter().map(|t| t.name).collect();
+                return Err(bad(
+                    "ambiguous",
+                    format!("{} resident tags match `{name}`: {}", many.len(), names.join(", ")),
+                ));
+            }
+        };
+        let Some(auto) = tag.auto_init else {
+            return Err(bad(
+                "not-found",
+                format!(
+                    "`{}` has no auto-init vector table (its rt_Init is code at {:#x})",
+                    tag.name, tag.init
+                ),
+            ));
+        };
+        j.str_field("library", tag.name);
+        j.str_field("address", &format!("{:#x}", tag.va));
+        j.u64_field("version", u64::from(tag.version));
+        j.array_field("vectors");
+        for (index, &target) in auto.functions.iter().enumerate() {
+            j.begin_object();
+            j.u64_field("index", index as u64);
+            j.i64_field("lvo", -6 * (index as i64 + 1));
+            j.str_field("address", &format!("{target:#x}"));
+            let function = session
+                .select(Selector::Address(Va(target)))
+                .ok()
+                .filter(|&id| session.program().function(id).entry().0 == target)
+                .map_or_else(|| "-".to_string(), |id| session.names().function(id).to_string());
+            j.str_field("function", &function);
+            j.end_object();
+        }
+        j.end_array();
         Ok(())
     }
 

@@ -534,3 +534,54 @@ fn every_request_of_agents_md_runs_on_the_corpus() {
         run_agents_session(&dir, name);
     }
 }
+
+/// `romtags` and `library` on an Amiga disk library (`fd-image/tests/fixtures/amiga/lib`): the
+/// resident tags with their auto-init tables, and a library's vectors with the function each one
+/// reaches, by the library vector offset a `jsr -n(a6)` uses.
+#[test]
+fn an_amiga_library_is_listed_by_its_resident_tags_and_its_vectors() {
+    let fixture = format!("{}/../fd-image/tests/fixtures/amiga/lib", env!("CARGO_MANIFEST_DIR"));
+    let dir = scratch("amiga-lib");
+    let mut c = Client::start(&dir, &["serve", &fixture, "--jobs", "2"]);
+    let tags = c.ok(r#"{"op":"romtags"}"#);
+    let Some(Json::Array(rows)) = tags.get("tags") else { panic!("{}", show(&tags)) };
+    assert_eq!(rows.len(), 2, "{}", show(&tags));
+    let library = &rows[0];
+    assert_eq!(str_of(library, "name"), "sample.library");
+    assert_eq!(str_of(library, "type"), "library");
+    assert_eq!(library.get("version").and_then(Json::as_u64), Some(40));
+    let auto = library.get("auto_init").expect("auto_init");
+    assert_eq!(auto.get("vectors").and_then(Json::as_u64), Some(5));
+    assert_eq!(str_of(auto, "table"), "relative");
+    assert_eq!(rows[1].get("auto_init"), Some(&Json::Null), "a plain tag has no vector table");
+
+    let lib = c.ok(r#"{"op":"library","name":"SAMPLE.lib"}"#);
+    assert_eq!(str_of(&lib, "library"), "sample.library");
+    let Some(Json::Array(vectors)) = lib.get("vectors") else { panic!("{}", show(&lib)) };
+    let seen: Vec<(i64, &str)> = vectors
+        .iter()
+        .map(|v| (v.get("lvo").and_then(Json::as_i64).expect("lvo"), str_of(v, "function")))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (-6, "sample_Open"),
+            (-12, "sample_Close"),
+            (-18, "sample_Close"),
+            (-24, "sample_Close"),
+            (-30, "sample_lvo_30"),
+        ]
+    );
+    // A tag with no vector table, a name nothing has, and a name two tags share are errors.
+    for (request, code) in [
+        (r#"{"op":"library","name":"sample.resource"}"#, "not-found"),
+        (r#"{"op":"library","name":"nothing"}"#, "not-found"),
+        (r#"{"op":"library","name":"sample"}"#, "ambiguous"),
+        (r#"{"op":"library"}"#, "bad-param"),
+    ] {
+        let reply = c.send(request);
+        let error = reply.get("error").unwrap_or_else(|| panic!("{request} -> {}", show(&reply)));
+        assert_eq!(str_of(error, "code"), code, "{request} -> {}", show(&reply));
+    }
+    c.finish();
+}

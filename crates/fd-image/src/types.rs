@@ -563,6 +563,17 @@ impl ResidentTag<'_> {
     pub const NT_DEVICE: u8 = 3;
     pub const NT_RESOURCE: u8 = 8;
     pub const NT_LIBRARY: u8 = 9;
+
+    /// `rt_Type` in words: `library`, `device`, `resource`, `task`, else `type N`.
+    pub fn node_type_name(&self) -> String {
+        match self.node_type {
+            Self::NT_LIBRARY => "library".to_string(),
+            Self::NT_DEVICE => "device".to_string(),
+            Self::NT_RESOURCE => "resource".to_string(),
+            1 => "task".to_string(),
+            n => format!("type {n}"),
+        }
+    }
 }
 
 /// The table an auto-init tag's `rt_Init` points to (what `MakeLibrary` receives).

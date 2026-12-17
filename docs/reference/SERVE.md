@@ -120,6 +120,8 @@ Operations (`{"op": "help"}` prints this table with every parameter):
 | `strings` | `grep` (substring, ASCII case ignored) or `regex`, `referenced`; paging | rows of `strings.tsv` with the functions using each |
 | `globals`, `classes`, `vtables` | `name` / `name` / `class`; paging | rows of `globals.tsv`, `classes.tsv`, `vtables.tsv` |
 | `class` | `name` or `id` | the `class` page |
+| `romtags` | | the Amiga resident tags (`total`, `tags`): `address`, `name`, `id_string`, `version`, `type`, `priority`, `flags`, `init` and `auto_init` (`routine`, `vectors`, `table_at`, `table`, `data_size`) or null; empty on an image that has none |
+| `library` | `name` (a tag's name or a part of it, ignoring case; exactly one tag must match) | the vectors of an auto-init library, device or resource: `library`, `address`, `version`, `vectors` (`index`, `lvo` the offset `jsr -n(a6)` uses, `address`, `function`); `not-found` for a tag with no vector table, `ambiguous` for several |
 | `callers`, `callees` | `function`/`address`, `depth` (default 1), `limit` | breadth first: `address name depth kind from` |
 | `common_refs` | `refs`: 2 to 8 of `{"function"}`, `{"address"}`, `{"string"}`, `{"global"}`, `{"class"}` | the functions referencing all of them |
 | `annotate` | `record` (an `annotations.jsonl` object), `records` (validated together), or `types` (C declarations); `dry_run` | `result` (as `annotate --json`) or `added`; `token`; `ms` |

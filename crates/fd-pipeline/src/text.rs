@@ -770,13 +770,7 @@ fn resident_tags(image: &Image, out: &mut String) {
         "address", "name", "ver", "type", "pri", "flags"
     );
     for tag in tags {
-        let node = match tag.node_type {
-            fd_image::ResidentTag::NT_LIBRARY => "library".to_string(),
-            fd_image::ResidentTag::NT_DEVICE => "device".to_string(),
-            fd_image::ResidentTag::NT_RESOURCE => "resource".to_string(),
-            1 => "task".to_string(),
-            n => format!("type {n}"),
-        };
+        let node = tag.node_type_name();
         let init = match tag.auto_init {
             Some(a) => format!(
                 "auto-init: {}, {} vectors ({} table at {:#x})",
