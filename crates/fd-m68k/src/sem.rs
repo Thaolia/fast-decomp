@@ -649,6 +649,7 @@ impl Lifter<'_, '_, '_> {
                 self.set(gpr(r), p);
                 self.set_logic_flags(p);
             }
+            Op::Divu | Op::Divs | Op::Divul | Op::Divsl if size == Size::Long => return self.divide_long(i),
             Op::Divu | Op::Divs if size == Size::Word => {
                 let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
                 self.divide_word(src, r, i.op == Op::Divs);
@@ -897,6 +898,85 @@ impl Lifter<'_, '_, '_> {
         self.set_flag(regs::ZF, z);
         self.set_flag(regs::VF, overflow);
         self.set_flag_const(regs::CF, false);
+    }
+
+    /// `divu.l`/`divs.l`/`divul.l`/`divsl.l`. The forms: `<ea>,Dq` (32 by 32 bits, the quotient in
+    /// `Dq`), `<ea>,Dr:Dq` with a 32-bit dividend in `Dq` (`divul`/`divsl`: the quotient in `Dq`,
+    /// the remainder in `Dr`) and `<ea>,Dr:Dq` with the 64-bit dividend `Dr:Dq` (`divu`/`divs`: the
+    /// same results). A zero divisor traps; a quotient that does not fit 32 bits sets V and leaves
+    /// the registers alone (N and Z undefined); C is cleared. With `Dr` and `Dq` the same register
+    /// the manual leaves the result open: that form stays unknown.
+    fn divide_long(&mut self, i: Insn) -> bool {
+        let Some(src) = Self::ea_of(i.ops[0]) else { return false };
+        let signed = matches!(i.op, Op::Divs | Op::Divsl);
+        let (quotient, remainder, wide) = match (i.op, i.ops[1]) {
+            (Op::Divu | Op::Divs, Operand::Ea(Ea::D(q))) => (q, None, false),
+            (Op::Divu | Op::Divs, Operand::Pair(r, q)) if r != q => (q, Some(r), true),
+            (Op::Divul | Op::Divsl, Operand::Pair(r, q)) if r != q => (q, Some(r), false),
+            _ => return false,
+        };
+        let loc = self.resolve(src, Size::Long);
+        let divisor = self.read(loc, Size::Long);
+        let zero = self.c(Ty::I32, 0);
+        let by_zero = self.b.icmp(IntCC::Eq, divisor, zero);
+        // The condition codes on a zero divisor: C cleared, the rest undefined.
+        self.set_flag_const(regs::CF, false);
+        for reg in [regs::NF, regs::ZF, regs::VF] {
+            let u = self.undef_flag();
+            self.set_flag(reg, u);
+        }
+        self.b.trap_if(by_zero, TrapKind::DivideError);
+        let old_q = self.get(gpr(quotient));
+        let old_r = remainder.map(|r| self.get(gpr(r)));
+        let extend = |this: &mut Self, v: Inst| {
+            if signed { this.b.sext(Ty::I64, v) } else { this.b.zext(Ty::I64, v) }
+        };
+        let dividend = match old_r {
+            Some(high) if wide => self.b.concat(high, old_q),
+            _ => extend(self, old_q),
+        };
+        let divisor = extend(self, divisor);
+        let (q64, r64, overflow) = if signed {
+            // -2^63 / -1 traps in the IR: it is an overflow of the instruction, divided by one.
+            let min = self.c(Ty::I64, 1 << 63);
+            let minus_one = self.c(Ty::I64, u64::MAX);
+            let is_min = self.b.icmp(IntCC::Eq, dividend, min);
+            let is_neg = self.b.icmp(IntCC::Eq, divisor, minus_one);
+            let special = self.b.and(is_min, is_neg);
+            let one = self.c(Ty::I64, 1);
+            let safe = self.b.select(special, one, divisor);
+            let q = self.b.sdiv(dividend, safe);
+            let r = self.b.srem(dividend, safe);
+            let q32 = self.b.trunc(Ty::I32, q);
+            let back = self.b.sext(Ty::I64, q32);
+            let lost = self.b.icmp(IntCC::Ne, back, q);
+            (q, r, self.b.or(special, lost))
+        } else {
+            let q = self.b.udiv(dividend, divisor);
+            let r = self.b.urem(dividend, divisor);
+            let q32 = self.b.trunc(Ty::I32, q);
+            let back = self.b.zext(Ty::I64, q32);
+            (q, r, self.b.icmp(IntCC::Ne, back, q))
+        };
+        let q32 = self.b.trunc(Ty::I32, q64);
+        let new_q = self.b.select(overflow, old_q, q32);
+        self.set(gpr(quotient), new_q);
+        if let (Some(r), Some(old_r)) = (remainder, old_r) {
+            let r32 = self.b.trunc(Ty::I32, r64);
+            let new_r = self.b.select(overflow, old_r, r32);
+            self.set(gpr(r), new_r);
+        }
+        let n = self.sign(q32);
+        let z = self.is_zero(q32);
+        let un = self.undef_flag();
+        let uz = self.undef_flag();
+        let n = self.b.select(overflow, un, n);
+        let z = self.b.select(overflow, uz, z);
+        self.set_flag(regs::NF, n);
+        self.set_flag(regs::ZF, z);
+        self.set_flag(regs::VF, overflow);
+        self.set_flag_const(regs::CF, false);
+        true
     }
 
     /// Shifts and rotates of a data register (by a constant or by a register modulo 64) and of a

@@ -227,3 +227,68 @@ fn multiply_long_to_64_bits() {
     let (out, _, _) = run_one(&mulu, &[(D3, 0), (D1, 7), (D2, 9)], &[]);
     assert_eq!((reg(&out, D2), reg(&out, D3), reg(&out, ZF), reg(&out, NF)), (0, 0, 1, 0));
 }
+
+/// `divu.l d1,d0` and `divs.l d1,d0`: a 32-bit quotient replaces the dividend; the remainder is
+/// dropped. N and Z are those of the quotient, V and C cleared.
+#[test]
+fn divide_long_to_a_32_bit_quotient() {
+    let divu = [0x4c, 0x41, 0x00, 0x00];
+    let divs = [0x4c, 0x41, 0x08, 0x00];
+    let (out, _, _) = run_one(&divu, &[(D0, 100), (D1, 7)], &[]);
+    assert_eq!(reg(&out, D0), 14);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF), reg(&out, CF)), (0, 0, 0, 0));
+    let (out, _, _) = run_one(&divu, &[(D0, 5), (D1, 7)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, ZF)), (0, 1));
+    // Unsigned: 0xfffffff0 / 16 = 0x0fffffff; signed: -16 / 16 = -1.
+    let (out, _, _) = run_one(&divu, &[(D0, 0xffff_fff0), (D1, 16)], &[]);
+    assert_eq!(reg(&out, D0), 0x0fff_ffff);
+    let (out, _, _) = run_one(&divs, &[(D0, 0xffff_ff9c), (D1, 7)], &[]);
+    assert_eq!(reg(&out, D0), 0xffff_fff2, "-100 / 7 = -14");
+    assert_eq!((reg(&out, NF), reg(&out, VF)), (1, 0));
+    // -2^31 / -1 does not fit: V set, the dividend stays.
+    let (out, _, end) = run_one(&divs, &[(D0, 0x8000_0000), (D1, 0xffff_ffff)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, VF), reg(&out, CF)), (0x8000_0000, 1, 0));
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode), "no divide trap: runs on");
+}
+
+/// `divul.l d1,d2:d0` and `divsl.l d1,d2:d0`: a 32-bit dividend in `d0`; the quotient goes to
+/// `d0` and the remainder to `d2`, with the sign of the dividend.
+#[test]
+fn divide_long_with_a_remainder() {
+    let divul = [0x4c, 0x41, 0x00, 0x02];
+    let divsl = [0x4c, 0x41, 0x08, 0x02];
+    let (out, _, _) = run_one(&divul, &[(D0, 100), (D1, 7), (D2, 0x1234)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, D2)), (14, 2));
+    let (out, _, _) = run_one(&divsl, &[(D0, 0xffff_ff9c), (D1, 7)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, D2)), (0xffff_fff2, 0xffff_fffe), "-100 / 7 = -14 rem -2");
+    assert_eq!(reg(&out, NF), 1);
+}
+
+/// `divu.l d1,d2:d3` and `divs.l d1,d2:d3`: a 64-bit dividend `d2:d3`, a 32-bit quotient in `d3`
+/// and the remainder in `d2`; a quotient that does not fit sets V and leaves both alone.
+#[test]
+fn divide_a_64_bit_dividend() {
+    let divu = [0x4c, 0x41, 0x34, 0x02];
+    let divs = [0x4c, 0x41, 0x3c, 0x02];
+    // 2^32 / 2 = 2^31.
+    let (out, _, _) = run_one(&divu, &[(D2, 1), (D3, 0), (D1, 2)], &[]);
+    assert_eq!((reg(&out, D3), reg(&out, D2), reg(&out, VF)), (0x8000_0000, 0, 0));
+    // 2^33 / 2 = 2^32 does not fit.
+    let (out, _, _) = run_one(&divu, &[(D2, 2), (D3, 7), (D1, 2)], &[]);
+    assert_eq!((reg(&out, D3), reg(&out, D2), reg(&out, VF)), (7, 2, 1));
+    // -7 / 2 = -3 remainder -1.
+    let (out, _, _) = run_one(&divs, &[(D2, 0xffff_ffff), (D3, 0xffff_fff9), (D1, 2)], &[]);
+    assert_eq!((reg(&out, D3), reg(&out, D2), reg(&out, NF)), (0xffff_fffd, 0xffff_ffff, 1));
+    // -2^63 / -1 overflows without a divide trap.
+    let (out, _, end) = run_one(&divs, &[(D2, 0x8000_0000), (D3, 0), (D1, 0xffff_ffff)], &[]);
+    assert_eq!((reg(&out, D2), reg(&out, D3), reg(&out, VF)), (0x8000_0000, 0, 1));
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+}
+
+#[test]
+fn divide_long_by_zero_traps() {
+    let (_, _, end) = run_one(&[0x4c, 0x41, 0x00, 0x00], &[(D0, 1), (D1, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::DivideError));
+    let (_, _, end) = run_one(&[0x4c, 0x41, 0x34, 0x02], &[(D1, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::DivideError));
+}
