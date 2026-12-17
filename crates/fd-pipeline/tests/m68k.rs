@@ -1004,3 +1004,15 @@ fn hardware_registers_are_named_where_the_code_uses_them() {
     assert!(main.contains("*(uint8_t *)0xbfe001 /* CIAA_PRA */"), "{main}");
     assert!(main.contains("*(uint8_t *)0xbfed01 /* CIAA_ICR */ = 127;"), "{main}");
 }
+
+/// A handler a program installs itself (`irq.s`: `_main` stores its address in the level 3 vector,
+/// nothing calls it) is a function, though it ends with `rte`, which user code does not otherwise
+/// contain.
+#[test]
+fn an_interrupt_handler_the_program_installs_is_a_function() {
+    let session = open("irq");
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    assert_eq!(entries.len(), 2, "_main and the handler: {entries:x?}");
+    let c = text_at(&session, entries[1]);
+    assert!(c.contains("0xdff09c /* INTREQ */"), "{c}");
+}

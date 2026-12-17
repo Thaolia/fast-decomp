@@ -248,6 +248,11 @@ pub(crate) trait Isa {
     /// ends in a call whose callee is not yet known to never return decodes into data after it).
     const DETACHED_CODE_IS_CODE: bool = false;
 
+    /// Whether the instruction that returns from an exception (m68k `rte`) ends a function in any
+    /// image, not only in a system's own code: a program installs handlers of its own (an interrupt
+    /// level, a trap vector) and nothing calls them, and they end with it.
+    const EXCEPTION_RETURN_ENDS_CODE: bool = false;
+
     /// Whether an instruction of this set may start at an odd address (m68k: never). No function
     /// starts at one, and a candidate function, found from a stored or loaded address and not
     /// from a call, that jumps to one is data that decodes by chance (a string kept in the code

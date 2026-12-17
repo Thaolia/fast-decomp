@@ -572,7 +572,14 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                     ip = next;
                     self.diag(DiagCode::FunctionBoundary, last, "control transfer that is not followed");
                     // A system's own code ends handlers this way: not a sign of data.
-                    break (if ctx.supervisor { Kind::ExceptionReturn } else { Kind::Unknown }, NONE);
+                    break (
+                        if ctx.supervisor || I::EXCEPTION_RETURN_ENDS_CODE {
+                            Kind::ExceptionReturn
+                        } else {
+                            Kind::Unknown
+                        },
+                        NONE,
+                    );
                 }
                 Flow::Invalid => unreachable!("handled above"),
             }

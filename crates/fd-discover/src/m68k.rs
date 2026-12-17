@@ -97,14 +97,11 @@ impl Cursor for M68kCursor<'_> {
     fn suspicious(&self, _relaxed: bool, supervisor: bool) -> bool {
         let Some(insn) = self.insn.as_ref() else { return false };
         match insn.op {
-            Op::Reset
-            | Op::Stop
-            | Op::Rte
-            | Op::Movec
-            | Op::Moves
-            | Op::Pmove(_)
-            | Op::Pflusha
-            | Op::Pflush => !supervisor,
+            // `rte` is not here: a program installs handlers of its own (an interrupt, a trap), and
+            // they end with it; the other privileged instructions are what data decodes to.
+            Op::Reset | Op::Stop | Op::Movec | Op::Moves | Op::Pmove(_) | Op::Pflusha | Op::Pflush => {
+                !supervisor
+            }
             Op::Bkpt | Op::Illegal => true,
             // `00 00 xx xx`, what zero bytes decode to: `ori.b #0,d0`.
             Op::Ori => matches!(
@@ -223,6 +220,7 @@ impl Isa for M68k {
     type Cursor<'a> = M68kCursor<'a>;
     const OVERLAPPING_ENTRIES: bool = true;
     const DETACHED_CODE_IS_CODE: bool = true;
+    const EXCEPTION_RETURN_ENDS_CODE: bool = true;
     const ODD_ADDRESSES: bool = false;
     const PADDING_BEFORE_ABSOLUTE_CANDIDATES: bool = false;
 
