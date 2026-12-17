@@ -633,6 +633,7 @@ impl Lifter<'_, '_, '_> {
                     _ => return false,
                 }
             }
+            Op::Mulu | Op::Muls if size == Size::Long => return self.multiply_long(i),
             Op::Mulu | Op::Muls if size == Size::Word => {
                 let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
                 let loc = self.resolve(src, Size::Word);
@@ -807,6 +808,50 @@ impl Lifter<'_, '_, '_> {
         let borrow = self.b.sub_borrow(d, s, no);
         let overflow = self.b.sub_overflow(d, s, no);
         self.arith_flags(r_value, borrow, overflow, false, false);
+    }
+
+    /// `mulu.l`/`muls.l <ea>, Dl` (the low 32 bits of the product; V says the product does not fit
+    /// the type, N and Z are those of the 32 bits) and `<ea>, Dh:Dl` (the whole 64-bit product, `Dh`
+    /// the high half; N and Z are those of the 64 bits, V is cleared). C is cleared. With `Dh` and
+    /// `Dl` the same register the manual leaves the result open: that form stays unknown.
+    fn multiply_long(&mut self, i: Insn) -> bool {
+        let (Some(src), dst) = (Self::ea_of(i.ops[0]), i.ops[1]) else { return false };
+        let signed = i.op == Op::Muls;
+        let (high, low) = match dst {
+            Operand::Ea(Ea::D(low)) => (None, low),
+            Operand::Pair(high, low) if high != low => (Some(high), low),
+            _ => return false,
+        };
+        let loc = self.resolve(src, Size::Long);
+        let s = self.read(loc, Size::Long);
+        let d = self.get(gpr(low));
+        let (s, d) = if signed {
+            (self.b.sext(Ty::I64, s), self.b.sext(Ty::I64, d))
+        } else {
+            (self.b.zext(Ty::I64, s), self.b.zext(Ty::I64, d))
+        };
+        // 32 by 32 bits always fits 64, signed or not.
+        let wide = self.b.mul(s, d);
+        let low_half = self.b.trunc(Ty::I32, wide);
+        match high {
+            None => {
+                let back =
+                    if signed { self.b.sext(Ty::I64, low_half) } else { self.b.zext(Ty::I64, low_half) };
+                let overflow = self.b.icmp(IntCC::Ne, back, wide);
+                self.set(gpr(low), low_half);
+                self.set_nz(low_half);
+                self.set_flag(regs::VF, overflow);
+            }
+            Some(high) => {
+                let high_half = self.b.extract(Ty::I32, wide, 32);
+                self.set(gpr(high), high_half);
+                self.set(gpr(low), low_half);
+                self.set_nz(wide);
+                self.set_flag_const(regs::VF, false);
+            }
+        }
+        self.set_flag_const(regs::CF, false);
+        true
     }
 
     /// `divu.w`/`divs.w <ea>, Dn`: 32 by 16 bits; traps on a zero divisor; on overflow sets V

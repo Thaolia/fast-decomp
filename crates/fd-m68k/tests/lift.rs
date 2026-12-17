@@ -40,6 +40,10 @@ const A6: RegId = RegId(14);
 const SP: RegId = RegId(15);
 const NF: RegId = RegId(17);
 const ZF: RegId = RegId(18);
+const VF: RegId = RegId(19);
+const CF: RegId = RegId(20);
+const D2: RegId = RegId(2);
+const D3: RegId = RegId(3);
 
 /// Lifts the one instruction `bytes` at $10000 (followed by `illegal`), runs it from `regs` over
 /// `mem`, and returns the registers, the memory, and how the run ended.
@@ -177,4 +181,49 @@ fn fmove_of_a_control_register() {
     // fmove.l d1,fpsr (command word $8800): only FPSR changes.
     let (out, _, _) = run_one(&[0xf2, 0x01, 0x88, 0x00], &[(D1, 0x55), (FPCR, 9)], &[]);
     assert_eq!((reg(&out, FPSR), reg(&out, FPCR)), (0x55, 9));
+}
+
+/// `mulu.l d1,d0` and `muls.l d1,d0`: the low 32 bits of the product in `d0`; V is set when the
+/// product does not fit the type (unsigned: 32 bits; signed: a signed long), C is cleared.
+#[test]
+fn multiply_long_to_32_bits() {
+    let mulu = [0x4c, 0x01, 0x00, 0x00];
+    let muls = [0x4c, 0x01, 0x08, 0x00];
+    let (out, _, _) = run_one(&mulu, &[(D0, 3), (D1, 5)], &[]);
+    assert_eq!(reg(&out, D0), 15);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF), reg(&out, CF)), (0, 0, 0, 0));
+    // 0x10000 * 0x10001 = 0x1_0001_0000: the low half is kept, V says the rest was lost.
+    let (out, _, _) = run_one(&mulu, &[(D0, 0x1_0000), (D1, 0x1_0001)], &[]);
+    assert_eq!(reg(&out, D0), 0x1_0000);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF)), (0, 0, 1));
+    // Signed: -3 * 5 = -15.
+    let (out, _, _) = run_one(&muls, &[(D0, 0xffff_fffd), (D1, 5)], &[]);
+    assert_eq!(reg(&out, D0), 0xffff_fff1);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF)), (1, 0, 0));
+    // 0x7fffffff * 2 fits 32 bits unsigned but not a signed long; 2^16 * 2^16 is 2^32: zero, V.
+    let (out, _, _) = run_one(&muls, &[(D0, 0x7fff_ffff), (D1, 2)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, VF)), (0xffff_fffe, 1));
+    let (out, _, _) = run_one(&muls, &[(D0, 0x1_0000), (D1, 0x1_0000)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, ZF), reg(&out, VF)), (0, 1, 1));
+    let (out, _, _) = run_one(&mulu, &[(D0, 0x7fff_ffff), (D1, 2)], &[]);
+    assert_eq!((reg(&out, D0), reg(&out, VF)), (0xffff_fffe, 0));
+}
+
+/// `mulu.l d1,d2:d3` and `muls.l d1,d2:d3`: the 64-bit product in `d2` (high) and `d3` (low), the
+/// multiplicand being `d3`; N and Z are those of the 64 bits, V and C are cleared.
+#[test]
+fn multiply_long_to_64_bits() {
+    let mulu = [0x4c, 0x01, 0x34, 0x02];
+    let muls = [0x4c, 0x01, 0x3c, 0x02];
+    // 0xffffffff * 0xffffffff = 0xfffffffe_00000001.
+    let (out, _, _) = run_one(&mulu, &[(D3, 0xffff_ffff), (D1, 0xffff_ffff)], &[]);
+    assert_eq!((reg(&out, D2), reg(&out, D3)), (0xffff_fffe, 1));
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF), reg(&out, CF)), (1, 0, 0, 0));
+    // -2 * 3 = -6 = 0xffffffff_fffffffa.
+    let (out, _, _) = run_one(&muls, &[(D3, 0xffff_fffe), (D1, 3)], &[]);
+    assert_eq!((reg(&out, D2), reg(&out, D3)), (0xffff_ffff, 0xffff_fffa));
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF)), (1, 0, 0));
+    // Zero: Z set.
+    let (out, _, _) = run_one(&mulu, &[(D3, 0), (D1, 7), (D2, 9)], &[]);
+    assert_eq!((reg(&out, D2), reg(&out, D3), reg(&out, ZF), reg(&out, NF)), (0, 0, 1, 0));
 }
