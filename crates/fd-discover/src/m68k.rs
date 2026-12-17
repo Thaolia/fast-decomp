@@ -304,7 +304,7 @@ impl Isa for M68k {
                 table_like: false,
                 needs: 0,
                 settled: true,
-                pointer: library_vector_jump(code, chain),
+                pointer: pointer_jump(code, chain),
             },
         }
     }
@@ -375,17 +375,19 @@ fn decode_block(bytes: &[u8], va: u64) -> Vec<Insn> {
     out
 }
 
-/// Whether the jump that ends `chain` is `jmp -n(an)` with `n` a library vector offset (a
-/// multiple of 6, at least 6): the routine runs a library function in place of its own return,
-/// a tail call through the library base held in `an`.
-fn library_vector_jump<'a>(code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>, chain: &[ChainBlock]) -> bool {
+/// Whether the jump that ends `chain` is a jump to the address a register holds (`jmp (an)`) or
+/// `jmp -n(an)` with `n` a library vector offset (a multiple of 6, at least 6): neither is the jump
+/// of a table. With the stack as the function found it, the routine runs another one in place of
+/// its own return: a tail call, through the routine's address or through the library base held in
+/// `an`.
+fn pointer_jump<'a>(code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>, chain: &[ChainBlock]) -> bool {
     let Some(last) = chain.last() else { return false };
     let Some((bytes, va)) = code(last.start, last.end) else { return false };
     let Some(jmp) = decode_block(bytes, va).pop() else { return false };
     matches!(
         (jmp.op, jmp.ops[0]),
         (Op::Jmp, Operand::Ea(Ea::Disp(_, d))) if d <= -6 && d % 6 == 0
-    )
+    ) || matches!((jmp.op, jmp.ops[0]), (Op::Jmp, Operand::Ea(Ea::Ind(r))) if r != SP)
 }
 
 /// The most entries a table is taken to have when the code does not bound them.
