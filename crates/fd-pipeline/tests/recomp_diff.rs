@@ -752,6 +752,33 @@ fn fixture_functions_run_in_c_as_the_interpreter_runs_the_ir() {
     assert!(total.compared > 20 * total.inconclusive, "{}", total.summary("fixtures"));
 }
 
+/// The images that the environment variable `FD_DIFF_IMAGES` names (paths separated by `:`; none
+/// by default, so nothing is read from outside the repository): the same comparison on the
+/// functions of a real program or ROM, 16 states each. Only counts are printed, and the address
+/// of a mismatching function if there is one.
+#[test]
+fn the_images_named_by_the_environment_run_in_c_as_the_interpreter_runs_the_ir() {
+    let Ok(list) = std::env::var("FD_DIFF_IMAGES") else {
+        eprintln!("skipped: FD_DIFF_IMAGES names no image");
+        return;
+    };
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let mut total = Outcome::default();
+    for (n, path) in list.split(':').filter(|p| !p.is_empty()).enumerate() {
+        let session = fd_pipeline::open(Path::new(path), &Options { jobs: 4, ..Options::default() })
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        let outcome = check(&session, &format!("env-{n}"), 16, &|va| format!("image {n} @ {va:#x}"));
+        eprintln!("{}", outcome.summary(&format!("image {n}")));
+        total.states = 16;
+        total.add(outcome);
+    }
+    report(&total, "the images of FD_DIFF_IMAGES");
+    assert_eq!(total.mismatches, 0, "{}", total.lines.join("\n"));
+}
+
 /// What the emitter writes before its functions: the runtime header, which the negative controls
 /// leave alone (they break what the functions call).
 fn functions_of(c: &str) -> (&str, &str) {

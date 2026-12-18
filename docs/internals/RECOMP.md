@@ -176,6 +176,10 @@ that is read when it runs`.
   comparison on C whose additions are subtractions, and on C where one helper is swapped for
   another (rotate left/right, arithmetic/logical shift, multiply as add, add overflow as sub
   overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off) must report mismatches.
+  `FD_DIFF_IMAGES=path:path cargo test -p fd-pipeline --test recomp_diff the_images_named` runs the
+  same comparison, 16 states each, on any image (a ROM or a program kept outside the repository; only
+  counts are printed): on the Kickstart 3.1 ROM 1,958 of 5,160 functions compared, 12,678 runs, no
+  mismatch.
   Limits: no function with a call (the callee is the host's and the C pushes a return address
   the IR does not), no host effect, nothing the emitter does not translate (the FPU and the
   64-bit multiply and divide, which the lifter writes in wide types); IR operations the m68k
