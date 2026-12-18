@@ -621,7 +621,10 @@ fn for_wasm32_a_tail_call_is_a_jump_when_the_target_has_tail_calls() {
         return;
     }
     let code = hex("4a81 6708 5680 5381 60f6 4e71 4e75");
-    let c = snapshot("tail-loop-wasm", 0x20_0400, &code, &[0x20_0400, 0x20_0404]).recompile().expect("recompile").c;
+    let c = snapshot("tail-loop-wasm", 0x20_0400, &code, &[0x20_0400, 0x20_0404])
+        .recompile()
+        .expect("recompile")
+        .c;
     let dir = fd_testkit::cc::scratch_dir();
     std::fs::create_dir_all(&dir).expect("scratch");
     let src = dir.join("recomp-tail-loop.c");
