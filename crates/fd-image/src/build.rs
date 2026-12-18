@@ -152,6 +152,8 @@ pub(crate) struct Tables {
     pub import_stubs: Vec<(u64, u32)>,
     pub exports: Vec<ExportRow>,
     pub pointer_slots: Vec<PointerSlot>,
+    /// Bytes the program rewrites while it runs, as `(address, size)`: sorted, not overlapping.
+    pub volatile: Vec<(u64, u64)>,
     pub ifunc_slots: Vec<PointerSlot>,
     pub hints: Vec<FuncHint>,
     pub unwind: Vec<UnwindInfo>,
@@ -191,6 +193,7 @@ impl Tables {
             import_stubs: Vec::new(),
             exports: Vec::new(),
             pointer_slots: Vec::new(),
+            volatile: Vec::new(),
             ifunc_slots: Vec::new(),
             hints: Vec::new(),
             unwind: Vec::new(),

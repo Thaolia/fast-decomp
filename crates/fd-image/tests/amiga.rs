@@ -474,3 +474,131 @@ fn a_real_kickstart_when_given() {
     assert!(image.function_hints().iter().all(|h| image.is_executable(h.start) && h.start % 2 == 0));
     println!("{} resident tags ({auto} auto-init), {vectors} vectors", tags.len());
 }
+
+// ---- memory snapshots ------------------------------------------------------------------------
+
+/// A memory snapshot file: the header, the runs and the entries, then the bytes of each run.
+fn snapshot(runs: &[(u32, &[u8])], entries: &[u32]) -> Vec<u8> {
+    snapshot_with_volatile(runs, entries, &[])
+}
+
+fn snapshot_with_volatile(runs: &[(u32, &[u8])], entries: &[u32], volatile: &[(u32, u32)]) -> Vec<u8> {
+    let mut out = b"FDMEM68K".to_vec();
+    for word in [1, runs.len() as u32, entries.len() as u32, volatile.len() as u32] {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    for (va, bytes) in runs {
+        out.extend_from_slice(&va.to_be_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    }
+    for entry in entries {
+        out.extend_from_slice(&entry.to_be_bytes());
+    }
+    for (va, size) in volatile {
+        out.extend_from_slice(&va.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+    }
+    for (_, bytes) in runs {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// A snapshot of an Amiga's memory (what a trackloader left there) is mapped at the addresses
+/// the bytes were at, with no relocation: a function's address, a return address and a
+/// PC-relative pointer are the ones the machine has. Its entries are where the producer saw
+/// control arrive; the first is the image's entry.
+#[test]
+fn a_memory_snapshot_is_mapped_at_its_own_addresses() {
+    // $3f000: moveq #1,d0 ; rts ; $c00000: rts.
+    let chip = [0x70, 0x01, 0x4e, 0x75, 0x00, 0x03, 0xf0, 0x00];
+    let slow = [0x4e, 0x75];
+    let image = Image::parse(snapshot(&[(0x3_f000, &chip), (0xc0_0000, &slow)], &[0x3_f000, 0xc0_0000])).unwrap();
+    assert_eq!(
+        (image.format(), image.arch(), image.abi()),
+        (Format::AmigaMemory, Arch::M68k, Abi::AmigaOs)
+    );
+    assert_eq!(image.warnings(), []);
+    assert_eq!((image.image_base(), image.entry()), (0x3_f000, Some(0x3_f000)));
+    // RAM: the code is writable, so a load from it is not the constant the file holds.
+    let rwx = Perm::R.union(Perm::W).union(Perm::X);
+    assert_eq!(
+        image.mappings(),
+        [
+            Mapping { va: 0x3_f000, mem_size: 8, file_off: 48, file_size: 8, perm: rwx },
+            Mapping { va: 0xc0_0000, mem_size: 2, file_off: 56, file_size: 2, perm: rwx },
+        ]
+    );
+    let sections: Vec<_> = image.sections().map(|s| (s.name, s.va, s.size, s.kind, s.perm)).collect();
+    assert_eq!(
+        sections,
+        [("mem0", 0x3_f000, 8, SectionKind::Code, rwx), ("mem1", 0xc0_0000, 2, SectionKind::Code, rwx)]
+    );
+    assert_eq!(image.read_u16(0x3_f002), Some(0x4e75));
+    // The long is the address it holds, not one a loader would move.
+    assert_eq!(image.read_pointer(0x3_f004), Some(0x3_f000));
+    assert_eq!(image.pointer_slots(), []);
+    let hints: Vec<_> = image.function_hints().iter().map(|h| (h.start, h.source)).collect();
+    assert_eq!(hints, [(0x3_f000, HintSource::Snapshot), (0xc0_0000, HintSource::Snapshot)]);
+}
+
+/// The bytes a snapshot says the program rewrites are the image's volatile ranges; an empty one
+/// says nothing.
+#[test]
+fn a_snapshot_tells_the_bytes_the_program_rewrites() {
+    let code = [0x36, 0x3c, 0x00, 0x00, 0x4e, 0x75];
+    let plain = Image::parse(snapshot(&[(0x1000, &code)], &[0x1000])).unwrap();
+    assert_eq!(plain.volatile(), []);
+    let image =
+        Image::parse(snapshot_with_volatile(&[(0x1000, &code)], &[0x1000], &[(0x1002, 2), (0x1004, 0), (0x2000, 4)]))
+            .unwrap();
+    assert_eq!(image.warnings(), []);
+    assert_eq!(image.volatile(), [(0x1002, 2), (0x2000, 4)]);
+    assert_eq!(image.entry(), Some(0x1000));
+    assert_eq!(image.read_u16(0x1004), Some(0x4e75), "the runs start after the volatile ranges");
+    match Image::parse(snapshot_with_volatile(&[(0x1000, &code)], &[], &[(0x1002, 4), (0x1004, 2)])) {
+        Err(LoadError::Malformed { what, .. }) => {
+            assert_eq!(what, "memory snapshot volatile ranges overlap or are not in address order");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_snapshot_entry_outside_its_memory_is_skipped_with_a_warning() {
+    let code = [0x4e, 0x75, 0x4e, 0x75];
+    // An odd address and one in no run; the entry is the first that is in the memory.
+    let image = Image::parse(snapshot(&[(0x1000, &code)], &[0x1001, 0x2000, 0x1002])).unwrap();
+    // Repeats of a warning are counted; `at` is the first.
+    let warnings: Vec<_> = image.warnings().iter().map(|w| (w.table, w.what, w.at, w.count)).collect();
+    assert_eq!(warnings, [(Table::Entries, "snapshot entry is odd or outside the memory", 0x1001, 2)]);
+    assert_eq!(image.entry(), Some(0x1002));
+    assert_eq!(image.function_hints().len(), 1);
+}
+
+#[test]
+fn damaged_snapshots_are_refused_with_a_reason() {
+    let code = [0x4e, 0x75, 0x4e, 0x75];
+    let malformed = |bytes: Vec<u8>| match Image::parse(bytes) {
+        Err(LoadError::Malformed { what, .. }) => what,
+        Err(e) => panic!("refused for another reason: {e}"),
+        Ok(image) => panic!("loaded: {image:?}"),
+    };
+    let mut version = snapshot(&[(0x1000, &code)], &[0x1000]);
+    version[11] = 2;
+    assert_eq!(malformed(version), "memory snapshot version");
+    let mut short = snapshot(&[(0x1000, &code)], &[0x1000]);
+    short.truncate(short.len() - 1);
+    assert_eq!(malformed(short), "memory snapshot is shorter than its runs");
+    assert_eq!(malformed(snapshot(&[], &[])), "memory snapshot has no run");
+    assert_eq!(malformed(b"FDMEM68K\0\0\0\x01\0\0\0\x01".to_vec()), "memory snapshot header");
+    assert_eq!(
+        malformed(snapshot(&[(0x1000, &code), (0x1002, &code)], &[])),
+        "memory snapshot runs overlap or are not in address order"
+    );
+    assert_eq!(malformed(snapshot(&[(0x1001, &code)], &[])), "memory snapshot run at an odd address");
+    assert_eq!(
+        malformed(snapshot(&[(0xffff_fffe, &code)], &[])),
+        "memory snapshot run outside the 32-bit address space"
+    );
+}

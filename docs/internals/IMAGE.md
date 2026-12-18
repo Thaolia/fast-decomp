@@ -1,7 +1,7 @@
 # fd-image: loaded images
 
-`fd-image` turns a PE32+ x86-64, ELF64 x86-64, Mach-O arm64, Amiga Hunk or Amiga Kickstart ROM file
-into one `Image`: the file bytes (memory-mapped) plus compact tables built once at load. It decodes no
+`fd-image` turns a PE32+ x86-64, ELF64 x86-64, Mach-O arm64, Amiga Hunk or Amiga Kickstart ROM file,
+or an Amiga memory snapshot, into one `Image`: the file bytes (memory-mapped) plus compact tables built once at load. It decodes no
 instruction (beyond three fixed stub byte patterns), executes nothing and applies no relocation, except
 to an Amiga Hunk file (see *Amiga*): **every address is a virtual address at the image's preferred
 base**. This page is the contract for consumers; `crates/fd-image/src` has the
@@ -26,7 +26,7 @@ for w in image.warnings() { eprintln!("{w}"); }
 
 | Accessor | Content |
 | --- | --- |
-| `format()`, `arch()`, `abi()` | `Pe`/`Elf`/`MachO`/`AmigaHunk`/`AmigaRom`; `X86_64`/`Aarch64`/`M68k`; `Win64`/`SysV`/`Darwin`/`AmigaOs`. `Arch::big_endian()` and `Arch::pointer_size()` give the byte order and pointer width |
+| `format()`, `arch()`, `abi()` | `Pe`/`Elf`/`MachO`/`AmigaHunk`/`AmigaRom`/`AmigaMemory`; `X86_64`/`Aarch64`/`M68k`; `Win64`/`SysV`/`Darwin`/`AmigaOs`. `Arch::big_endian()` and `Arch::pointer_size()` give the byte order and pointer width |
 | `toolchain()` | `Toolchain { compiler, evidence }`: the compiler family (`Msvc`, `Gnu`, `Unknown`) and what in the file says so; see *Compiler family* |
 | `image_base()` | PE `ImageBase`; lowest `PT_LOAD` page of an ELF (0 for PIE); address of the Mach-O header; the lowest mapping of an Amiga image |
 | `entry_points()`, `entry()` | `EntryPoint { va, kind }` in file order, `Main` first; no duplicates |
@@ -76,7 +76,7 @@ Hunk file, whose mapping offsets index `memory()` (see *Amiga*).
 
 ### Amiga
 
-Both formats are `Arch::M68k` (big-endian, 4-byte pointers) and `Abi::AmigaOs`. Neither records its
+The three formats are `Arch::M68k` (big-endian, 4-byte pointers) and `Abi::AmigaOs`. None records its
 compiler (`Compiler::Unknown`).
 
 **Hunk load files** (`$000003F3`, the format `LoadSeg` reads). The code of a load file refers to other
@@ -107,6 +107,36 @@ loader does the same in a buffer of its own:
 A Kickstart is recognised by its size (256 or 512 KiB) and its first two words: `$1111` or `$1114`,
 then `jmp abs.l` (`$4EF9`). A byte-swapped ROM and a Cloanto-encrypted one (`AMIROMTYPE1`) are refused
 with a message that says what to do.
+
+**Amiga memory snapshots** (`FDMEM68K`, `Format::AmigaMemory`). A program that loads itself (a boot
+block, a trackloader, a decruncher) has no load file: its code reaches memory through its own loader,
+at absolute addresses, and every pointer it holds is already the address it means. Whoever ran it that
+far writes what the memory held in this container; all fields are big-endian 32-bit:
+
+```text
+ 0  "FDMEM68K"
+ 8  version (1)
+12  number of runs R
+16  number of entries E
+20  number of volatile ranges V
+24  R times: address, size in bytes      ascending, not overlapping, even addresses
+    E times: address                     where control was seen to arrive; the first is the entry
+    V times: address, size in bytes      ascending, not overlapping
+    the bytes of each run, in order
+```
+
+- One mapping and one section per run, readable, writable and executable: a load from it is not the
+  constant the file holds. Nothing is relocated, no long is a pointer slot, and `memory()` is the
+  file.
+- The first entry is the entry point (`Main`); every entry is a function hint (`HintSource::Snapshot`),
+  which discovery takes as strong, as it does a resident tag's routine. The code is taken to run in
+  supervisor mode, as a ROM's is.
+- The volatile ranges (`Image::volatile()`) are code bytes the program was seen to store into after
+  it ran them: the operand of an instruction another instruction patches. The snapshot holds one of
+  the values (M68K.md, *Operands read at run time*).
+- A header that does not locate the runs, an odd run address, runs out of order or past the end of
+  the file, and volatile ranges that overlap or are out of order are `Malformed`; an entry that is
+  odd or outside the runs is a warning and is dropped.
 
 **Resident tags** (`struct Resident`) are found the way exec finds them. The scan looks for `$4AFC` at
 an even address, followed by a pointer to that same word, and resumes at the tag's `rt_EndSkip`. Each

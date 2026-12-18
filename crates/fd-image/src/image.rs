@@ -9,7 +9,7 @@ use crate::build::{
     SymbolRow, Tables,
 };
 use crate::types::*;
-use crate::{amigarom, elf, hunk, macho, pe};
+use crate::{amigamem, amigarom, elf, hunk, macho, pe};
 
 enum Data {
     Mapped(memmap2::Mmap),
@@ -371,6 +371,15 @@ impl Image {
         })
     }
 
+    // ---- bytes the program rewrites --------------------------------------------------------
+
+    /// The bytes of the image the program stores into while it runs, as `(address, size)`, sorted
+    /// and not overlapping: what the image holds there is one value among those. Only a memory
+    /// snapshot tells them ([`Format::AmigaMemory`]); empty for every other format.
+    pub fn volatile(&self) -> &[(u64, u64)] {
+        &self.t.volatile
+    }
+
     // ---- relocated pointers ----------------------------------------------------------------
 
     /// Every address that holds a pointer rebased by the loader, with its target at the preferred
@@ -529,6 +538,7 @@ fn load_tables(data: &[u8]) -> Result<(Tables, Option<Vec<u8>>), LoadError> {
         (_, [0x7f, b'E', b'L', b'F', ..]) => elf::load(data)?,
         (Some(m), _) if macho::is_macho_magic(m) => macho::load(data)?,
         _ if hunk::is_hunk(data) => return hunk::load(data).map(|(t, mem)| (t, Some(mem))),
+        _ if amigamem::is_snapshot(data) => amigamem::load(data)?,
         _ if amigarom::is_rom(data) => amigarom::load(data)?,
         _ => return Err(LoadError::Unsupported { found: describe_unknown(data) }),
     };
