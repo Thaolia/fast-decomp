@@ -85,6 +85,27 @@ extern void fd_hook(fd_state *s, uint64_t addr);
 #define FD_TICK(va, cost)
 #endif
 
+/* FD_TAIL(call): the function ends by going on in another function of the file (`call` is
+ * `f_<hex>(s)`): a jump of the machine code, not a call. Where the compiler can be told to make
+ * it one (clang, GCC 15 and later; for WebAssembly only when the target has tail calls,
+ * `-mtail-call`), the C stack does not grow, however long a loop of the program runs through
+ * two functions. Elsewhere it is a call followed by a return, and such a loop is as deep as it
+ * is long. A host may define it before this header. */
+#ifndef FD_TAIL
+#if defined(__has_attribute)
+#if __has_attribute(musttail) && (!defined(__wasm__) || defined(__wasm_tail_call__))
+#define FD_TAIL(call) __attribute__((musttail)) return call
+#endif
+#endif
+#endif
+#ifndef FD_TAIL
+#define FD_TAIL(call)                                                                              \
+    do {                                                                                           \
+        call;                                                                                      \
+        return;                                                                                    \
+    } while (0)
+#endif
+
 /* ---- generated: the function starting at `addr`, run to its return --------------------------- */
 void fd_dispatch(fd_state *s, uint64_t addr);
 

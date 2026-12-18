@@ -704,7 +704,9 @@ impl Emitter<'_> {
                 }
                 match site.target {
                     Some(t) if op == Op::TailCall && (self.ctx.has_function)(t.0) => {
-                        let _ = writeln!(self.out, "    {}(s);\n    return;", function_name(t.0));
+                        // A jump where the compiler can be told so: a loop of the program may
+                        // run through two functions.
+                        let _ = writeln!(self.out, "    FD_TAIL({}(s));", function_name(t.0));
                     }
                     _ => {
                         let _ = writeln!(self.out, "    fd_dispatch(s, {a});\n    return;");

@@ -38,8 +38,15 @@ Control flow is `goto` between labelled blocks (the IR is not structured). A cal
 return address (call address plus the decoded instruction length) with `fd_store` at `sp - 4`,
 then calls `f_<hex>(s)`, or `fd_dispatch` when the target is not a constant; the callee's lifted
 `rts` pops it. So the emitted code keeps the real stack discipline, and a function can read its
-own arguments and return address as the machine does. A tail call or indirect jump is a call
-followed by a return.
+own arguments and return address as the machine does. An indirect jump, and a tail jump to
+a library function or to an address no function starts at, is a call followed by a return. A
+tail call to a function of the file is `FD_TAIL(f_<hex>(s))`: a jump where the compiler can be
+told to make it one (`musttail`: clang, GCC 15 and later; for WebAssembly only with the target's
+tail calls, `-mtail-call`), a call followed by a return elsewhere. It matters when a loop of the
+program runs through two functions (a routine entered in its middle from elsewhere is two: the
+first falls into the second, which jumps back): as calls, each turn adds two C frames, and an
+unpacker's copy loop overflows the stack. Nothing is emitted after the call (values written once
+and used once are placed before it, never after), so the attribute's rule holds.
 
 **Returns that do not go to the caller.** A return records the address it popped in `s->ra`
 (`fd_state`), and after each call the caller checks that it is the address it pushed; if it is not,

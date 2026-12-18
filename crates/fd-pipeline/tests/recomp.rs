@@ -574,6 +574,76 @@ fn the_data_of_a_moveq_the_program_rewrites_is_read_when_it_runs() {
     );
 }
 
+/// A loop that runs through two functions: `turn` is entered in its middle from elsewhere, so
+/// its second half (`body`) is a function of its own, which `turn` falls into and which jumps
+/// back to `turn`. Both are tail calls. Three million turns must not be six million C frames:
+/// where the compiler can be told so (`FD_TAIL`), a tail call to a function of the file is a jump.
+/// ```text
+/// 200400  turn:  tst.l   d1         4a81
+/// 200402         beq.s   $20040c    6708
+/// 200404  body:  addq.l  #3,d0      5680
+/// 200406         subq.l  #1,d1      5381
+/// 200408         bra.s   turn       60f6
+/// 20040a         nop                4e71
+/// 20040c         rts                4e75
+/// ```
+#[test]
+fn a_loop_that_runs_through_two_functions_does_not_grow_the_c_stack() {
+    let code = hex("4a81 6708 5680 5381 60f6 4e71 4e75");
+    let session = snapshot("tail-loop", 0x20_0400, &code, &[0x20_0400, 0x20_0404]);
+    let c = session.recompile().expect("recompile").c;
+    // The compiler of this test may be one that cannot be told: the loop is then as deep as it
+    // is long, and the run would say nothing about the macro.
+    let probe = "#if !defined(__has_attribute)\n#error none\n#elif !__has_attribute(musttail)\n#error none\n#endif\nint main(void) { return 0; }\n";
+    if !fd_testkit::cc::cc_available() || fd_testkit::cc::compile_c(probe, &["-w"]).is_err() {
+        eprintln!("skipped: the host cc has no musttail attribute (clang, or GCC 15 and later)");
+        return;
+    }
+    let main = r#"
+        static const uint8_t code[] = {0x4a, 0x81, 0x67, 0x08, 0x56, 0x80, 0x53, 0x81, 0x60, 0xf6, 0x4e, 0x71, 0x4e, 0x75};
+        memcpy(at(0x200400, sizeof code), code, sizeof code);
+        st.r[1] = 3000000;
+        printf("%u\n", (unsigned)(CALL(0x200400, 0) & 0xffffffff));
+        "#;
+    assert_eq!(run(&c, main), "9000000\n");
+    assert!(c_function(&c, 0x20_0400).contains("    FD_TAIL(f_200404(s));\n"), "{c}");
+    assert!(c_function(&c, 0x20_0404).contains("    FD_TAIL(f_200400(s));\n"), "{c}");
+}
+
+/// The same loop for WebAssembly: a jump (`return_call`) when the target has tail calls, a call
+/// when it has not, which is what a host must then know (the loop is as deep as it is long).
+/// Compiled without optimisation: a compiler that optimises makes a loop of this small one by
+/// itself, either way, which it cannot be counted on to do for a real one.
+#[test]
+fn for_wasm32_a_tail_call_is_a_jump_when_the_target_has_tail_calls() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("skipped: no clang");
+        return;
+    }
+    let code = hex("4a81 6708 5680 5381 60f6 4e71 4e75");
+    let c = snapshot("tail-loop-wasm", 0x20_0400, &code, &[0x20_0400, 0x20_0404]).recompile().expect("recompile").c;
+    let dir = fd_testkit::cc::scratch_dir();
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let src = dir.join("recomp-tail-loop.c");
+    std::fs::write(&src, format!("{c}\n")).expect("write");
+    for (flags, jumps) in [(&["-mtail-call"][..], true), (&[][..], false)] {
+        let out = Command::new("clang")
+            .args(["--target=wasm32", "-nostdlib", "-O0", "-w", "-S", "-o", "-"])
+            .args(flags)
+            .arg(&src)
+            .output()
+            .expect("clang");
+        if String::from_utf8_lossy(&out.stderr).contains("unknown target") {
+            eprintln!("skipped: clang has no wasm32 target");
+            return;
+        }
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let assembly = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(assembly.contains("return_call\tf_200400"), jumps, "{flags:?}:\n{assembly}");
+        assert_eq!(assembly.contains("return_call\tf_200404"), jumps, "{flags:?}:\n{assembly}");
+    }
+}
+
 // ---- the size of the C: values written once and read once are expressions, dead stores go -----
 
 /// The text of the C function `f_<hex>` in `c`, up to its closing brace.
