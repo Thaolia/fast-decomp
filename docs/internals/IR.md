@@ -269,6 +269,54 @@ x86 SSE returns: a NaN operand quieted (bit 22 or 51 set), the first NaN operand
 sign and the top of its payload. `fmin`/`fmax` kinds `ieee`/`num` follow AArch64 (a signalling NaN wins over a
 quiet one, then the first operand). Tests check this against the host CPU.
 
+### Extended-precision float ops (pure): `fx`
+
+The 68881/68882 (and the 68040's FPU) compute in an 80-bit extended format whose results depend on the
+rounding mode and the rounding precision that `FPCR` holds at run time, and report exceptions. The float ops
+above (binary32/binary64, premise P2: one fixed environment) cannot say that, so one more op does, and the
+existing ones are unchanged (the x86 exports stay byte for byte).
+
+`fx.<fn> a, b, c` (pure, no lanes). The operands are `a`, `b` of 80 bits (`b` is ignored by a unary
+function: pass any value of that type) and `c` of 32 bits, the value of `FPCR`: only bits 7-6 (rounding
+precision: 0 extended, 1 single, 2 double) and 5-4 (rounding mode: 0 nearest even, 1 toward zero, 2 down,
+3 up) are read. The result is `8 + w` bits: the **exception byte** on top (bit 7 BSUN, 6 SNAN, 5 OPERR,
+4 OVFL, 3 UNFL, 2 DZ, 1 INEX2, 0 INEX1: the layout of the `FPSR` exception status byte shifted down), below
+it the value, `w` bits (80 unless the function says so). An op that reads only the value takes
+`extract.w(result, 0)`; the exception byte is `extract.8(result, w)`. Being pure it is folded and numbered
+like any pure op, and the evaluator (`fd-ir/src/softx80.rs`) is the definition.
+
+The 80-bit value has the 68881 layout: sign in bit 79, 15-bit biased exponent in bits 78-64, the 64-bit
+significand below it with its integer bit explicit (bit 63). Infinity is exponent `$7FFF` and a zero
+fraction (the integer bit is ignored on input and clear in a result); a NaN is exponent `$7FFF` and a
+non-zero fraction, quiet when bit 62 is set. An operand that is denormalized or unnormalized is normalized
+before use; results are canonical. A NaN result is the one the manuals give (the first NaN operand, quieted;
+for an invalid operation without a NaN operand the default NaN, all ones in the fraction).
+
+| `fn` | `w` | Semantics (`c` selects the rounding of the result) |
+| --- | --- | --- |
+| `round` | 80 | `a` rounded to the precision and mode of `c` (`fmove` between registers, and after a conversion) |
+| `add` `sub` `mul` `div` | 80 | `a + b`, `a - b`, `a * b`, `a / b`: one rounding |
+| `sglmul` `sgldiv` | 80 | `fsglmul`, `fsgldiv`: the operands rounded to single precision, the result computed as the 68881 does |
+| `sqrt` | 80 | square root of `a` |
+| `neg` `abs` | 80 | `-a`, `\|a\|`, rounded like any result (the 68881 rounds them) |
+| `int` `intrz` | 80 | `a` rounded to an integer by the mode of `c`, or toward zero |
+| `cmp` | 4 | the condition codes `N Z I NaN` (bits 3-0) of `fcmp a, b` (the comparison of `b - a` without the arithmetic: no exception but SNAN, OPERR and BSUN rules of the manual); `ftst` is `cmp` of `a` with zero |
+| `fromi` | 80 | the signed integer in the low bits of `a` sign-extended to 80 bits, exactly (no rounding: 32 bits fit) |
+| `toi8` `toi16` `toi32` | 8, 16, 32 | `a` rounded to an integer by the mode of `c`; out of range: the largest magnitude of its sign and OPERR; a NaN: the largest positive and OPERR; INEX2 when rounding changed it |
+| `fromf32` `fromf64` | 80 | the binary32 / binary64 in the low bits of `a`, exactly (a denormal is normalized, SNAN raised for a signalling NaN) |
+| `tof32` `tof64` | 32, 64 | `a` rounded to binary32 / binary64 by the mode of `c`, with OVFL, UNFL, INEX2 as the manual says |
+
+Not in the op, because the value is a bit pattern or a table: the condition codes `N Z I NaN` of a result
+(built with integer ops from the 80-bit value), `fmovecr` (a ROM of constants), the transcendental
+functions (`fsin`, `fetox`, ...: their results differ between the 68881, the 68882 and the 68040/060, and
+cannot be exact), the packed decimal format, `frem`/`fmod`/`fscale`/`fgetexp`/`fgetman` (later functions of
+the same op). A lifter that meets one keeps it `Unknown`.
+
+**Verification.** The two sides of V1 for these ops are the evaluator and an independent implementation
+(the `m68k` crate's 68881 softfloat, run through whole instructions in `fd-m68k/tests/v1_020.rs`); the C
+runtime of `fd-recomp` carries a second implementation of the evaluator and is compared with it by
+`tests/recomp_diff.rs`.
+
 ### Lane-wise ops
 
 An op marked L with lane width `l` (text suffix `.x8` … `.x256`) applies the scalar op to each lane
@@ -660,8 +708,9 @@ stall a whole-program run).
 
 - At most 256 registers per ISA, 512-bit values, 65,535 block arguments per edge, switch selectors of at
   most 64 bits.
-- `mulhiu`/`mulhis` up to 256 bits; float ops only binary32/binary64 (x87 extended and binary16 are not
-  expressible; they stay `Unknown` or intrinsics).
+- `mulhiu`/`mulhis` up to 256 bits; the float ops are binary32/binary64 only; the 68881's 80-bit extended
+  format has its own op, `fx` (*Extended-precision float ops*); the x87's, and binary16, are not
+  expressible (they stay `Unknown` or intrinsics).
 - No atomic or volatile marking on `Load`/`Store`; `lock`-prefixed instructions lift to their sequential
   semantics or an intrinsic, at the lifter's choice.
 - The memory model never faults and has no notion of mapped ranges or permissions; the interpreter cannot
