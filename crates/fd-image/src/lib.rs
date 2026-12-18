@@ -1,5 +1,5 @@
-//! Binary loaders: PE32+ x86-64, ELF64 x86-64, Mach-O arm64, Amiga Hunk and Amiga Kickstart ROM
-//! files become one [`Image`].
+//! Binary loaders: PE32+ x86-64, ELF64 x86-64, Mach-O arm64, Amiga Hunk, Amiga Kickstart ROM
+//! and Amiga memory snapshot files become one [`Image`].
 //!
 //! An `Image` is a zero-copy view of the file plus compact tables built once at load: mappings,
 //! sections, symbols, imports with their slots and stubs, exports, relocated pointer slots,
@@ -12,6 +12,7 @@
 // The only unsafe code is the memory map in `Image::open`.
 #![deny(unsafe_code)]
 
+mod amigamem;
 mod amigarom;
 mod build;
 mod eh_frame;

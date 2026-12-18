@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use fd_pipeline::{Options, Session};
+use fd_pipeline::{Options, RecompOptions, Session};
 
 fn open(name: &str) -> Session {
     let path = format!("{}/../fd-image/tests/fixtures/amiga/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -260,4 +260,272 @@ void fd_lib_call(fd_state *s, const char *lib, const char *name, uint32_t lvo) {
         return;
     }
     assert_eq!(text, "dos.library Open 30\ndos.library Read 42\ndos.library Close 36\nresult 7\n");
+}
+
+// ---- memory snapshots: the hooks a host of bare-metal code needs ----------------------------
+
+/// A memory snapshot file (`fd-image`, `amigamem.rs`) of one run of bytes, opened.
+fn snapshot(name: &str, base: u32, code: &[u8], entries: &[u32]) -> Session {
+    snapshot_with_volatile(name, base, code, entries, &[])
+}
+
+/// [`snapshot`] with the bytes the program rewrites, as `(address, size)`.
+fn snapshot_with_volatile(
+    name: &str,
+    base: u32,
+    code: &[u8],
+    entries: &[u32],
+    volatile: &[(u32, u32)],
+) -> Session {
+    let mut file = b"FDMEM68K".to_vec();
+    for word in [1, 1, entries.len() as u32, volatile.len() as u32, base, code.len() as u32] {
+        file.extend_from_slice(&word.to_be_bytes());
+    }
+    for entry in entries {
+        file.extend_from_slice(&entry.to_be_bytes());
+    }
+    for (va, size) in volatile {
+        file.extend_from_slice(&va.to_be_bytes());
+        file.extend_from_slice(&size.to_be_bytes());
+    }
+    file.extend_from_slice(code);
+    let dir = fd_testkit::cc::scratch_dir();
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let path = dir.join(format!("recomp-{name}-{}.fdmem", std::process::id()));
+    std::fs::write(&path, file).expect("write");
+    let session = fd_pipeline::open(&path, &Options { jobs: 2, ..Options::default() }).expect("open");
+    let _ = std::fs::remove_file(&path);
+    session
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+    digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+}
+
+/// The instructions a host performs reach `fd_system` with their address, the address after
+/// them, the operation and its operand; execution goes on where the hook says. `trap #3` runs
+/// its handler as a call, and the handler's `rte` returns to the instruction after the trap.
+///
+/// ```text
+/// 200100  move.w #$2700,sr    200110  move.w d1,sr     200118  trap #3     200124  addq.l #2,d2
+/// 200104  ori.w  #$0010,sr    200112  move.w (a0)+,sr  20011a  moveq #5,d0 200126  rte
+/// 200108  andi.w #$f8ff,sr    200114  move.l a1,usp    20011c  stop #$2000
+/// 20010c  eori.w #$0001,sr    200116  move.l usp,a2    200120  addq.l #1,d0 ; rts
+///
+/// The moves of the user stack pointer (200114, 200116) are not the host's: the lifter keeps the
+/// pointer in a register of its own, so `a2` holds what `a1` held.
+/// ```
+#[test]
+fn privileged_instructions_and_traps_reach_the_host() {
+    let code =
+        hex("46fc2700 007c0010 027cf8ff 0a7c0001 46c1 46d8 4e61 4e6a 4e43 7005 4e722000 5280 4e75 5482 4e73");
+    let session = snapshot("sys", 0x20_0100, &code, &[0x20_0100, 0x20_0124]);
+    let result = session.recompile().expect("recompile");
+    assert_eq!(result.unsupported, [], "every instruction is translated or the host's");
+    let hooks = r#"
+void fd_system(fd_state *s, uint64_t va, uint64_t next, unsigned kind, uint64_t operand) {
+    printf("%llx %llx %u %llx\n", (unsigned long long)va, (unsigned long long)next, kind, (unsigned long long)operand);
+    s->ra = next;
+    if (kind == FD_SYS_EXCEPTION) {
+        /* A 68000 frame: the status word, then the address to return to. */
+        s->r[SP] -= 6; fd_store(s, s->r[SP], 2, 0x2000); fd_store(s, s->r[SP] + 2, 4, next);
+        fd_dispatch(s, 0x200124);
+    } else if (kind == FD_SYS_EXCEPTION_RETURN) {
+        s->ra = fd_load(s, s->r[SP] + 2, 4); s->r[SP] += 6;
+    }
+}
+"#;
+    let text = run_with_hooks(
+        &result.c,
+        hooks,
+        r#"
+        st.r[1] = 0xffff2015; st.r[8] = 0x201000; st.r[9] = 0xaa55;
+        fd_store(&st, 0x201000, 2, 0x2704);
+        printf("d0 %u ", (unsigned)CALL(0x200100, 0));
+        printf("d2 %u a0 %x a2 %x\n", (unsigned)st.r[2], (unsigned)st.r[8], (unsigned)st.r[10]);
+        "#,
+    );
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(
+        text,
+        "200100 200104 0 2700\n200104 200108 2 10\n200108 20010c 1 f8ff\n20010c 200110 3 1\n\
+         200110 200112 0 2015\n200112 200114 0 2704\n\
+         200118 20011a 6 23\n200126 200128 7 0\n20011c 200120 4 2000\nd0 6 d2 2 a0 201002 a2 aa55\n"
+    );
+}
+
+/// `FD_ENTER` is the first statement of a function and `FD_TICK` stands before the first
+/// instruction of each block, with the cost of the block's instructions (four cycles a word):
+/// a host counts time there and can run an interrupt between two instructions.
+///
+/// ```text
+/// 200200  moveq #3,d0
+/// 200202  add.l d0,d1 ; subq.l #1,d0 ; bne.s 200202
+/// 200208  rts
+/// ```
+#[test]
+fn every_block_announces_its_address_and_its_cost() {
+    let session = snapshot("tick", 0x20_0200, &hex("7003 d280 5380 66fa 4e75"), &[0x20_0200]);
+    let c = session.recompile().expect("recompile").c;
+    let prelude = "void enter(unsigned long long va);\nvoid tick(unsigned long long va, unsigned cost);\n\
+                   #define FD_ENTER(va) enter(va)\n#define FD_TICK(va, cost) tick(va, cost)\n";
+    let hooks = r#"
+void enter(unsigned long long va) { printf("enter %llx\n", va); }
+void tick(unsigned long long va, unsigned cost) { printf("tick %llx %u\n", va, cost); }
+"#;
+    let text = run_with_hooks(
+        &format!("{prelude}{c}"),
+        hooks,
+        "CALL(0x200200, 0); printf(\"d1 %u\\n\", (unsigned)st.r[1]);",
+    );
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(
+        text,
+        "enter 200200\ntick 200200 4\ntick 200202 12\ntick 200202 12\ntick 200202 12\ntick 200208 4\nd1 6\n"
+    );
+    // Without the definitions the same file compiles and runs: the macros are empty.
+    let plain = run(&c, "CALL(0x200200, 0); printf(\"d1 %u\\n\", (unsigned)st.r[1]);");
+    assert_eq!(plain, "d1 6\n");
+}
+
+/// A function the host stands for is a call of `fd_hook` with its address, whoever calls it.
+///
+/// ```text
+/// 200300  bsr.s 200306 ; addq.l #1,d0 ; rts
+/// 200306  moveq #9,d0 ; rts
+/// ```
+#[test]
+fn a_hooked_function_is_the_hosts() {
+    let session = snapshot("hook", 0x20_0300, &hex("6104 5280 4e75 7009 4e75"), &[0x20_0300]);
+    let own =
+        run(&session.recompile().expect("recompile").c, "printf(\"%u\\n\", (unsigned)CALL(0x200300, 0));");
+    if own.is_empty() {
+        return;
+    }
+    assert_eq!(own, "10\n");
+    let hooked = |hooks: &[u64]| session.recompile_opts(&RecompOptions { hooks, ..RecompOptions::default() });
+    let c = hooked(&[0x20_0306]).expect("recompile").c;
+    let hooks = r#"
+void fd_hook(fd_state *s, uint64_t addr) {
+    printf("hook %llx\n", (unsigned long long)addr);
+    s->r[D0] = 40;
+    fd_host_return(s);
+}
+"#;
+    let text = run_with_hooks(&c, hooks, "printf(\"%u\\n\", (unsigned)CALL(0x200300, 0));");
+    assert_eq!(text, "hook 200306\n41\n");
+    // No function starts in the middle of `a`.
+    let error = hooked(&[0x20_0302]).err().expect("refused");
+    assert_eq!(error, "no function starts at the hooked address 0x200302");
+
+    // `FD_RETURNED` stands where a call comes back, with the return address: once here, in `a`.
+    let prelude = "void returned(unsigned long long va);\n#define FD_RETURNED(va) returned(va)\n";
+    let hooks = "void returned(unsigned long long va) { printf(\"returned %llx\\n\", va); }\n";
+    let own = session.recompile().expect("recompile").c;
+    let text =
+        run_with_hooks(&format!("{prelude}{own}"), hooks, "printf(\"%u\\n\", (unsigned)CALL(0x200300, 0));");
+    assert_eq!(text, "returned 200302\n10\n");
+}
+
+/// The function table says which bytes each function was translated from and gives their hash
+/// (FNV-1a, 64 bits): a host compares it with its memory, where a loader may have put other code
+/// since. The two functions of `hook.s` are 6 and 4 bytes; a changed byte changes the hash.
+#[test]
+fn the_function_table_hashes_the_bytes_of_each_function() {
+    let fnv = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    };
+    let code = hex("6104 5280 4e75 7009 4e75");
+    let session = snapshot("table", 0x20_0300, &code, &[0x20_0300]);
+    let plain = session.recompile().expect("recompile").c;
+    assert!(!plain.contains("fd_functions"), "only when asked for");
+    let c = session
+        .recompile_opts(&RecompOptions { function_table: true, ..RecompOptions::default() })
+        .expect("recompile")
+        .c;
+    assert!(
+        c.contains(
+            "const fd_code_range fd_code_ranges[] = {\n    {0x200300ull, 6},\n    {0x200306ull, 4},\n};"
+        ),
+        "{c}"
+    );
+    let expected = format!(
+        "const fd_function fd_functions[] = {{\n    {{0x200300ull, {:#x}ull, 0, 1}},\n    {{0x200306ull, {:#x}ull, 1, 1}},\n}};\nconst unsigned fd_num_functions = 2;",
+        fnv(&code[..6]),
+        fnv(&code[6..])
+    );
+    assert!(c.contains(&expected), "{c}");
+    let text = run(&c, "printf(\"%u %u\\n\", fd_num_functions, (unsigned)fd_code_ranges[1].size);");
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "2 4\n");
+}
+
+/// Code that stores into its own operands: the snapshot holds one of the values, and names the
+/// bytes (*volatile*). An operand that holds one is read from memory when its instruction runs,
+/// so the translation follows the program; its bytes are left out of the function's hash, since
+/// they change without the function becoming another one.
+///
+/// ```text
+/// 200400  move.w #$0005,d0         303c 0005            the immediate, at 200402
+/// 200404  add.w  $00201000.l,d0    d079 0020 1000       the address, at 200406
+/// 20040a  rts
+/// ```
+#[test]
+fn an_operand_the_program_rewrites_is_read_when_the_instruction_runs() {
+    let code = hex("303c 0005 d079 0020 1000 4e75");
+    // The program is in the memory it runs in: its operands are read there.
+    let main = r#"
+        static const uint8_t code[] = {0x30, 0x3c, 0x00, 0x05, 0xd0, 0x79, 0x00, 0x20, 0x10, 0x00, 0x4e, 0x75};
+        memcpy(at(0x200400, sizeof code), code, sizeof code);
+        fd_store(&st, 0x201000, 2, 100); fd_store(&st, 0x201010, 2, 1000);
+        printf("%u ", (unsigned)(CALL(0x200400, 0) & 0xffff));
+        fd_store(&st, 0x200402, 2, 77); fd_store(&st, 0x200406, 4, 0x201010);
+        printf("%u\n", (unsigned)(CALL(0x200400, 0) & 0xffff));
+        "#;
+    // The snapshot's values are constants of the translation: the stores change nothing.
+    let fixed = snapshot("fixed", 0x20_0400, &code, &[0x20_0400]);
+    let text = run(&fixed.recompile().expect("recompile").c, main);
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "105 105\n");
+
+    let session =
+        snapshot_with_volatile("volatile", 0x20_0400, &code, &[0x20_0400], &[(0x20_0402, 2), (0x20_0406, 4)]);
+    let result = session
+        .recompile_opts(&RecompOptions { function_table: true, ..RecompOptions::default() })
+        .expect("recompile");
+    assert_eq!(result.unsupported, []);
+    assert_eq!(run(&result.c, main), "105 1077\n");
+    // The operation words and the `rts`: 303c, d079, 4e75.
+    assert!(
+        result.c.contains(
+            "fd_code_ranges[] = {\n    {0x200400ull, 2},\n    {0x200404ull, 2},\n    {0x20040aull, 2},\n};"
+        ),
+        "{}",
+        result.c
+    );
+    let hash = hex("303c d079 4e75")
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    assert!(result.c.contains(&format!("{{0x200400ull, {hash:#x}ull, 0, 3}}")), "{}", result.c);
+
+    // An operation word cannot be read at run time: the instruction is reported, not translated
+    // as if the snapshot's word were what runs.
+    let opcode = snapshot_with_volatile("opcode", 0x20_0400, &code, &[0x20_0400], &[(0x20_0404, 2)]);
+    let result = opcode.recompile().expect("recompile");
+    assert_eq!(
+        result.unsupported,
+        [(
+            0x20_0404,
+            "the program rewrites this instruction, outside an operand that is read when it runs".to_string()
+        )]
+    );
 }

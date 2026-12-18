@@ -12,6 +12,8 @@ pub enum Format {
     AmigaHunk,
     /// Amiga Kickstart ROM image, mapped where the CPU sees it.
     AmigaRom,
+    /// Snapshot of an Amiga's memory: runs of bytes at the addresses they were at, not relocated.
+    AmigaMemory,
 }
 
 /// Instruction set of the loaded image.
@@ -364,6 +366,8 @@ pub enum HintSource {
     IfuncResolver,
     /// Amiga resident tag: its `rt_Init` code, auto-init routine or library vector.
     RomTag,
+    /// Amiga memory snapshot: an address its producer saw control arrive at.
+    Snapshot,
 }
 
 /// Properties of a [`FuncHint`].

@@ -375,7 +375,8 @@ impl<'a, I: Isa> Driver<'a, I> {
                 HintSource::FunctionStarts
                 | HintSource::CfGuard
                 | HintSource::IfuncResolver
-                | HintSource::RomTag => Evidence::Strong,
+                | HintSource::RomTag
+                | HintSource::Snapshot => Evidence::Strong,
                 HintSource::Symbol => continue,
             };
             self.add_function(rva, Source::UnwindHint, evidence);

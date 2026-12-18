@@ -256,6 +256,9 @@ impl Lifter<'_, '_, '_> {
     /// Resolves `ea` for an operand of `size`: computes its address and does its postincrement
     /// or predecrement.
     pub(crate) fn resolve(&mut self, ea: Ea, size: Size) -> Loc {
+        if let Some(loc) = self.resolve_dynamic(ea, size) {
+            return loc;
+        }
         match ea {
             Ea::D(r) | Ea::A(r) => Loc::Reg(r),
             Ea::Ind(r) => Loc::Mem(self.get(gpr(r))),
@@ -286,6 +289,46 @@ impl Lifter<'_, '_, '_> {
                 Loc::Imm(self.c(ty, imm.value as u64 & mask))
             }
         }
+    }
+
+    /// `ea` when its extension words are bytes the program rewrites: the operand is what those
+    /// words hold when the instruction runs, so they are loaded, not taken from the image.
+    fn resolve_dynamic(&mut self, ea: Ea, size: Size) -> Option<Loc> {
+        let insn = self.insn?;
+        let field = (0..2).find_map(|k| match insn.ops[k] {
+            Operand::Ea(operand) if operand == ea => self.dynamic[k],
+            _ => None,
+        })?;
+        let at = insn.pc.wrapping_add(u32::from(field.offset));
+        let word = |this: &mut Self| {
+            let address = this.c32(at);
+            let low = this.b.load(Ty::I16, address);
+            this.b.sext(Ty::I32, low)
+        };
+        Some(match ea {
+            Ea::Imm(_) => {
+                // A byte immediate is the low byte of its word.
+                let address = self.c32(if size == Size::Byte { at.wrapping_add(1) } else { at });
+                Loc::Imm(self.b.load(ty_of(size), address))
+            }
+            Ea::AbsL(_) => {
+                let address = self.c32(at);
+                Loc::Mem(self.b.load(Ty::I32, address))
+            }
+            Ea::AbsW(_) => Loc::Mem(word(self)),
+            Ea::Disp(r, _) => {
+                let base = self.get(gpr(r));
+                let disp = word(self);
+                Loc::Mem(self.b.add(base, disp))
+            }
+            // The displacement counts from the address of its own word.
+            Ea::PcDisp(_) => {
+                let base = self.c32(at);
+                let disp = word(self);
+                Loc::Mem(self.b.add(base, disp))
+            }
+            _ => return None,
+        })
     }
 
     /// The address of a control-mode operand (`lea`, `pea`, `jmp`, `jsr`): no side effect.

@@ -345,22 +345,23 @@ impl Isa for M68k {
 }
 
 /// The length of the run of `nop` and zero words at the start of `bytes` (at address `pc`) that
-/// fills up to a 4-byte boundary, when it is at least two words and has a `nop`: the alignment
-/// filler between two functions (`nop` then a zero word). A lone `nop`, a run that ends off the
-/// boundary is code, and a run of zero words alone is what data decodes to (`ori.b #0,d0`: see
-/// `Cursor::suspicious`), not filler.
+/// fills up to a 4-byte boundary, when it has both a `nop` and a zero word: the alignment
+/// filler between two functions (`nop` then a zero word). A run that ends off the boundary is
+/// code. So is a run of `nop`s alone, on any boundary: hand-written code waits with them (a delay
+/// routine is `nop ; nop ; rts`). A run of zero words alone is what data decodes to
+/// (`ori.b #0,d0`: see `Cursor::suspicious`), not filler.
 fn alignment_filler(bytes: &[u8], pc: u32) -> Option<usize> {
     let mut len = 0;
-    let mut nops = 0;
+    let (mut nops, mut zeros) = (0, 0);
     while let Some(w) = bytes.get(len..len + 2) {
         match w {
             [0x4E, 0x71] => nops += 1,
-            [0, 0] => {}
+            [0, 0] => zeros += 1,
             _ => break,
         }
         len += 2;
     }
-    (len >= 4 && nops > 0 && pc.wrapping_add(len as u32).is_multiple_of(4)).then_some(len)
+    (nops > 0 && zeros > 0 && pc.wrapping_add(len as u32).is_multiple_of(4)).then_some(len)
 }
 
 /// The instructions of the straight-line `bytes`, loaded at `va`, up to the first that does not
@@ -1304,6 +1305,20 @@ mod tests {
         assert_eq!((step.len, step.flow), (4, Flow::Trap(Trap::Break)));
         // A run that ends off the boundary is code.
         let mut cursor = M68k::cursor(&[0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x71], 0);
+        assert_eq!(cursor.step().flow, Flow::Next);
+    }
+
+    /// Hand-written code waits with `nop`s: a delay routine is `nop ; nop ; rts`, and a loader
+    /// puts four of them after a write to a drive's control lines. A run of `nop`s alone is
+    /// code whatever boundary it ends on; the filler has a zero word.
+    #[test]
+    fn nops_alone_are_code_even_up_to_the_boundary() {
+        let mut cursor = M68k::cursor(&[0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x75], 0);
+        for expected in [Flow::Next, Flow::Next, Flow::Return] {
+            let step = cursor.step();
+            assert_eq!((step.len, step.flow), (2, expected));
+        }
+        let mut cursor = M68k::cursor(&[0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x71, 0x4E, 0x75], 0);
         assert_eq!(cursor.step().flow, Flow::Next);
     }
 

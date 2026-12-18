@@ -164,7 +164,7 @@ impl<'a> Ctx<'a> {
             data,
             win64: image.abi() == Abi::Win64,
             absolute: image.pointer_slots().is_empty(),
-            supervisor: image.format() == fd_image::Format::AmigaRom,
+            supervisor: matches!(image.format(), fd_image::Format::AmigaRom | fd_image::Format::AmigaMemory),
             unproven_tables,
             space,
             image,

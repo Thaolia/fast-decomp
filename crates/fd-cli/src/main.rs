@@ -207,16 +207,32 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "recomp",
-        usage: "recomp FILE --out PATH.c [--embed-image] [--fd-dir DIR] [--jobs N]",
+        usage: "recomp FILE --out PATH.c [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]",
         about: "Recompiles every function to C that does what the register-form IR does (m68k images\n\
                 only): one C function per function, a dispatcher, and the runtime header inlined. The\n\
                 hooks the file declares (fd_load, fd_store, fd_trap, fd_unknown, fd_unresolved) are the\n\
                 program's to define. --embed-image also writes the image\'s initial memory into the C\n\
                 (fd_segments, fd_num_segments, fd_entry), for a program that reads no file. --fd-dir\n\
                 DIR names the Amiga library calls its .fd files cover: such a call reaches the hook\n\
-                fd_lib_call(s, library, name, vector) in place of fd_unresolved. Prints what was not\n\
-                translated on standard error.",
-        flags: &[("--out", true), ("--embed-image", false), JOBS, NO_DEBUG, FD_DIR, PROJECT, NO_PROJECT],
+                fd_lib_call(s, library, name, vector) in place of fd_unresolved. --hooks FILE lists\n\
+                addresses (one per line, # starts a comment) of functions the program stands for: each\n\
+                is emitted as a call of fd_hook(s, address) in place of its code. The privileged\n\
+                instructions and trap #n reach fd_system; FD_ENTER and FD_TICK are macros the program\n\
+                may define. --function-table also writes, for each function, the runs of bytes it\n\
+                was translated from and their hash (fd_functions, fd_code_ranges, fd_num_functions),\n\
+                for a program whose memory holds code that changes. Prints what was not translated on\n\
+                standard error.",
+        flags: &[
+            ("--out", true),
+            ("--embed-image", false),
+            ("--function-table", false),
+            ("--hooks", true),
+            JOBS,
+            NO_DEBUG,
+            FD_DIR,
+            PROJECT,
+            NO_PROJECT,
+        ],
         run: cmd_recomp,
     },
     Command {
@@ -1484,12 +1500,36 @@ fn print_with(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Result<(), 
     out(&String::from_utf8_lossy(&buffer))
 }
 
+/// The addresses a file lists, one per line; `#` starts a comment.
+fn address_list(path: &str) -> Result<Vec<u64>, Failure> {
+    let text = std::fs::read_to_string(path).map_err(|e| usage_error(format!("{path}: {e}")))?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let word = line.split('#').next().unwrap_or("").trim();
+        if word.is_empty() {
+            continue;
+        }
+        out.push(
+            parse_number(word)
+                .ok_or_else(|| usage_error(format!("{path}:{}: not an address: {word}", n + 1)))?,
+        );
+    }
+    Ok(out)
+}
+
 fn cmd_recomp(args: &Args) -> Result<ExitCode, Failure> {
     let out = args.value("--out").ok_or_else(|| usage_error("recomp: --out PATH.c is required"))?;
+    let hooks = match args.value("--hooks") {
+        Some(path) => address_list(path)?,
+        None => Vec::new(),
+    };
     let session = open_session(args)?;
-    let result = session
-        .recompile_with(args.has("--embed-image"))
-        .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
+    let options = fd_pipeline::RecompOptions {
+        embed_image: args.has("--embed-image"),
+        hooks: &hooks,
+        function_table: args.has("--function-table"),
+    };
+    let result = session.recompile_opts(&options).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     std::fs::write(out, &result.c).map_err(|e| usage_error(format!("{out}: {e}")))?;
     for (va, what) in &result.unsupported {
         eprintln!("fast-decomp: {va:#x}: not translated: {what}");

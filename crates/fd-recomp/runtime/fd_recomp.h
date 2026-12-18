@@ -41,6 +41,50 @@ extern void fd_unresolved(fd_state *s, uint64_t va, uint64_t target);
  * use it. */
 extern void fd_lib_call(fd_state *s, const char *library, const char *name, uint32_t lvo);
 
+/* A machine instruction the host performs (`kind` is one of FD_SYS_*, `operand` its value): `va` is
+ * its address and `next` the address after it. The hook says where execution goes on by the
+ * address it leaves in `s->ra`: `next` to continue after the instruction, any other address to
+ * leave the function, as a return that does not go to the caller does. */
+extern void fd_system(fd_state *s, uint64_t va, uint64_t next, unsigned kind, uint64_t operand);
+/* A function the host stands for (the recompiler was told so): `addr` is where it starts. The same
+ * contract as `fd_unresolved`: it ends with `fd_host_return(s)`. */
+extern void fd_hook(fd_state *s, uint64_t addr);
+
+/* The status register becomes the operand, or is combined with it (m68k: `move` to SR, `andi`,
+ * `ori` and `eori` to SR). */
+#define FD_SYS_STATUS_SET 0u
+#define FD_SYS_STATUS_AND 1u
+#define FD_SYS_STATUS_OR 2u
+#define FD_SYS_STATUS_XOR 3u
+/* The status register becomes the operand and the processor waits for an interrupt (`stop`). */
+#define FD_SYS_STOP 4u
+/* The reset line of the peripherals (`reset`). */
+#define FD_SYS_RESET 5u
+/* The exception whose vector number is the operand (`trap #n` is 32 + n). */
+#define FD_SYS_EXCEPTION 6u
+/* The return from an exception (`rte`): the host pops the frame and leaves the address in `s->ra`. */
+#define FD_SYS_EXCEPTION_RETURN 7u
+
+/* ---- points the host may define before this header ------------------------------------------
+ * FD_ENTER(va): the first statement of the function that starts at `va`.
+ * FD_TICK(va, cost): between two machine instructions, before the one at `va`, once for each run
+ * of the instructions that start in the same block; `cost` is the sum of what the recompiler was
+ * told they cost.
+ * FD_RETURNED(va): control came back into the function at `va`, after a call (or an instruction
+ * the host performed) that returned there: what ran meanwhile may have changed what the function
+ * is the translation of.
+ * All are statements inside a `void` function with the state in `s`, so a definition may return
+ * from the function, as the check after a call does. */
+#ifndef FD_ENTER
+#define FD_ENTER(va)
+#endif
+#ifndef FD_RETURNED
+#define FD_RETURNED(va)
+#endif
+#ifndef FD_TICK
+#define FD_TICK(va, cost)
+#endif
+
 /* ---- generated: the function starting at `addr`, run to its return --------------------------- */
 void fd_dispatch(fd_state *s, uint64_t addr);
 

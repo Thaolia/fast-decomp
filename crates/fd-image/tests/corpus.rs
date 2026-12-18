@@ -65,7 +65,9 @@ fn check_dir_in(corpus: &Path, dir: &str, full_disassembly: bool, tier: Tier) {
             Format::Elf => binutils::check_elf(&path, &image, full_disassembly),
             Format::Pe => binutils::check_pe(&path, &image),
             // No host tool reads Mach-O or the Amiga formats; the fixture tests cover them.
-            Format::MachO | Format::AmigaHunk | Format::AmigaRom => binutils::Checked::default(),
+            Format::MachO | Format::AmigaHunk | Format::AmigaRom | Format::AmigaMemory => {
+                binutils::Checked::default()
+            }
         };
         println!("{} loaded in {:.3} ms: {checked:?}", path.display(), load.as_secs_f64() * 1e3);
     }

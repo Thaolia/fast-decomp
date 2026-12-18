@@ -19,6 +19,9 @@ use crate::regs::{self, CCR_SET, ISA};
 pub struct LiftOptions<'r> {
     /// Facts about call sites; without one, every call gets the convention's defaults.
     pub resolver: Option<&'r dyn CallResolver>,
+    /// The bytes of the image the program rewrites while it runs, as sorted `(address, size)`:
+    /// an operand that holds one is read from memory when its instruction runs (`fields.rs`).
+    pub volatile: &'r [(u64, u64)],
 }
 
 /// The decoded instructions of one graph block: first index into `insts`, count, and where and
@@ -118,8 +121,16 @@ pub fn lift<'c>(
     abi.tail_call_reads(&mut scratch.tail_reads);
     (scratch.call_writes, scratch.call_clobbers) = crate::abi::call_sets(abi);
     let mut stats = LiftStats::default();
-    let mut lifter =
-        Lifter { b: Builder::new(out), abi, scratch, resolver: options.resolver, insn: None, selector: None };
+    let mut lifter = Lifter {
+        b: Builder::new(out),
+        abi,
+        scratch,
+        resolver: options.resolver,
+        volatile: options.volatile,
+        insn: None,
+        dynamic: [None, None],
+        selector: None,
+    };
     for _ in graph.blocks().ids() {
         lifter.b.new_block();
     }
@@ -173,8 +184,11 @@ pub(crate) struct Lifter<'f, 's, 'r> {
     pub(crate) abi: &'f AbiDesc,
     pub(crate) scratch: &'s mut LiftScratch,
     pub(crate) resolver: Option<&'r dyn CallResolver>,
+    pub(crate) volatile: &'r [(u64, u64)],
     /// The instruction being lifted.
     pub(crate) insn: Option<Insn>,
+    /// Its operands that are read from memory (`fields.rs`).
+    pub(crate) dynamic: [Option<crate::fields::Field>; 2],
     /// The selector of the block's jump table, captured at the instruction that loads the entry.
     pub(crate) selector: Option<Inst>,
 }
@@ -210,6 +224,7 @@ fn lift_block(lifter: &mut Lifter<'_, '_, '_>, graph: &FuncGraph, id: FgBlock, s
         }
         let insn = lifter.scratch.insts[(first + k) as usize];
         lifter.insn = Some(insn);
+        lifter.dynamic = crate::fields::dynamic_fields(&insn, lifter.volatile).0;
         lifter.b.set_va(Va(u64::from(insn.pc)));
         if let Some(table) = table.filter(|t| t.load_va.0 == u64::from(insn.pc)) {
             lifter.capture_selector(insn, table.entry.size, table.selector_base);
@@ -485,6 +500,7 @@ fn lift_return_call(
     continuation: Block,
 ) {
     lifter.insn = Some(*push);
+    lifter.dynamic = [None, None];
     lifter.b.set_va(Va(u64::from(rts.pc)));
     let loc = lifter.resolve(call.callee, Size::Long);
     let target = lifter.read(loc, Size::Long);

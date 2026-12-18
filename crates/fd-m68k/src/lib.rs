@@ -5,6 +5,7 @@
 
 mod abi;
 mod decode;
+mod fields;
 mod fmt;
 mod idiom;
 mod insn;
@@ -15,6 +16,7 @@ mod sem;
 pub use abi::{AMIGAOS, call_sets};
 pub use decode::{Error, ctrl_name, decode};
 pub use fd_ir::lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
+pub use fields::{Field, dynamic_fields, is_volatile, operand_fields};
 pub use fmt::{op_name, write_insn};
 pub use idiom::{ReturnCall, return_call};
 pub use insn::*;
