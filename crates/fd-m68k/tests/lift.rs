@@ -186,18 +186,41 @@ fn tst_address_register() {
 const FPCR: RegId = RegId(38);
 const FPSR: RegId = RegId(39);
 
-/// `fmove.l #$a5,fpcr` and `fmove.l fpcr,d0`: the floating-point control registers move like any
+/// `fmove.l #$a0,fpcr` and `fmove.l fpcr,d0`: the floating-point control registers move like any
 /// other register (a SAS/C startup initialises FPCR this way, so that the code that follows is
 /// exact).
 #[test]
 fn fmove_of_a_control_register() {
-    let (out, _, _) = run_one(&[0xf2, 0x3c, 0x90, 0x00, 0x00, 0x00, 0x00, 0xa5], &[(FPCR, 0xffff)], &[]);
-    assert_eq!(reg(&out, FPCR), 0xa5);
+    let (out, _, _) = run_one(&[0xf2, 0x3c, 0x90, 0x00, 0x00, 0x00, 0x00, 0xa0], &[(FPCR, 0xffff)], &[]);
+    assert_eq!(reg(&out, FPCR), 0xa0);
     let (out, _, _) = run_one(&[0xf2, 0x00, 0xb0, 0x00], &[(FPCR, 0x1234), (D0, 7)], &[]);
     assert_eq!(reg(&out, D0), 0x1234);
     // fmove.l d1,fpsr (command word $8800): only FPSR changes.
-    let (out, _, _) = run_one(&[0xf2, 0x01, 0x88, 0x00], &[(D1, 0x55), (FPCR, 9)], &[]);
-    assert_eq!((reg(&out, FPSR), reg(&out, FPCR)), (0x55, 9));
+    let (out, _, _) = run_one(&[0xf2, 0x01, 0x88, 0x00], &[(D1, 0x58), (FPCR, 9)], &[]);
+    assert_eq!((reg(&out, FPSR), reg(&out, FPCR)), (0x58, 9));
+}
+
+/// FPCR has bits 15 to 4 only and FPSR bits 27 to 3 (MC68881/MC68882 UM 1.5.1 and 1.5.2, MC68040 UM
+/// 9.2): the other bits read back as zero whatever was loaded; FPIAR keeps all 32. Found by the
+/// 68020 oracle of `v1_020.rs`: the lifter kept the reserved bits.
+#[test]
+fn fmove_into_fpcr_and_fpsr_drops_the_reserved_bits() {
+    let ones = &[(D1, 0xffff_ffff)];
+    let (out, _, _) = run_one(&[0xf2, 0x01, 0x90, 0x00], ones, &[]);
+    assert_eq!(reg(&out, FPCR), 0x0000_fff0, "fmove.l d1,fpcr");
+    let (out, _, _) = run_one(&[0xf2, 0x01, 0x88, 0x00], ones, &[]);
+    assert_eq!(reg(&out, FPSR), 0x0fff_fff8, "fmove.l d1,fpsr");
+    let (out, _, _) = run_one(&[0xf2, 0x01, 0x84, 0x00], ones, &[]);
+    assert_eq!(reg(&out, FPIAR), 0xffff_ffff, "fmove.l d1,fpiar");
+    let (out, _, _) = run_one(&[0xf2, 0x3c, 0x90, 0x00, 0xff, 0xff, 0xff, 0xff], &[], &[]);
+    assert_eq!(reg(&out, FPCR), 0x0000_fff0, "fmove.l #-1,fpcr");
+    let (out, _, _) =
+        run_with(&[0xf2, 0x10, 0x9c, 0x00], |state| state.set_u64(A0, 0x1000), &[(0x1000, vec![0xff; 12])]);
+    assert_eq!(
+        (reg(&out, FPCR), reg(&out, FPSR), reg(&out, FPIAR)),
+        (0x0000_fff0, 0x0fff_fff8, 0xffff_ffff),
+        "fmovem.l (a0),fpcr/fpsr/fpiar"
+    );
 }
 
 /// `mulu.l d1,d0` and `muls.l d1,d0`: the low 32 bits of the product in `d0`; V is set when the
@@ -528,10 +551,10 @@ fn fmovem_of_control_registers_is_in_the_order_fpcr_fpsr_fpiar() {
         &[0xf2, 0x10, 0x9c, 0x00],
         |state| state.set_u64(A0, 0x1000),
         &[
-            (0x1000, 0x11u32.to_be_bytes().to_vec()),
-            (0x1004, 0x22u32.to_be_bytes().to_vec()),
+            (0x1000, 0x10u32.to_be_bytes().to_vec()),
+            (0x1004, 0x20u32.to_be_bytes().to_vec()),
             (0x1008, 0x33u32.to_be_bytes().to_vec()),
         ],
     );
-    assert_eq!((reg(&out, FPCR), reg(&out, FPSR), reg(&out, FPIAR)), (0x11, 0x22, 0x33));
+    assert_eq!((reg(&out, FPCR), reg(&out, FPSR), reg(&out, FPIAR)), (0x10, 0x20, 0x33));
 }

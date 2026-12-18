@@ -15,3 +15,5 @@ fd-ir.workspace = true
 [dev-dependencies]
 # V1 oracle: a 68000 emulator in pure Rust (MIT, a port of Musashi), no dependencies of its own.
 r68k.workspace = true
+# V1 oracle for the 68020 forms: a 68000-68040 emulator in pure Rust (MIT).
+m68k.workspace = true

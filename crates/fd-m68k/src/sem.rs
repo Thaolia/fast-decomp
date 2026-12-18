@@ -437,6 +437,7 @@ impl Lifter<'_, '_, '_> {
                     let Some(reg) = fpu_ctl_reg(mask) else { return false };
                     let loc = self.resolve(src, Size::Long);
                     let v = self.read(loc, Size::Long);
+                    let v = self.fpu_ctl_loaded(reg, v);
                     self.set(reg, v);
                 }
                 (Operand::FpCtl(mask), Operand::Ea(dst)) => {
@@ -1529,7 +1530,8 @@ impl Lifter<'_, '_, '_> {
                 let mantissa = self.b.load(Ty::I64, at_mantissa);
                 loaded.push((reg, self.b.concat(exponent, mantissa)));
             } else {
-                loaded.push((reg, self.b.load(Ty::I32, addr)));
+                let v = self.b.load(Ty::I32, addr);
+                loaded.push((reg, self.fpu_ctl_loaded(reg, v)));
             }
             let s = self.c32(size);
             addr = self.b.add(addr, s);
@@ -1543,6 +1545,19 @@ impl Lifter<'_, '_, '_> {
             _ => {}
         }
         true
+    }
+
+    /// What a floating-point control register holds after `value` is loaded into it: FPCR has bits 15
+    /// to 4 and FPSR bits 27 to 3 (MC68881/MC68882 UM 1.5.1 and 1.5.2, MC68040 UM 9.2), the other
+    /// bits read back as zero; FPIAR keeps all 32.
+    fn fpu_ctl_loaded(&mut self, reg: RegId, value: Inst) -> Inst {
+        let mask = match reg {
+            regs::FPCR => 0x0000_fff0,
+            regs::FPSR => 0x0fff_fff8,
+            _ => return value,
+        };
+        let mask = self.c32(mask);
+        self.b.and(value, mask)
     }
 
     /// `movep`: the bytes of a data register to or from every other byte of memory, high byte
