@@ -3,7 +3,8 @@
 //! For each function of a program, the register-form IR that `fd-recomp` turns into C is also run
 //! by the IR interpreter (`fd_ir::Interp`, the specification of the IR), on the same seeded
 //! pseudo-random machine states and the same memory. The emitted C is compiled with the host `cc`
-//! and run natively over the same states; the final registers (flags included), the way the run
+//! and run natively over the same states; the final registers (flags included, and the FPU's 80-bit
+//! ones in both halves), the way the run
 //! ended (return, trap and its kind, call or jump out of the function and its target) and every
 //! store, in order, are compared.
 //!
@@ -171,10 +172,15 @@ int main(int argc, char **argv) {
     uint32_t nregs;
     must(fread(&nregs, 4, 1, f) == 1 && nregs == FD_NREGS, "register count");
     static char names[FD_NREGS][8];
-    static uint64_t cmp[FD_NREGS];
-    for (unsigned i = 0; i < FD_NREGS; i++) must(fread(names[i], 8, 1, f) == 1 && fread(&cmp[i], 8, 1, f) == 1, "header");
+    static uint64_t cmp[FD_NREGS], bits[FD_NREGS];
+    /* The registers wider than 64 bits, in order: their high halves follow the low ones in a record. */
+    unsigned wide[FD_NREGS], nwide = 0;
+    for (unsigned i = 0; i < FD_NREGS; i++) {
+        must(fread(names[i], 8, 1, f) == 1 && fread(&cmp[i], 8, 1, f) == 1 && fread(&bits[i], 8, 1, f) == 1, "header");
+        if (bits[i] > 64) wide[nwide++] = i;
+    }
     static fd_state st;
-    static uint64_t in[FD_NREGS], out[FD_NREGS];
+    static uint64_t in[FD_NREGS], out[FD_NREGS], in_hi[FD_NREGS], out_hi[FD_NREGS];
     store_t *want = NULL;
     size_t want_cap = 0;
     unsigned long records = 0, compared = 0, inconclusive = 0, mismatches = 0, printed = 0;
@@ -182,15 +188,19 @@ int main(int argc, char **argv) {
         uint64_t head[2];
         if (fread(head, 8, 2, f) != 2) break;
         uint64_t va = head[0], seed = head[1];
-        must(fread(in, 8, FD_NREGS, f) == FD_NREGS, "state");
+        must(fread(in, 8, FD_NREGS, f) == FD_NREGS && fread(in_hi, 8, nwide, f) == nwide, "state");
         struct { uint32_t kind, must_finish; char trap[16]; uint64_t target, steps; uint32_t nst, pad; } tail;
         must(fread(&tail, sizeof tail, 1, f) == 1, "expectation");
-        must(fread(out, 8, FD_NREGS, f) == FD_NREGS, "registers");
+        must(fread(out, 8, FD_NREGS, f) == FD_NREGS && fread(out_hi, 8, nwide, f) == nwide, "registers");
         if (tail.nst > want_cap) { want_cap = tail.nst; want = realloc(want, want_cap * sizeof *want); }
         must(tail.nst == 0 || fread(want, sizeof *want, tail.nst, f) == tail.nst, "stores");
 
         memset(&st, 0, sizeof st);
         memcpy(st.r, in, sizeof st.r);
+        for (unsigned k = 0; k < nwide; k++) {
+            st.r[wide[k]] = 0;
+            st.w[wide[k]] = ((fd_u128)in_hi[k] << 64) | in[wide[k]];
+        }
         seed_now = seed;
         generation++;
         ov_used = 0;
@@ -218,6 +228,13 @@ int main(int argc, char **argv) {
             else if (end_kind == R_JUMP && end_target != tail.target) FAIL("calls or jumps to %llx, the interpreter to %llx; ", (unsigned long long)end_target, (unsigned long long)tail.target);
             for (unsigned i = 0; i < FD_NREGS; i++)
                 if (cmp[i] && st.r[i] != out[i]) FAIL("%.8s C=%llx interp=%llx; ", names[i], (unsigned long long)st.r[i], (unsigned long long)out[i]);
+            for (unsigned k = 0; k < nwide; k++) {
+                unsigned i = wide[k];
+                fd_u128 want = ((fd_u128)out_hi[k] << 64) | out[i];
+                if (st.w[i] != want)
+                    FAIL("%.8s C=%llx_%016llx interp=%llx_%016llx; ", names[i], (unsigned long long)(st.w[i] >> 64), (unsigned long long)st.w[i],
+                         (unsigned long long)out_hi[k], (unsigned long long)out[i]);
+            }
             if (nstores != tail.nst) FAIL("%u stores, the interpreter %u; ", nstores, tail.nst);
             else for (unsigned i = 0; i < nstores; i++)
                 if (stores[i].addr != want[i].addr || stores[i].bytes != want[i].bytes || stores[i].value != want[i].value) {
@@ -233,6 +250,7 @@ int main(int argc, char **argv) {
             if (printed++ < 40) {
                 printf("MISMATCH va=%llx seed=%llx record=%lu in:", (unsigned long long)va, (unsigned long long)seed, records);
                 for (unsigned i = 0; i < FD_NREGS; i++) if (cmp[i] && in[i]) printf(" %.8s=%llx", names[i], (unsigned long long)in[i]);
+                for (unsigned k = 0; k < nwide; k++) if (in[wide[k]] || in_hi[k]) printf(" %.8s=%llx_%016llx", names[wide[k]], (unsigned long long)in_hi[k], (unsigned long long)in[wide[k]]);
                 printf(" => %s\n", why);
             }
         }
@@ -244,7 +262,7 @@ int main(int argc, char **argv) {
 
 /// What a state makes of one register, by the register's class and name (m68k: `d0`-`d7` data,
 /// `a0`-`a6` and `sp` addresses).
-fn random_state(isa: &IsaDesc, rng: &mut Rng, k: usize) -> Vec<u64> {
+fn random_state(isa: &IsaDesc, rng: &mut Rng, k: usize) -> Vec<u128> {
     const EDGE: [u64; 14] = [
         0,
         1,
@@ -262,6 +280,7 @@ fn random_state(isa: &IsaDesc, rng: &mut Rng, k: usize) -> Vec<u64> {
         0xffff_fffe,
     ];
     let mut values = vec![0u64; isa.regs.len()];
+    let mut wide = vec![0u128; isa.regs.len()];
     let address_regs: Vec<usize> = isa
         .regs
         .iter()
@@ -271,6 +290,28 @@ fn random_state(isa: &IsaDesc, rng: &mut Rng, k: usize) -> Vec<u64> {
         .collect();
     for (i, desc) in isa.regs.iter().enumerate() {
         if desc.bits > 64 {
+            // A register of more than 64 bits (an 80-bit FPU register): halves drawn apart, from
+            // zero, all ones, a lone top bit (a mantissa's integer bit) and random bits.
+            let top = u32::from(desc.bits) - 64;
+            let hi_mask = if top >= 64 { u64::MAX } else { (1u64 << top) - 1 };
+            let hi = match (k, rng.below(6)) {
+                (0, _) => 0,
+                (1, _) => hi_mask,
+                (_, 0) => 0,
+                (_, 1) => hi_mask,
+                (_, 2) => rng.pick(&[0x7fff, 0x3fff, 0x8000, 1]) & hi_mask,
+                _ => rng.next_u64() & hi_mask,
+            };
+            let lo = match (k, rng.below(6)) {
+                (0, _) => 0,
+                (1, _) => u64::MAX,
+                (_, 0) => 0,
+                (_, 1) => 1 << 63,
+                (_, 2) => u64::MAX,
+                (_, 3) => rng.below(16),
+                _ => rng.next_u64(),
+            };
+            wide[i] = (u128::from(hi) << 64) | u128::from(lo);
             continue;
         }
         let mask = if desc.bits == 64 { u64::MAX } else { (1u64 << desc.bits) - 1 };
@@ -311,13 +352,17 @@ fn random_state(isa: &IsaDesc, rng: &mut Rng, k: usize) -> Vec<u64> {
             }
         }
     }
-    values
+    values.iter().zip(wide).map(|(&v, w)| u128::from(v) | w).collect()
 }
 
-/// The input file: a header (register count, then each register's name and the mask of the bits
-/// that are compared: 0 for a register wider than 64 bits), then one record per run.
+/// The input file: a header (register count, then each register's name, the mask of the bits of
+/// its low 64 bits that are compared (0 for a register wider than 64 bits, which is compared apart)
+/// and its width), then one record per run.
 struct Writer {
     out: std::io::BufWriter<std::fs::File>,
+    /// The registers wider than 64 bits, in order: their high halves follow the low halves of a
+    /// record.
+    wide: Vec<usize>,
 }
 
 impl Writer {
@@ -333,25 +378,32 @@ impl Writer {
             };
             self.out.write_all(&name).unwrap();
             self.out.write_all(&mask.to_le_bytes()).unwrap();
+            self.out.write_all(&u64::from(desc.bits).to_le_bytes()).unwrap();
         }
+        self.wide = (0..isa.regs.len()).filter(|&i| isa.regs[i].bits > 64).collect();
     }
 
-    /// `va seed in[] | kind must_finish trap[16] target steps nst pad | out[] | stores[]`
+    /// `va seed in[] in_hi[] | kind must_finish trap[16] target steps nst pad | out[] out_hi[] | stores[]`:
+    /// the arrays have a 64-bit slot per register (the low 64 bits) and `_hi` has the bits above for
+    /// each register wider than 64 bits.
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         va: u64,
         seed: u64,
-        input: &[u64],
+        input: &[u128],
         (kind, must_finish, trap, target, steps): (u32, bool, &str, u64, u64),
-        output: &[u64],
+        output: &[u128],
         stores: &[(u64, u64, u64)],
     ) {
         let w = &mut self.out;
         w.write_all(&va.to_le_bytes()).unwrap();
         w.write_all(&seed.to_le_bytes()).unwrap();
         for v in input {
-            w.write_all(&v.to_le_bytes()).unwrap();
+            w.write_all(&(*v as u64).to_le_bytes()).unwrap();
+        }
+        for &i in &self.wide {
+            w.write_all(&((input[i] >> 64) as u64).to_le_bytes()).unwrap();
         }
         w.write_all(&kind.to_le_bytes()).unwrap();
         w.write_all(&u32::from(must_finish).to_le_bytes()).unwrap();
@@ -363,7 +415,10 @@ impl Writer {
         w.write_all(&(stores.len() as u32).to_le_bytes()).unwrap();
         w.write_all(&0u32.to_le_bytes()).unwrap();
         for v in output {
-            w.write_all(&v.to_le_bytes()).unwrap();
+            w.write_all(&(*v as u64).to_le_bytes()).unwrap();
+        }
+        for &i in &self.wide {
+            w.write_all(&((output[i] >> 64) as u64).to_le_bytes()).unwrap();
         }
         for &(addr, bytes, value) in stores {
             for v in [addr, bytes, value] {
@@ -397,6 +452,8 @@ fn not_comparable(func: &Function, unsupported: &HashSet<u64>) -> Option<&'stati
 #[derive(Default, Debug, Clone)]
 struct Outcome {
     functions: usize,
+    /// Of those, the functions that have a value or a register wider than 64 bits.
+    wide_functions: usize,
     skipped: BTreeMap<&'static str, usize>,
     states: usize,
     records: u64,
@@ -414,6 +471,7 @@ struct Outcome {
 impl Outcome {
     fn add(&mut self, other: Outcome) {
         self.functions += other.functions;
+        self.wide_functions += other.wide_functions;
         for (reason, n) in other.skipped {
             *self.skipped.entry(reason).or_default() += n;
         }
@@ -435,9 +493,10 @@ impl Outcome {
     fn summary(&self, label: &str) -> String {
         let skipped: Vec<String> = self.skipped.iter().map(|(r, n)| format!("{n} with {r}")).collect();
         format!(
-            "{label}: {} functions compared ({} skipped: {}), {} states each, {} runs compared \
-             ({} given up as loops), {} mismatches",
+            "{label}: {} functions compared ({} with values wider than 64 bits; {} skipped: {}), {} states \
+             each, {} runs compared ({} given up as loops), {} mismatches",
             self.functions,
+            self.wide_functions,
             self.skipped_total(),
             skipped.join(", "),
             self.states,
@@ -497,8 +556,10 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
     let dir = fd_testkit::cc::scratch_dir();
     std::fs::create_dir_all(&dir).expect("scratch");
     let input_path = dir.join(format!("recomp-diff-{}-{label}.bin", std::process::id()));
-    let mut writer =
-        Writer { out: std::io::BufWriter::new(std::fs::File::create(&input_path).expect("input file")) };
+    let mut writer = Writer {
+        out: std::io::BufWriter::new(std::fs::File::create(&input_path).expect("input file")),
+        wide: Vec::new(),
+    };
 
     let mut outcome = Outcome { states, ..Outcome::default() };
     let mut interp = Interp::new();
@@ -517,6 +578,13 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                 header_written = true;
             }
             outcome.functions += 1;
+            let wide = |ty: Ty| ty.bits() > 64;
+            if func.blocks().any(|b| {
+                func.block_insts(b)
+                    .any(|i| wide(func.ty(i)) || func.args(i).iter().any(|&a| wide(func.ty(a))))
+            }) {
+                outcome.wide_functions += 1;
+            }
             // Every call site stops the run (after its `Call` event, with the registers as they are).
             let mut stopping;
             let mut run_func = func;
@@ -542,7 +610,7 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                 let seed = rng.next_u64();
                 let mut regs = RegState::zeroed(isa);
                 for (i, &v) in input.iter().enumerate() {
-                    regs.set_u64(RegId(i as u16), v);
+                    regs.set(RegId(i as u16), Value::from_u128(isa.regs[i].ty(), v));
                 }
                 memory.reset(seed);
                 let stats = interp.run(run_func, &regs, &mut memory, &mut ZeroOracle, STEP_LIMIT, &mut trace);
@@ -579,12 +647,7 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                 };
                 *outcome.ends.entry(end_name).or_default() += 1;
                 let must_finish = kind != 3 && stats.steps <= BUDGET;
-                let mut output: Vec<u64> = interp
-                    .regs()
-                    .iter()
-                    .zip(isa.regs)
-                    .map(|(v, d)| if d.bits > 64 { 0 } else { v.low_u64() })
-                    .collect();
+                let mut output: Vec<u128> = interp.regs().iter().map(Value::low_u128).collect();
                 let mut stores: Vec<(u64, u64, u64)> = trace
                     .events
                     .iter()
@@ -604,8 +667,8 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                         .bytes_from(at)
                         .and_then(|b| fd_m68k::decode(b, at as u32).ok())
                         .expect("a call is a decodable instruction");
-                    output[sp] = output[sp].wrapping_sub(bytes) & 0xffff_ffff;
-                    stores.push((output[sp], bytes, at + u64::from(insn.len)));
+                    output[sp] = output[sp].wrapping_sub(u128::from(bytes)) & 0xffff_ffff;
+                    stores.push((output[sp] as u64, bytes, at + u64::from(insn.len)));
                 }
                 writer.record(
                     va,
@@ -880,7 +943,10 @@ fn snapshot(name: &str, base: u32, code: &[u8], entries: &[u32]) -> Session {
     file.extend_from_slice(code);
     let dir = fd_testkit::cc::scratch_dir();
     std::fs::create_dir_all(&dir).expect("scratch");
-    let path = dir.join(format!("recomp-diff-{name}-{}.fdmem", std::process::id()));
+    // The tests run in parallel and several build sessions of the same name: one file for each.
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("recomp-diff-{name}-{}-{n}.fdmem", std::process::id()));
     std::fs::write(&path, file).expect("write");
     let session = fd_pipeline::open(&path, &Options { jobs: 2, ..Options::default() }).expect("open");
     let _ = std::fs::remove_file(&path);
@@ -989,6 +1055,34 @@ fn candidates(keep: &dyn Fn(u16) -> bool) -> Vec<Candidate> {
             found.push(Candidate { bytes, text, straight, ender });
         }
     }
+    // The FPU's `fmovem`: its register list is in the extension word, a place random words rarely
+    // reach, and it is the one instruction that moves the 80-bit registers whole.
+    for ea in [0x10u16, 0x18, 0x27, 0x29, 0x38, 0x39] {
+        let opword = 0xf200 | ea;
+        if !keep(opword) {
+            continue;
+        }
+        // Data registers: to memory with the list reversed for `-(an)` (0xe000) or not (0xf000),
+        // from memory (0xd000); control registers: from memory (0x8000) and to it (0xa000).
+        let lists = [0x03u16, 0x01, 0x80, 0xff, 0x55, 0xc0]
+            .into_iter()
+            .flat_map(|m| [0xe000 | m, 0xf000 | m, 0xd000 | m]);
+        let controls = (1..8u16).flat_map(|c| [0x8000 | c << 10, 0xa000 | c << 10]);
+        for ext in lists.chain(controls) {
+            let mut bytes = words(&[opword, ext, 0x0010, 0x2000, 0x0004]);
+            bytes.resize(32, 0);
+            let Ok(insn) = fd_m68k::decode(&bytes, BASE) else { continue };
+            let mut text = String::new();
+            fd_m68k::write_insn(&mut text, &insn);
+            if !text.starts_with("fmovem") || !seen.insert((shape(&text), 2, None)) {
+                continue;
+            }
+            bytes.truncate(insn.len as usize);
+            let text = format!("{opword:04x}: {text}  [{}]", hexbytes(&bytes));
+            let straight = insn.flow == fd_m68k::Flow::Next;
+            found.push(Candidate { bytes, text, straight, ender: false });
+        }
+    }
     found
 }
 
@@ -1058,6 +1152,11 @@ fn single_instructions_run_in_c_as_the_interpreter_runs_the_ir() {
     report(&outcome, "single instructions");
     assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
     assert!(outcome.functions >= 1000, "{}", outcome.summary("instructions"));
+    assert!(
+        outcome.wide_functions >= 50,
+        "the FPU's 80-bit registers are compared: {}",
+        outcome.summary("instructions")
+    );
 }
 
 /// The same for the operations a wrong C would get wrong: each mutation of the emitted C (a
@@ -1105,6 +1204,36 @@ fn the_harness_sees_each_operation_go_wrong() {
             assert!(mismatches > 0, "the harness did not see: {name}");
         }
     });
+}
+
+/// The registers wider than 64 bits (the FPU's, 80 bits) are compared in both halves: an
+/// exponent word taken one bit off, a join of the two parts one bit off, and a read of a wide
+/// register that keeps only its low 64 bits are seen on the `fmovem` forms that move them.
+#[test]
+fn the_harness_sees_a_wrong_wide_register() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let (session, texts) = instruction_session(&|w| w >> 12 == 0xf);
+    let prepared = prepare(&session, "wide-mutations", 24);
+    assert!(prepared.outcome.wide_functions >= 50, "{}", prepared.outcome.summary("wide"));
+    let mutations: [(&str, &str, &str); 3] = [
+        ("exponent word taken one bit off", " >> 64)", " >> 63)"),
+        ("the two parts of an 80-bit value joined one bit off", " << 64) | (fd_u128)", " << 63) | (fd_u128)"),
+        ("a wide register read keeps its low 64 bits", " = s->w[", " = (uint64_t)s->w["),
+    ];
+    let describe = |va: u64| texts.get(&va).cloned().unwrap_or_default();
+    for (name, from, to) in mutations {
+        let broken = |c: &str| {
+            let (header, body) = functions_of(c);
+            assert!(body.contains(from), "{name}: nothing to mutate");
+            format!("{header}{}", body.replace(from, to))
+        };
+        let outcome = execute(&prepared, &broken, &["-O0", "-w"], &describe);
+        eprintln!("mutation `{name}`: {} mismatching runs", outcome.mismatches);
+        assert!(outcome.mismatches > 0, "the harness did not see: {name}");
+    }
 }
 
 /// Two to six instructions in a row (none of them a call, a jump out or a return), a third of

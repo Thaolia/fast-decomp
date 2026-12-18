@@ -696,3 +696,52 @@ fn a_flag_store_that_the_next_instruction_overwrites_is_not_emitted() {
     }
     assert_eq!(text, "d0 80000000 x0 n1 z0 v0 c0\n");
 }
+
+// ---- registers wider than 64 bits (the FPU's 80-bit ones) ---------------------------------------
+
+/// `fmovem.x fp0-fp1,-(a7) ; fmovem.x (a7)+,fp2-fp3 ; rts` at $200100: the lifter reads the 80-bit
+/// registers whole, cuts them into the sign and exponent word and the mantissa (`extract`), and
+/// joins them again (`concat`). Memory holds, per register, the word, a zero pad word and the
+/// 64-bit mantissa, fp0 first; fp2 and fp3 come back equal to fp0 and fp1 and the stack pointer
+/// is where it was. The wide registers are `st.w[n]`, by the register's own number (fp0 is 30),
+/// and the narrow ones, the stack pointer included, are where they were.
+#[test]
+fn an_fmovem_of_fpu_registers_to_memory_and_back_runs_in_c() {
+    let code = hex("f227e003 f21fd030 4e75");
+    let session = snapshot("fmovem", 0x20_0100, &code, &[0x20_0100]);
+    let result = session.recompile().expect("recompile");
+    assert_eq!(result.unsupported, [], "the 80-bit registers are translated");
+    let text = run_with_hooks(
+        &result.c,
+        "#include <stddef.h>\n",
+        r#"
+        st.w[30] = FD_W(0x4000, 0xc000000000000000ull);
+        st.w[31] = FD_W(0xbfff, 0x8000000000000001ull);
+        uint64_t top = st.r[SP];
+        call(0x200100, 0, 0);
+        printf("sp %s\n", st.r[SP] == top ? "back" : "moved");
+        uint64_t at = top - 4 - 24;
+        for (int i = 0; i < 2; i++, at += 12)
+            printf("mem %llx %llx %llx\n", (unsigned long long)fd_load(&st, at, 2),
+                   (unsigned long long)fd_load(&st, at + 2, 2), (unsigned long long)fd_load(&st, at + 4, 8));
+        for (int n = 30; n < 34; n++)
+            printf("fp%d %llx_%016llx\n", n - 30, (unsigned long long)(st.w[n] >> 64), (unsigned long long)st.w[n]);
+        printf("layout %d\n", offsetof(fd_state, ra) == 8 * FD_NREGS && offsetof(fd_state, user) == 8 * FD_NREGS + 8
+                              && offsetof(fd_state, w) % 16 == 0 && offsetof(fd_state, w) >= 8 * FD_NREGS + 16);
+        "#,
+    );
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(
+        text,
+        "sp back\n\
+         mem 4000 0 c000000000000000\n\
+         mem bfff 0 8000000000000001\n\
+         fp0 4000_c000000000000000\n\
+         fp1 bfff_8000000000000001\n\
+         fp2 4000_c000000000000000\n\
+         fp3 bfff_8000000000000001\n\
+         layout 1\n"
+    );
+}

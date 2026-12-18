@@ -3,7 +3,8 @@
 //! functions emitted and a small runtime header ([`RUNTIME_HEADER`]).
 //!
 //! The emitted code is mechanical, not readable: one C function per IR function, one `uint64_t`
-//! per IR value, `goto` for control flow, the machine registers in `fd_state::r`. Memory, traps,
+//! per IR value (an `unsigned __int128` for the values of 65 to 128 bits), `goto` for control
+//! flow, the machine registers in `fd_state::r` (`fd_state::w` for those wider than 64 bits). Memory, traps,
 //! operations the backend does not translate and jumps to unknown addresses go through hooks the
 //! embedder defines (`runtime/fd_recomp.h`). `docs/internals/RECOMP.md` is the description.
 

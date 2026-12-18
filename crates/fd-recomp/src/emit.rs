@@ -82,6 +82,21 @@ fn lit(x: u64) -> String {
     format!("0x{x:x}ull")
 }
 
+/// The bits of a value of `bits` bits (at most 128).
+fn mask128(bits: u32) -> u128 {
+    if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 }
+}
+
+/// A 65 to 128-bit constant, from its two halves (a C literal has at most 64 bits).
+fn wlit(x: u128) -> String {
+    format!("FD_W(0x{:x}ull, 0x{:x}ull)", (x >> 64) as u64, x as u64)
+}
+
+/// The mask of a value of `bits` bits as C text, of the type the value has.
+fn mask_text(bits: u32) -> String {
+    if bits > 64 { wlit(mask128(bits)) } else { lit(mask(bits)) }
+}
+
 fn v(inst: Inst) -> String {
     format!("v{}", inst.index())
 }
@@ -185,6 +200,7 @@ impl Emitter<'_> {
         }
         self.plan();
         let mut decls: Vec<String> = Vec::new();
+        let mut wide_decls: Vec<String> = Vec::new();
         for block in func.blocks() {
             for inst in func.block_insts(block) {
                 if let Some(ret) = self.resume_point(inst) {
@@ -193,13 +209,20 @@ impl Emitter<'_> {
                 if self.skip[inst.index()] || self.inline[inst.index()] {
                     continue;
                 }
-                if !func.inst(inst).ty.is_void() || matches!(func.inst(inst).op, Op::Call | Op::Unknown) {
+                if func.inst(inst).ty.bits() > 64 {
+                    wide_decls.push(v(inst));
+                } else if !func.inst(inst).ty.is_void()
+                    || matches!(func.inst(inst).op, Op::Call | Op::Unknown)
+                {
                     decls.push(v(inst));
                 }
             }
         }
         for chunk in decls.chunks(16) {
             let _ = writeln!(self.out, "    uint64_t {};", chunk.join(", "));
+        }
+        for chunk in wide_decls.chunks(16) {
+            let _ = writeln!(self.out, "    fd_u128 {};", chunk.join(", "));
         }
         for k in 0..self.resumes.len() {
             let _ = writeln!(self.out, "    uint64_t sp{k};");
@@ -227,24 +250,89 @@ impl Emitter<'_> {
         self.out.push_str("}\n\n");
     }
 
-    /// Whether the emission of `inst` gives up on it (`fd_unknown`): a vector or wide operation, or
-    /// a load or store that is not a whole number of bytes.
-    fn gives_up(&self, inst: Inst) -> bool {
+    /// Why the emission of `inst` gives up on it (`fd_unknown`), if it does: a lane-wise operation,
+    /// a value wider than 128 bits, an operation that is not translated on values wider than 64
+    /// bits (division and remainder: the compiler's `__udivti3` and `__umodti3` are runtime
+    /// routines a freestanding link may lack; loads and stores: the lifter splits them), or a load
+    /// or store that is not a whole number of bytes.
+    fn unsupported_reason(&self, inst: Inst) -> Option<String> {
         let func = self.func;
         let data = func.inst(inst);
+        let op = data.op;
+        if matches!(op, Op::Call | Op::Return | Op::TailCall | Op::IndirectJump | Op::Unknown) {
+            return None;
+        }
+        if op == Op::FExt {
+            return Some("fx not translated yet".to_string());
+        }
         let args = func.args(inst);
         let bits = data.ty.bits();
-        let ta = args.first().map_or(0, |&x| func.ty(x).bits());
-        let tb = args.get(1).map_or(0, |&x| func.ty(x).bits());
-        let wide = bits > 64 || ta > 64 || tb > 64 || !data.lane().is_scalar();
-        if wide && !matches!(data.op, Op::Call | Op::Return | Op::TailCall | Op::IndirectJump | Op::Unknown) {
-            return true;
+        let widest = args.iter().map(|&x| func.ty(x).bits()).fold(bits, u32::max);
+        if !data.lane().is_scalar() || widest > 128 {
+            return Some(format!("{} wider than 128 bits or lane-wise", op.name()));
         }
-        match data.op {
-            Op::Load => !bits.is_multiple_of(8),
-            Op::Store => !tb.is_multiple_of(8),
-            _ => false,
+        if widest > 64 && !Self::translated_wide(op) {
+            return Some(format!("{} wider than 64 bits", op.name()));
         }
+        let stored = args.get(1).map_or(0, |&x| func.ty(x).bits());
+        match op {
+            Op::Load if !bits.is_multiple_of(8) => Some(format!("load of {bits} bits")),
+            Op::Store if !stored.is_multiple_of(8) => Some(format!("store of {stored} bits")),
+            _ => None,
+        }
+    }
+
+    /// Whether `gives_up` is true for `inst`: see [`Self::unsupported_reason`].
+    fn gives_up(&self, inst: Inst) -> bool {
+        self.unsupported_reason(inst).is_some()
+    }
+
+    /// The operations translated on values of 65 to 128 bits.
+    fn translated_wide(op: Op) -> bool {
+        matches!(
+            op,
+            Op::Const
+                | Op::ConstWide
+                | Op::Undef
+                | Op::GetReg
+                | Op::SetReg
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::MulHiU
+                | Op::MulHiS
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Shl
+                | Op::LShr
+                | Op::AShr
+                | Op::Rol
+                | Op::Ror
+                | Op::UMin
+                | Op::UMax
+                | Op::SMin
+                | Op::SMax
+                | Op::Not
+                | Op::Neg
+                | Op::Clz
+                | Op::Ctz
+                | Op::Popcnt
+                | Op::Bswap
+                | Op::Parity
+                | Op::AddCarry
+                | Op::SubBorrow
+                | Op::AddOverflow
+                | Op::SubOverflow
+                | Op::ICmp
+                | Op::ZExt
+                | Op::SExt
+                | Op::Trunc
+                | Op::Extract
+                | Op::Insert
+                | Op::Concat
+                | Op::Select
+        )
     }
 
     /// Whether `inst` computes a value from its operands and nothing else: it reads no register
@@ -254,6 +342,7 @@ impl Emitter<'_> {
         matches!(
             self.func.inst(inst).op,
             Op::Const
+                | Op::ConstWide
                 | Op::Undef
                 | Op::Add
                 | Op::Sub
@@ -395,7 +484,7 @@ impl Emitter<'_> {
                 if self.skip[i.index()] {
                     continue;
                 }
-                if matches!(func.inst(i).op, Op::Const | Op::Undef) && self.is_pure(i) {
+                if matches!(func.inst(i).op, Op::Const | Op::ConstWide | Op::Undef) && self.is_pure(i) {
                     self.inline[i.index()] = true;
                     continue;
                 }
@@ -546,13 +635,24 @@ impl Emitter<'_> {
         let c = args.get(2).map(|&x| self.val(x)).unwrap_or_default();
         let ta = args.first().map_or(0, |&x| func.ty(x).bits());
         let tb = args.get(1).map_or(0, |&x| func.ty(x).bits());
-        let wide = bits > 64 || ta > 64 || tb > 64 || !data.lane().is_scalar();
-        if wide && !matches!(op, Op::Call | Op::Return | Op::TailCall | Op::IndirectJump | Op::Unknown) {
-            self.unsupported(inst, format!("{} wider than 64 bits or lane-wise", op.name()));
+        if let Some(why) = self.unsupported_reason(inst) {
+            self.unsupported(inst, why);
             return;
         }
+        let wide = (bits > 64 || ta > 64 || tb > 64)
+            && !matches!(op, Op::Call | Op::Return | Op::TailCall | Op::IndirectJump | Op::Unknown);
         let m = lit(mask(bits));
         let dst = v(inst);
+        if wide {
+            if op == Op::SetReg {
+                let _ = writeln!(self.out, "    s->w[{}] = {a};", data.reg().0);
+            } else if let Some(expr) = self.wide_expr(inst) {
+                self.finish(inst, expr);
+            } else {
+                self.unsupported(inst, format!("{} wider than 64 bits", op.name()));
+            }
+            return;
+        }
         let expr: String = match op {
             Op::Const => lit(func.const_u64(inst).unwrap_or(0)),
             Op::Undef => "0".to_string(),
@@ -646,18 +746,8 @@ impl Emitter<'_> {
                 }
             }
             Op::Select => format!("({a} & 1) ? {b} : {c}"),
-            Op::Load => {
-                if !bits.is_multiple_of(8) {
-                    self.unsupported(inst, format!("load of {bits} bits"));
-                    return;
-                }
-                format!("fd_load(s, {a}, {})", bits / 8)
-            }
+            Op::Load => format!("fd_load(s, {a}, {})", bits / 8),
             Op::Store => {
-                if !tb.is_multiple_of(8) {
-                    self.unsupported(inst, format!("store of {tb} bits"));
-                    return;
-                }
                 let _ = writeln!(self.out, "    fd_store(s, {a}, {}, {b});", tb / 8);
                 return;
             }
@@ -728,15 +818,122 @@ impl Emitter<'_> {
                 return;
             }
         };
+        self.finish(inst, expr);
+    }
+
+    /// Writes the value `inst` computes: where it is read when it is inlined, else a statement.
+    fn finish(&mut self, inst: Inst, expr: String) {
         if self.inline[inst.index()] {
             let atom = expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || (expr.starts_with("s->r[")
+                || ((expr.starts_with("s->r[") || expr.starts_with("s->w["))
                     && expr[5..].trim_end_matches(']').chars().all(|c| c.is_ascii_digit()));
             let text = if atom { expr } else { format!("({expr})") };
             self.text.insert(inst, text);
             return;
         }
-        let _ = writeln!(self.out, "    {dst} = {expr};");
+        let _ = writeln!(self.out, "    {} = {expr};", v(inst));
+    }
+
+    /// The C text of the value of `inst` when it or an operand is 65 to 128 bits wide: an
+    /// `fd_u128` for a wide result, a `uint64_t` for a narrow one. Operands of the other width are
+    /// widened or narrowed in the text. `None` for what is not translated.
+    fn wide_expr(&self, inst: Inst) -> Option<String> {
+        let func = self.func;
+        let data = func.inst(inst);
+        let op = data.op;
+        let args = func.args(inst);
+        let text = |i: usize| args.get(i).map(|&x| self.val(x)).unwrap_or_default();
+        let (a, b, c) = (text(0), text(1), text(2));
+        let width = |i: usize| args.get(i).map_or(0, |&x| func.ty(x).bits());
+        let (ta, tb) = (width(0), width(1));
+        let bits = data.ty.bits();
+        let m = mask_text(bits);
+        let widen = |t: &str| format!("(fd_u128){t}");
+        Some(match op {
+            Op::Const | Op::ConstWide => wlit(func.const_value(inst)?.low_u128()),
+            Op::Undef => "((fd_u128)0)".to_string(),
+            Op::GetReg => format!("s->w[{}]", data.reg().0),
+            Op::Add => format!("({a} + {b}) & {m}"),
+            Op::Sub => format!("({a} - {b}) & {m}"),
+            Op::Mul => format!("fd_mul_w({a}, {b}, {bits})"),
+            Op::MulHiU => format!("fd_mulhiu_w({a}, {b}, {bits})"),
+            Op::MulHiS => format!("fd_mulhis_w({a}, {b}, {bits})"),
+            Op::And => format!("{a} & {b}"),
+            Op::Or => format!("{a} | {b}"),
+            Op::Xor => format!("{a} ^ {b}"),
+            Op::Shl | Op::LShr | Op::AShr | Op::Rol | Op::Ror => {
+                let rotate = matches!(op, Op::Rol | Op::Ror);
+                // The count may be of any width: past 64 bits it is saturated (a shift) or
+                // reduced modulo the width (a rotate).
+                let count = match (tb > 64, rotate) {
+                    (false, _) => b,
+                    (true, false) => format!("fd_cnt({b})"),
+                    (true, true) => format!("fd_cntmod({b}, {ta})"),
+                };
+                let name = match op {
+                    Op::Shl => "shl",
+                    Op::LShr => "lshr",
+                    Op::AShr => "ashr",
+                    Op::Rol => "rol",
+                    _ => "ror",
+                };
+                let suffix = if ta > 64 { "_w" } else { "" };
+                format!("fd_{name}{suffix}({a}, {count}, {bits})")
+            }
+            Op::UMin => format!("{a} < {b} ? {a} : {b}"),
+            Op::UMax => format!("{a} > {b} ? {a} : {b}"),
+            Op::SMin | Op::SMax => {
+                let sign = wlit(1u128 << (bits - 1));
+                let sym = if op == Op::SMin { '<' } else { '>' };
+                format!("({a} ^ {sign}) {sym} ({b} ^ {sign}) ? {a} : {b}")
+            }
+            Op::Not => format!("~{a} & {m}"),
+            Op::Neg => format!("(0 - {a}) & {m}"),
+            Op::Clz => format!("{}fd_clz_w({a}, {bits})", widen("")),
+            Op::Ctz => format!("{}fd_ctz_w({a}, {bits})", widen("")),
+            Op::Popcnt => format!("{}fd_popcnt_w({a})", widen("")),
+            Op::Bswap => format!("fd_bswap_w({a}, {bits})"),
+            Op::Parity => format!("__builtin_popcount((unsigned)({a} & 0xff)) % 2 == 0"),
+            Op::AddCarry => format!("fd_addcarry_w({a}, {b}, {c}, {ta})"),
+            Op::SubBorrow => format!("fd_subborrow_w({a}, {b}, {c})"),
+            Op::AddOverflow => format!("fd_addoverflow_w({a}, {b}, {c}, {ta})"),
+            Op::SubOverflow => format!("fd_suboverflow_w({a}, {b}, {c}, {ta})"),
+            Op::ICmp => {
+                // A signed comparison is the unsigned one with the sign bits flipped.
+                let sign = wlit(1u128 << (ta - 1));
+                let signed = |sym: &str| format!("({a} ^ {sign}) {sym} ({b} ^ {sign})");
+                match data.int_cc() {
+                    IntCC::Eq => format!("{a} == {b}"),
+                    IntCC::Ne => format!("{a} != {b}"),
+                    IntCC::Ult => format!("{a} < {b}"),
+                    IntCC::Ule => format!("{a} <= {b}"),
+                    IntCC::Ugt => format!("{a} > {b}"),
+                    IntCC::Uge => format!("{a} >= {b}"),
+                    IntCC::Slt => signed("<"),
+                    IntCC::Sle => signed("<="),
+                    IntCC::Sgt => signed(">"),
+                    IntCC::Sge => signed(">="),
+                }
+            }
+            Op::ZExt => widen(&a),
+            Op::SExt if ta > 64 => format!("fd_sx_w({a}, {ta}) & {m}"),
+            Op::SExt => format!("(fd_u128)(fd_i128)fd_sx({a}, {ta}) & {m}"),
+            Op::Trunc if bits > 64 => format!("{a} & {m}"),
+            Op::Trunc => format!("(uint64_t)({a}) & {m}"),
+            Op::Extract => {
+                let shifted = if data.aux() == 0 { a } else { format!("({a} >> {})", data.aux()) };
+                if bits > 64 { format!("{shifted} & {m}") } else { format!("(uint64_t)({shifted}) & {m}") }
+            }
+            Op::Insert => {
+                let field = wlit(mask128(tb) << data.aux());
+                let put =
+                    if data.aux() == 0 { widen(&b) } else { format!("({} << {})", widen(&b), data.aux()) };
+                format!("({a} & ~{field}) | ({put} & {field})")
+            }
+            Op::Concat => format!("({} << {tb}) | {}", widen(&a), widen(&b)),
+            Op::Select => format!("({a} & 1) ? {b} : {c}"),
+            _ => return None,
+        })
     }
 
     fn branch(&mut self, inst: Inst) {

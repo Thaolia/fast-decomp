@@ -14,15 +14,42 @@ One C file, one translation unit:
 2. a prototype per function, then the functions, in address order;
 3. `fd_dispatch(s, addr)`, a `switch` over every function's start, for indirect calls and jumps.
 
-The machine state is `fd_state { uint64_t r[FD_NREGS]; void *user; }`: one slot per IR register
-(`d0` is 0, `sp` is 15, the flags have slots too). A function is `static void f_<hex>(fd_state *s)`.
-Each IR value is a `uint64_t` holding the value zero-extended to its width, masked after
+The machine state is `fd_state { uint64_t r[FD_NREGS]; uint64_t ra; void *user; fd_u128 w[FD_NREGS]; }`:
+one slot per IR register in `r` (`d0` is 0, `sp` is 15, the flags have slots too), `ra` and `user`
+for the runtime and the embedder, and `w`, the registers wider than 64 bits. A function is
+`static void f_<hex>(fd_state *s)`.
+Each IR value of 64 bits or fewer is a `uint64_t` holding the value zero-extended to its width, masked after
 each operation, exactly as `fd_ir::eval_small` keeps it; the emitter's operation table mirrors that
 function, so the IR interpreter is the specification. A value is a local (`v12`) only when it must
 be: a constant is written where it is used, a pure value (arithmetic, comparison, extension, bit
 field) read once by the next instruction that uses it in its block is an expression there, and a
 read of a register (`s->r[0]`) used once is too, when nothing writes that register or calls out
 in between. What nothing reads is not emitted.
+
+**Registers and values of 65 to 128 bits.** The m68k's `fp0`-`fp7` are 80 bits (the lifter's `fmovem` reads
+and writes them whole, as `getreg`, `extract`, `concat` and `setreg`; its next operations work on 80 to 88
+bits), and the product of two 64-bit values is 128. A register of more than
+64 bits (up to 128) lives in `w[n]`, an `unsigned __int128` (`fd_u128`), `n` being the register's own
+IR number as for `r` (`fp0` is 30, so `w[30]`; the slots of the other registers, and `r[n]` of a wide
+register, are not used). `w` is the last field of the struct, after `ra` and `user`, so no other
+offset moved, and its alignment makes the whole struct 16-byte aligned. A host that sets or reads such
+a register does it there, zero-extended to its width: the bits above (bit 80 and up of an `fp`
+register) are 0, as for a narrow value, and the emitted code relies on it. A host that never touches
+the FPU does not read the field. Wide IR values are `fd_u128` locals (a constant is written
+`FD_W(high, low)`, two 64-bit halves) and obey the same rule as the narrow ones: zero-extended to
+their width, masked after each operation. Translated on them: the constants, `getreg`/`setreg`,
+`add sub mul and or xor not neg`, the four shifts and rotates (a count of any width: past the width a
+shift gives 0, a rotate takes it modulo the width, as IR.md says), `umin umax smin smax`, `icmp` of
+the ten conditions, `select`, `zext sext trunc extract insert concat` across the 64-bit boundary
+(the narrow side may be any width), `clz ctz popcnt bswap parity`, `addcarry subborrow addoverflow
+suboverflow`, `mulhiu` and `mulhis` (up to 128 bits, from four 64 x 64 products). Not translated on a value of
+more than 64 bits: `udiv urem sdiv srem` (a native `/` and `%` on `unsigned __int128` is a call of
+the compiler runtime, `__udivti3` and `__umodti3`, which a freestanding build lacks, see *Linking to
+WebAssembly* in *Not done*), `load` and `store` (the lifter splits them), the saturating ops, and the float ops; each is an
+`fd_unknown` as before, as is anything wider than 128 bits or lane-wise. Everything moves bits by a
+count that is not a constant (shifts, rotates, the sign extension of a wide value, the products)
+through helpers of the runtime header written on two 64-bit halves (`fd_shl_w`, `fd_mulhiu_w`, ...), never
+a variable-count shift or a product of two `__int128`.
 
 **Dead register writes.** A write of a register in `s->r` (a flag, a data register) that a later
 write of the same register in the same block overwrites is not emitted, when nothing between the
@@ -147,7 +174,36 @@ that is read when it runs`.
   (`max`, `sum` over an array, recursive `fact`, `clamp`, a caller storing through a pointer; the
   stack pointer must come back exactly); the `prog` fixture executed from its own relocated
   image; the same C compiled by `clang --target=wasm32 -c` (an object: there is no wasm linker in
-  the toolchain used here, so the linking step is not exercised).
+  the toolchain used here, so the linking step is not exercised; *Linking to WebAssembly* below
+  says what the object needs from the compiler runtime: nothing).
+- `tests/recomp.rs` (fd-pipeline): an `fmovem.x fp0-fp1,-(a7)` followed by `fmovem.x (a7)+,fp2-fp3`
+  (the lifter's 80-bit `getreg`, `extract`, `concat` and `setreg`): memory holds the word, the zero
+  pad word and the mantissa of each register, `fp2` and `fp3` come back equal to `fp0` and `fp1`, and
+  the offsets of `r`, `ra` and `user` in `fd_state` are what they were (`w` after them).
+- `tests/recomp_wide.rs` (fd-pipeline), the values of 65 to 128 bits. 2,074 small functions of
+  hand-written IR (a made-up instruction set whose registers have every width the tests need:
+  1, 8, 16, 24, 32, 40, 64, 65, 72, 80, 88, 96, 120, 127, 128 bits), one per operation and width
+  (the list in *Registers and values of 65 to 128 bits*, with shift counts of 8, 32, 64, 128 and the
+  value's own width, every comparison, every conversion between widths across the 64-bit
+  boundary, every offset of `extract` and `insert`, every split of `concat`, constants of both
+  halves, expression chains, a value alive across blocks, a register written twice), run by
+  the interpreter and, as C, by the host `cc` at `-O0`, `-O1` and `-O2` on 24 states each (zero, all
+  ones, the sign bit, the halves around bit 64, random bits; 48,741 runs): every register the
+  function names is compared in both halves, with no mismatch. A few results are worked out by
+  hand and checked against both: the 64 x 64 -> 128 product of `mulu.l` and `muls.l`
+  (`(2^64-1)^2`, `(2^32+1)^2`, `2^63 * 2`, `-2^63 * 2`), shifts of an 80-bit value by 0, 1, 63, 64, 79, 80
+  and 200, comparisons across bit 64 and of an 80-bit sign. Negative controls (the same comparison on
+  C that has been broken must report mismatches): the carry of an add that does not cross the halves
+  (`+` as `^`), a shift of 64 done as 0, rotate left as right, `mulhiu` as `mulhis`, an inverted
+  carry, `clz` as `ctz`, the sign extension of 64 bits done as a zero extension, a signed compare done
+  unsigned, a wide register read cut to its low half. Division and remainder at 128 bits, a 128-bit
+  load and store, a 256-bit value and a lane-wise operation are checked to be reported as not
+  translated. The C of the whole file is built for `wasm32` at `-O0`, `-O1`, `-O2` and `-Os`, and
+  the object must name no `__multi3`, `__ashlti3`, `__lshrti3`, `__ashrti3`, `__udivti3` or
+  `__umodti3` (an undefined function is an import, so its name is in the object; the check is seen to
+  bite: a product, a variable shift and a division of two `unsigned __int128` do name `__multi3`,
+  `__ashlti3` and `__udivti3`). The C of the 45 Amiga fixtures, built the same way at the same four
+  levels, imports only `fd_load`, `fd_store`, `fd_unresolved`, `fd_trap` and `fd_system`.
 - On the Kickstart 3.1 ROM (local only; the output is never committed): 5,274 functions, about
   50 MB of C, emitted in under three seconds, byte-identical between two runs, 158 operations not
   translated; the file compiles without error with gcc and with `clang --target=wasm32 -c`.
@@ -174,16 +230,23 @@ that is read when it runs`.
   the return address before a call and the IR does not: the expectation built from the IR has the
   stack pointer lowered by an address and that push as its last store, with the address computed
   from the decoded instruction, so both are checked. `undef` is 0 in the C, so the interpreter's oracle answers 0.
-  The inputs are the 45 Amiga fixtures (195 of their 196 functions, 96 states each; 113 before
-  calls were compared), every instruction shape the m68k decoder accepts (one function per shape
-  and per two kinds of extension words, 7,588 compared of 8,092, 32 states each; `bcc` and `dbcc`
-  laid out so both ways end in the function), and 6,000 random sequences of two to six such
-  instructions, a third of them ending with a call or a jump (6,126 compared of 7,186, 24 states
-  each; 4,961 of 6,014 before calls were compared; here the emitter's dead-write and single-use
-  rules act across instructions). Negative controls: the same comparison on C whose additions are subtractions, on C where one
+  The registers of more than 64 bits (the FPU's, 80 bits) are compared too, in both halves: they
+  are drawn from zero, all ones, a lone top bit and random halves, and the C harness sets and reads
+  `st.w`. The inputs are the 45 Amiga fixtures (195 of their 196 functions, 96 states each; 113 before
+  calls were compared; none has an FPU register), every instruction shape the m68k decoder accepts
+  (one function per shape and per two kinds of extension words, plus 105 shapes of the FPU's `fmovem`
+  with their register lists, which random extension words almost never reach: 7,838 compared of
+  8,197, 32 states each, 60 of them with 80-bit values; `bcc` and `dbcc` laid out so both ways end in
+  the function), and 6,000 random sequences of two to six such instructions, a third of them ending
+  with a call or a jump (6,552 compared of 7,190, 24 states each, 155 with 80-bit values; here the
+  emitter's dead-write and single-use rules act across instructions). The functions still skipped
+  (359 of the shapes, 638 of the sequences) are the unknown effects (the host's: privileged
+  instructions, `moves`, the FPU's arithmetic, `fsave`, the MMU) and never a wide operation: before the
+  wide values the lifter's only wide operations were in `fmovem`, which no shape reached. Negative controls: the same comparison on C whose additions are subtractions, on C where one
   helper is swapped for another (rotate left/right, arithmetic/logical shift, multiply as add, add
-  overflow as sub overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off), and on
-  C with a wrong call (return address pushed wrong, stack pointer off, a register changed just
+  overflow as sub overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off), on C
+  where an 80-bit register is wrong (the exponent word taken one bit off, the two parts of a value
+  joined one bit off, a wide register read that keeps its low 64 bits), and on C with a wrong call (return address pushed wrong, stack pointer off, a register changed just
   before the call, a wrong target by address or by name) must report mismatches.
   `FD_DIFF_IMAGES=path:path cargo test -p fd-pipeline --test recomp_diff the_images_named` runs the
   same comparison, 16 states each, on any image (a ROM or a program kept outside the repository; only
@@ -192,8 +255,8 @@ that is read when it runs`.
   Limits: only the code up to the first call or jump out of the function is compared, not what
   the callee does or what runs after it (the check after the call, the registers the callee
   leaves); library calls (`fd_lib_call`, only with `--fd-dir`) are not exercised, their hook gets
-  names and not the target address; no host effect (`fd_system`), nothing the emitter does not translate (the FPU and the
-  64-bit multiply and divide, which the lifter writes in wide types); IR operations the m68k
+  names and not the target address; no host effect (`fd_system`), nothing the emitter does not translate (what is
+  not: the FPU's arithmetic is an unknown effect, and a division wider than 64 bits); IR operations the m68k
   lifter never writes are not exercised (`mulhi`, `umin`/`umax`/`smin`/`smax`, `ctz`, `popcnt`,
   `bswap`, `parity`, `neg`, `switch`, `unreachable`); the states are random, so a rarely taken path (an exact
   overflow, a particular condition) is reached by chance; the host `cc` at `-O1` only.
@@ -239,10 +302,19 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   instructions the lifter keeps as `unknown` (privileged, coprocessor, cache and MMU control);
   those that did not become an `fd_system` (`movec`, `moves`, the coprocessor, cache and MMU
   control, a privileged instruction with an indexed operand) stop the program at run time.
-- The floating-point registers are 80 bits and the emitter stops at 64: the `fmovem` of data registers
-  (exact in the lifter) and every FPU arithmetic instruction (an `unknown` in the lifter) reach
-  `fd_unknown`. The Kickstart 3.1 ROM has 41 FPU instructions in 12 functions. The reasons the arithmetic is not lifted are in M68K.md
-  (*Limits and next steps*).
+- The floating-point registers are 80 bits and the emitter translates them (`fd_state::w`): the `fmovem`
+  of data registers (exact in the lifter) is C. Every FPU arithmetic instruction is still an `unknown`
+  in the lifter and reaches `fd_unknown` (or the host). The Kickstart 3.1 ROM has 41 FPU instructions
+  in 12 functions; the count of 158 operations not translated above was taken before the wide values and
+  has not been measured again (the ROM is not used by the tests). The reasons the arithmetic is not
+  lifted are in M68K.md (*Limits and next steps*).
+- Not translated on values of more than 64 bits: `udiv`, `urem`, `sdiv` and `srem` (the C `/` and `%` on an
+  `unsigned __int128` call `__udivti3` and `__umodti3`, which the C needs from the compiler runtime
+  and a freestanding wasm32 link does not have: measured by `clang --target=wasm32 -O0` and `-O1`), for
+  `load` and `store` (the lifter splits a wide transfer into 64-bit ones; `fmovem` does), the
+  saturating operations and the float ones, values wider than 128 bits, and lane-wise
+  operations: each is an `fd_unknown` that names the operation. Nothing of the m68k lifter reaches
+  them today.
 - The per-function differential test (*Checks*) leaves out the host's unknown effects and the
   operations the emitter does not translate, stops at the first call or jump out of the function,
   and does not exercise `fd_lib_call`: the code after a call (the check of `s->ra`, the `longjmp`
@@ -263,5 +335,14 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   is not found. On the Kickstart 1.3, 2.0, 3.0, 3.1 and CD32 ROMs, the AROS ROM, the KickSlopStart
   ROM, another firmware ROM and the Lua 5.4 port it finds nothing; a demo's stages have a few
   ranges each (`move.w #imm` operands changed by the program).
-- Linking to WebAssembly: `__int128` is used by the multiply-high and carry helpers, which needs
-  the compiler runtime (`__multi3` and friends) at link time on wasm32.
+- Linking to WebAssembly: measured on the object of `clang --target=wasm32 -nostdlib -c`, whose undefined
+  functions are its imports (`wasm-objdump -x`, the names `env.*`). Before the wide values the multiply-high
+  helpers imported `__multi3` at `-O1` and `-O2`, and the carry and multiply helpers `__multi3`,
+  `__lshrti3` and `__ashrti3` at `-O0` (the `calc` fixture alone needed `__lshrti3` at `-O0`): the product
+  and the shift of two `unsigned __int128` by a variable count are calls of the compiler runtime on
+  a target with no 128-bit instructions, whatever the `unsigned __int128` is used for. They are now
+  written on 64-bit halves (`fd_umul64` from 32-bit limbs, `fd_shl128` and its kin from 64-bit shifts),
+  and the runtime header, every fixture's C and the C of `tests/recomp_wide.rs` import nothing but the
+  host's hooks at `-O0`, `-O1`, `-O2` and `-Os`. A constant shift of an `unsigned __int128` (`>> 64`, to take
+  the high half) and its addition, subtraction, comparison and bitwise operations are inline. The link
+  itself is not exercised (no wasm linker here).

@@ -1,14 +1,19 @@
 /* The runtime of C emitted by fd-recomp: the machine state, the operations the IR defines that C
  * does not have, and the hooks the program that embeds the code must provide.
  *
- * Every IR value is a `uint64_t` holding the value zero-extended to its width, as the reference
- * interpreter (`fd_ir::eval_small`) keeps it; the emitted code masks after each operation. */
+ * Every IR value of 64 bits or fewer is a `uint64_t` holding the value zero-extended to its width,
+ * as the reference interpreter (`fd_ir::eval_small`) keeps it; the emitted code masks after each
+ * operation. A value of 65 to 128 bits is an `unsigned __int128` kept the same way (the bits above
+ * its width are 0). Wider values and lane-wise operations are not translated. */
 #ifndef FD_RECOMP_H
 #define FD_RECOMP_H
 
 #include <stdint.h>
 
 #define FD_NORETURN __attribute__((noreturn))
+
+__extension__ typedef unsigned __int128 fd_u128;
+__extension__ typedef __int128 fd_i128;
 
 /* The registers of the instruction set, by IR register number. `user` is the embedder's. */
 typedef struct fd_state {
@@ -18,6 +23,12 @@ typedef struct fd_state {
      * a C runtime) unwinds the C calls the way it unwinds the machine stack. */
     uint64_t ra;
     void *user;
+    /* The registers wider than 64 bits (up to 128: the m68k FPU's 80-bit fp0-fp7), by the same
+     * register number as `r`: register `n` is `w[n]`, zero-extended to its width (a host keeps the
+     * bits above it 0, the emitted code relies on it), and `r[n]` is not used for it. The slots of
+     * the other registers are not used. It is the last field so that no offset above moves, and as
+     * an `unsigned __int128` it is 16-byte aligned. */
+    fd_u128 w[FD_NREGS];
 } fd_state;
 
 /* ---- hooks: the embedder defines them ----------------------------------------------------- */
@@ -137,19 +148,35 @@ static inline uint64_t fd_ctz(uint64_t a, unsigned w) {
     unsigned n = a == 0 ? 64 : (unsigned)__builtin_ctzll(a);
     return n < w ? n : w;
 }
+/* The 128-bit product of two 64-bit values, from 32-bit limbs: a multiplication of two
+ * `unsigned __int128` is a call of the compiler's runtime (`__multi3`) where there is no wide
+ * multiply (WebAssembly), which a freestanding link may not have. The same goes for a 128-bit
+ * shift by a variable count (`__ashlti3` ...): the wide helpers below work on two halves. */
+static inline void fd_umul64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+    uint64_t a0 = a & 0xffffffffu, a1 = a >> 32, b0 = b & 0xffffffffu, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+    *lo = (mid << 32) | (p00 & 0xffffffffu);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
 static inline uint64_t fd_mulhiu(uint64_t a, uint64_t b, unsigned w) {
-    return (uint64_t)(((unsigned __int128)a * b) >> w) & FD_MASK(w);
+    uint64_t hi, lo;
+    fd_umul64(a, b, &hi, &lo);
+    return w == 64 ? hi : ((hi << (64 - w)) | (lo >> w)) & FD_MASK(w);
 }
 static inline uint64_t fd_mulhis(uint64_t a, uint64_t b, unsigned w) {
-    return (uint64_t)(((__int128)fd_sx(a, w) * fd_sx(b, w)) >> w) & FD_MASK(w);
+    int64_t x = fd_sx(a, w), y = fd_sx(b, w);
+    uint64_t hi, lo;
+    fd_umul64((uint64_t)x, (uint64_t)y, &hi, &lo);
+    hi -= (x < 0 ? (uint64_t)y : 0) + (y < 0 ? (uint64_t)x : 0);
+    return w == 64 ? hi : ((hi << (64 - w)) | (lo >> w)) & FD_MASK(w);
 }
 /* Carry out of `a + b + c` at width `w`, borrow of `a - b - c`, and the signed overflows. */
 static inline uint64_t fd_addcarry(uint64_t a, uint64_t b, uint64_t c, unsigned w) {
-    return (uint64_t)(((unsigned __int128)a + b + (c & 1)) >> w) & 1;
+    uint64_t m = FD_MASK(w), p = (a + b) & m, t = (p + (c & 1)) & m;
+    return (p < a) | (t < p);
 }
-static inline uint64_t fd_subborrow(uint64_t a, uint64_t b, uint64_t c) {
-    return (unsigned __int128)a < (unsigned __int128)b + (c & 1);
-}
+static inline uint64_t fd_subborrow(uint64_t a, uint64_t b, uint64_t c) { return a < b || (a == b && (c & 1)); }
 static inline uint64_t fd_addoverflow(uint64_t a, uint64_t b, uint64_t c, unsigned w) {
     uint64_t r = a + b + (c & 1);
     return (~(a ^ b) & (a ^ r)) >> (w - 1) & 1;
@@ -157,6 +184,125 @@ static inline uint64_t fd_addoverflow(uint64_t a, uint64_t b, uint64_t c, unsign
 static inline uint64_t fd_suboverflow(uint64_t a, uint64_t b, uint64_t c, unsigned w) {
     uint64_t r = a - b - (c & 1);
     return ((a ^ b) & (a ^ r)) >> (w - 1) & 1;
+}
+
+/* ---- values of 65 to 128 bits ----------------------------------------------------------------
+ * `fd_u128`, zero-extended to the width `w` of the IR type (65 to 128). The operations that move
+ * bits by a count that is not a constant are written on the two 64-bit halves. */
+#define FD_W(hi, lo) (((fd_u128)(uint64_t)(hi) << 64) | (uint64_t)(lo))
+static inline uint64_t fd_hi(fd_u128 a) { return (uint64_t)(a >> 64); }
+static inline fd_u128 fd_pack(uint64_t hi, uint64_t lo) { return ((fd_u128)hi << 64) | lo; }
+static inline fd_u128 fd_wmask(unsigned w) {
+    return fd_pack(w >= 128 ? ~(uint64_t)0 : ((uint64_t)1 << (w - 64)) - 1, ~(uint64_t)0);
+}
+/* Shifts of a 128-bit value by 0 to 127. */
+static inline fd_u128 fd_shl128(fd_u128 a, unsigned n) {
+    uint64_t lo = (uint64_t)a, hi = fd_hi(a);
+    if (n == 0) return a;
+    if (n >= 64) return fd_pack(lo << (n - 64), 0);
+    return fd_pack((hi << n) | (lo >> (64 - n)), lo << n);
+}
+static inline fd_u128 fd_shr128(fd_u128 a, unsigned n) {
+    uint64_t lo = (uint64_t)a, hi = fd_hi(a);
+    if (n == 0) return a;
+    if (n >= 64) return fd_pack(0, hi >> (n - 64));
+    return fd_pack(hi >> n, (lo >> n) | (hi << (64 - n)));
+}
+static inline fd_u128 fd_sar128(fd_u128 a, unsigned n) {
+    uint64_t lo = (uint64_t)a;
+    int64_t hi = (int64_t)fd_hi(a);
+    if (n == 0) return a;
+    if (n >= 64) return fd_pack((uint64_t)(hi >> 63), (uint64_t)(hi >> (n - 64)));
+    return fd_pack((uint64_t)(hi >> n), (lo >> n) | ((uint64_t)hi << (64 - n)));
+}
+/* The low `w` bits sign-extended to 128 bits. */
+static inline fd_u128 fd_sx_w(fd_u128 a, unsigned w) {
+    return (w >= 128 || !((fd_hi(a) >> (w - 65)) & 1)) ? a : a | ~fd_wmask(w);
+}
+/* A shift or rotate count of 65 to 128 bits: saturated to 64 bits (every count past the width is
+ * the same shift), and taken modulo the width. */
+static inline uint64_t fd_cnt(fd_u128 n) { return fd_hi(n) ? ~(uint64_t)0 : (uint64_t)n; }
+static inline uint64_t fd_cntmod(fd_u128 n, unsigned w) {
+    uint64_t two64 = ((~(uint64_t)0 % w) + 1) % w;
+    return ((fd_hi(n) % w) * two64 + (uint64_t)n % w) % w;
+}
+static inline fd_u128 fd_shl_w(fd_u128 a, uint64_t n, unsigned w) {
+    return n >= w ? 0 : fd_shl128(a, (unsigned)n) & fd_wmask(w);
+}
+static inline fd_u128 fd_lshr_w(fd_u128 a, uint64_t n, unsigned w) { return n >= w ? 0 : fd_shr128(a, (unsigned)n); }
+static inline fd_u128 fd_ashr_w(fd_u128 a, uint64_t n, unsigned w) {
+    return fd_sar128(fd_sx_w(a, w), (unsigned)(n < w - 1 ? n : w - 1)) & fd_wmask(w);
+}
+static inline fd_u128 fd_rol_w(fd_u128 a, uint64_t n, unsigned w) {
+    unsigned k = (unsigned)(n % w);
+    return k == 0 ? a : (fd_shl128(a, k) | fd_shr128(a, w - k)) & fd_wmask(w);
+}
+static inline fd_u128 fd_ror_w(fd_u128 a, uint64_t n, unsigned w) {
+    unsigned k = (unsigned)(n % w);
+    return k == 0 ? a : (fd_shr128(a, k) | fd_shl128(a, w - k)) & fd_wmask(w);
+}
+/* The product modulo 2^w, and bits w to 2w-1 of the 2w-bit product (unsigned and signed). */
+static inline fd_u128 fd_mul_w(fd_u128 a, fd_u128 b, unsigned w) {
+    uint64_t hi, lo;
+    fd_umul64((uint64_t)a, (uint64_t)b, &hi, &lo);
+    hi += (uint64_t)a * fd_hi(b) + fd_hi(a) * (uint64_t)b;
+    return fd_pack(hi, lo) & fd_wmask(w);
+}
+static inline void fd_umul128(fd_u128 a, fd_u128 b, fd_u128 *hi, fd_u128 *lo) {
+    uint64_t h0, l0, h1, l1, h2, l2, h3, l3;
+    fd_umul64((uint64_t)a, (uint64_t)b, &h0, &l0);
+    fd_umul64((uint64_t)a, fd_hi(b), &h1, &l1);
+    fd_umul64(fd_hi(a), (uint64_t)b, &h2, &l2);
+    fd_umul64(fd_hi(a), fd_hi(b), &h3, &l3);
+    fd_u128 mid = (fd_u128)h0 + l1 + l2;
+    fd_u128 top = (fd_u128)h1 + h2 + l3 + (uint64_t)(mid >> 64);
+    *lo = fd_pack((uint64_t)mid, l0);
+    *hi = fd_pack(h3 + (uint64_t)(top >> 64), (uint64_t)top);
+}
+static inline fd_u128 fd_mulhi_part(fd_u128 hi, fd_u128 lo, unsigned w) {
+    return w == 128 ? hi : (fd_shl128(hi, 128 - w) | fd_shr128(lo, w)) & fd_wmask(w);
+}
+static inline fd_u128 fd_mulhiu_w(fd_u128 a, fd_u128 b, unsigned w) {
+    fd_u128 hi, lo;
+    fd_umul128(a, b, &hi, &lo);
+    return fd_mulhi_part(hi, lo, w);
+}
+static inline fd_u128 fd_mulhis_w(fd_u128 a, fd_u128 b, unsigned w) {
+    fd_u128 x = fd_sx_w(a, w), y = fd_sx_w(b, w), hi, lo;
+    fd_umul128(x, y, &hi, &lo);
+    if (fd_hi(x) >> 63) hi -= y;
+    if (fd_hi(y) >> 63) hi -= x;
+    return fd_mulhi_part(hi, lo, w);
+}
+static inline uint64_t fd_clz_w(fd_u128 a, unsigned w) {
+    uint64_t hi = fd_hi(a), lo = (uint64_t)a;
+    if (a == 0) return w;
+    return (hi ? (unsigned)__builtin_clzll(hi) : 64 + (unsigned)__builtin_clzll(lo)) - (128 - w);
+}
+static inline uint64_t fd_ctz_w(fd_u128 a, unsigned w) {
+    uint64_t hi = fd_hi(a), lo = (uint64_t)a;
+    if (a == 0) return w;
+    return lo ? (unsigned)__builtin_ctzll(lo) : 64 + (unsigned)__builtin_ctzll(hi);
+}
+static inline uint64_t fd_popcnt_w(fd_u128 a) { return __builtin_popcountll((uint64_t)a) + __builtin_popcountll(fd_hi(a)); }
+static inline fd_u128 fd_bswap_w(fd_u128 a, unsigned w) {
+    return fd_shr128(fd_pack(__builtin_bswap64((uint64_t)a), __builtin_bswap64(fd_hi(a))), 128 - w);
+}
+/* Bit `i` (0 to 127) of `a`; the carry out of `a + b + c` at width `w`, the borrow of `a - b - c`
+ * and the signed overflows, as for the narrow widths. */
+static inline uint64_t fd_bit_w(fd_u128 a, unsigned i) { return (uint64_t)fd_shr128(a, i) & 1; }
+static inline uint64_t fd_addcarry_w(fd_u128 a, fd_u128 b, uint64_t c, unsigned w) {
+    fd_u128 m = fd_wmask(w), p = (a + b) & m, t = (p + (c & 1)) & m;
+    return (p < a) | (t < p);
+}
+static inline uint64_t fd_subborrow_w(fd_u128 a, fd_u128 b, uint64_t c) { return a < b || (a == b && (c & 1)); }
+static inline uint64_t fd_addoverflow_w(fd_u128 a, fd_u128 b, uint64_t c, unsigned w) {
+    fd_u128 r = (a + b + (c & 1)) & fd_wmask(w);
+    return fd_bit_w(~(a ^ b) & (a ^ r), w - 1);
+}
+static inline uint64_t fd_suboverflow_w(fd_u128 a, fd_u128 b, uint64_t c, unsigned w) {
+    fd_u128 r = (a - b - (c & 1)) & fd_wmask(w);
+    return fd_bit_w((a ^ b) & (a ^ r), w - 1);
 }
 
 static inline void fd_host_return(fd_state *s) {
