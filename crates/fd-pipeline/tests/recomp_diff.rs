@@ -4,19 +4,28 @@
 //! by the IR interpreter (`fd_ir::Interp`, the specification of the IR), on the same seeded
 //! pseudo-random machine states and the same memory. The emitted C is compiled with the host `cc`
 //! and run natively over the same states; the final registers (flags included), the way the run
-//! ended (return, trap and its kind, jump out of the function and its target) and every store, in
-//! order, are compared.
+//! ended (return, trap and its kind, call or jump out of the function and its target) and every
+//! store, in order, are compared.
 //!
 //! Memory is the same on both sides without a table: a byte nobody wrote reads as the hash of the
 //! run's seed and its address (`fd_ir::Memory::background`, re-implemented in the C harness), a
 //! byte written reads back what was written. The address registers of a state mostly point into
 //! a small window, aligned or not, often overlapping each other, so that loads see stores.
 //!
+//! A run stops where the function calls or jumps to another function (or to any address): the
+//! interpreter because every call site is made `noreturn` in a copy of the IR, the C because every
+//! function of the file the C calls is replaced by a stub that records the target and leaves the
+//! run (the functions under test are reached by `real_dispatch`). The C pushes the return address
+//! (`sp - 4`, a store) before a call and the IR does not: the expectation built from the IR adds
+//! that store and that stack pointer explicitly, with the return address computed from the
+//! decoded instruction, so it is checked. What the callee does, and the code after the call, is
+//! not compared.
+//!
 //! Functions are skipped (and counted by reason) when their IR cannot be compared one for one:
-//! calls and unknown effects (what they do is the host's), tail calls into another function of
-//! the file (they continue in C), operations the emitter does not translate. A run that goes on
-//! for more than `BUDGET` basic blocks in C is not compared (a loop on a random counter), unless
-//! the interpreter ended it in fewer IR instructions than that, which the C must then have done too.
+//! unknown effects (what they do is the host's) and operations the emitter does not translate. A
+//! run that goes on for more than `BUDGET` basic blocks in C is not compared (a loop on a random
+//! counter), unless the interpreter ended it in fewer IR instructions than that, which the C must
+//! then have done too.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -140,10 +149,12 @@ void fd_trap(fd_state *s, uint64_t va, const char *kind) {
     snprintf(end_trap, sizeof end_trap, "%s", strcmp(kind, "divide") == 0 ? "de" : kind);
     fd_abort(R_TRAP);
 }
-void fd_unresolved(fd_state *s, uint64_t va, uint64_t target) {
+/* The run leaves the function here, for a call or a jump to `target`: the callee is not run. */
+static void fd_stop(fd_state *s, uint64_t target) {
     end_target = target;
     fd_abort(R_JUMP);
 }
+void fd_unresolved(fd_state *s, uint64_t va, uint64_t target) { fd_stop(s, target); }
 
 static const char *kind_name(int k) {
     static const char *names[] = {"return", "trap", "jump", "step limit", "other", "budget", "host hook"};
@@ -166,7 +177,7 @@ int main(int argc, char **argv) {
     static uint64_t in[FD_NREGS], out[FD_NREGS];
     store_t *want = NULL;
     size_t want_cap = 0;
-    unsigned long records = 0, compared = 0, inconclusive = 0, continued = 0, mismatches = 0, printed = 0;
+    unsigned long records = 0, compared = 0, inconclusive = 0, mismatches = 0, printed = 0;
     for (;; records++) {
         uint64_t head[2];
         if (fread(head, 8, 2, f) != 2) break;
@@ -178,8 +189,6 @@ int main(int argc, char **argv) {
         if (tail.nst > want_cap) { want_cap = tail.nst; want = realloc(want, want_cap * sizeof *want); }
         must(tail.nst == 0 || fread(want, sizeof *want, tail.nst, f) == tail.nst, "stores");
 
-        /* The run ends by a jump into another function of the file: the interpreter stops there, the C goes on. */
-        if (tail.kind == 7) { continued++; continue; }
         memset(&st, 0, sizeof st);
         memcpy(st.r, in, sizeof st.r);
         seed_now = seed;
@@ -190,7 +199,7 @@ int main(int argc, char **argv) {
         end_trap[0] = 0;
         end_target = 0;
         if (setjmp(escape) == 0) {
-            fd_dispatch(&st, va);
+            real_dispatch(&st, va);
             end_kind = R_RETURN;
         }
 
@@ -206,7 +215,7 @@ int main(int argc, char **argv) {
         } else {
             if (end_kind != (int)tail.kind) FAIL("ends with %s, the interpreter with %s; ", kind_name(end_kind), kind_name((int)tail.kind));
             else if (end_kind == R_TRAP && strcmp(end_trap, tail.trap) != 0) FAIL("trap %s, the interpreter %s; ", end_trap, tail.trap);
-            else if (end_kind == R_JUMP && end_target != tail.target) FAIL("jumps to %llx, the interpreter to %llx; ", (unsigned long long)end_target, (unsigned long long)tail.target);
+            else if (end_kind == R_JUMP && end_target != tail.target) FAIL("calls or jumps to %llx, the interpreter to %llx; ", (unsigned long long)end_target, (unsigned long long)tail.target);
             for (unsigned i = 0; i < FD_NREGS; i++)
                 if (cmp[i] && st.r[i] != out[i]) FAIL("%.8s C=%llx interp=%llx; ", names[i], (unsigned long long)st.r[i], (unsigned long long)out[i]);
             if (nstores != tail.nst) FAIL("%u stores, the interpreter %u; ", nstores, tail.nst);
@@ -228,7 +237,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    printf("DONE records=%lu compared=%lu inconclusive=%lu continued=%lu mismatches=%lu\n", records, compared, inconclusive, continued, mismatches);
+    printf("DONE records=%lu compared=%lu inconclusive=%lu mismatches=%lu\n", records, compared, inconclusive, mismatches);
     return 0;
 }
 "#;
@@ -374,7 +383,6 @@ fn not_comparable(func: &Function, unsupported: &HashSet<u64>) -> Option<&'stati
                 _ if unsupported.contains(&func.inst_va(inst).0) => {
                     "operations the emitter does not translate"
                 }
-                Op::Call => "calls",
                 Op::Unknown => "unknown effects (the host's)",
                 Op::Intrinsic => "intrinsics",
                 _ => continue,
@@ -394,12 +402,10 @@ struct Outcome {
     records: u64,
     compared: u64,
     inconclusive: u64,
-    /// Runs that end by a jump into another function of the file.
-    continued: u64,
     mismatches: u64,
     /// The first mismatches, as the harness printed them.
     lines: Vec<String>,
-    /// How the interpreter's runs ended: `return`, `trap`, `jump` out of the function, `jump into another function`.
+    /// How the interpreter's runs ended: `return`, `trap`, `call` and `jump out` of the function.
     ends: BTreeMap<&'static str, u64>,
     /// The IR operations the compared functions contain.
     ops: std::collections::BTreeSet<&'static str>,
@@ -414,7 +420,6 @@ impl Outcome {
         self.records += other.records;
         self.compared += other.compared;
         self.inconclusive += other.inconclusive;
-        self.continued += other.continued;
         self.mismatches += other.mismatches;
         self.lines.extend(other.lines);
         self.ops.extend(other.ops);
@@ -431,14 +436,13 @@ impl Outcome {
         let skipped: Vec<String> = self.skipped.iter().map(|(r, n)| format!("{n} with {r}")).collect();
         format!(
             "{label}: {} functions compared ({} skipped: {}), {} states each, {} runs compared \
-             ({} given up as loops, {} ended by a jump into another function), {} mismatches",
+             ({} given up as loops), {} mismatches",
             self.functions,
             self.skipped_total(),
             skipped.join(", "),
             self.states,
             self.compared,
             self.inconclusive,
-            self.continued,
             self.mismatches
         )
     }
@@ -459,11 +463,36 @@ impl Drop for Prepared {
     }
 }
 
+/// The C with its functions renamed `real_f_<hex>` and a stub under each old name that stops the
+/// run at the call (`fd_stop`), then `real_dispatch` to start a function under test. A call, a
+/// tail call and `fd_dispatch` all reach the stubs.
+fn with_stubs(c: &str, entries: &[u64]) -> String {
+    let mut out = String::with_capacity(c.len() + 100 * entries.len());
+    for line in c.split_inclusive('\n') {
+        if line.starts_with("static void f_") && !line.trim_end().ends_with(';') {
+            out.push_str(&line.replacen("static void f_", "static void real_f_", 1));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out.push_str("\nstatic void fd_stop(fd_state *s, uint64_t target) __attribute__((noreturn));\n");
+    for va in entries {
+        let _ = writeln!(out, "static void f_{va:x}(fd_state *s) {{ fd_stop(s, {va:#x}ull); }}");
+    }
+    out.push_str("static void real_dispatch(fd_state *s, uint64_t addr)\n{\n    switch (addr) {\n");
+    for va in entries {
+        let _ = writeln!(out, "    case {va:#x}ull: real_f_{va:x}(s); return;");
+    }
+    out.push_str("    default: fd_abort(R_OTHER);\n    }\n}\n");
+    out
+}
+
 /// Runs the interpreter over `states` states of every comparable function of `session`.
 fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
     let recompiled = session.recompile().expect("recompile");
     let unsupported: HashSet<u64> = recompiled.unsupported.iter().map(|(va, _)| *va).collect();
-    let entries: HashSet<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    let entries: Vec<u64> = session.program().functions().map(|f| f.entry().0).collect();
+    let sp = session.abi().sp.index();
 
     let dir = fd_testkit::cc::scratch_dir();
     std::fs::create_dir_all(&dir).expect("scratch");
@@ -488,6 +517,20 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                 header_written = true;
             }
             outcome.functions += 1;
+            // Every call site stops the run (after its `Call` event, with the registers as they are).
+            let mut stopping;
+            let mut run_func = func;
+            if func.blocks().any(|b| func.block_insts(b).any(|i| func.inst(i).op == Op::Call)) {
+                stopping = func.clone();
+                for block in func.blocks() {
+                    for inst in func.block_insts(block) {
+                        if func.inst(inst).op == Op::Call {
+                            stopping.site_mut(func.inst(inst).site()).noreturn = true;
+                        }
+                    }
+                }
+                run_func = &stopping;
+            }
             for block in func.blocks() {
                 for inst in func.block_insts(block) {
                     outcome.ops.insert(func.inst(inst).op.name());
@@ -502,40 +545,47 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                     regs.set_u64(RegId(i as u16), v);
                 }
                 memory.reset(seed);
-                let stats = interp.run(func, &regs, &mut memory, &mut ZeroOracle, STEP_LIMIT, &mut trace);
+                let stats = interp.run(run_func, &regs, &mut memory, &mut ZeroOracle, STEP_LIMIT, &mut trace);
                 let end = trace.end().copied();
+                // The address of the machine instruction of a call, which pushes a return address in C.
+                let mut call_at = None;
                 let (kind, trap, target) = match end {
                     Some(EventKind::Return { .. }) => (0, "", 0),
                     Some(EventKind::Trap(t)) => (1, t.name(), 0),
                     Some(EventKind::Unreachable) => (1, "unreachable", 0),
-                    // The C goes on in that function: nothing to compare the end with.
-                    Some(EventKind::TailCall { target, .. } | EventKind::IndirectJump { target, .. })
-                        if entries.contains(&target) =>
-                    {
-                        (7, "", target)
-                    }
                     Some(EventKind::TailCall { target, .. } | EventKind::IndirectJump { target, .. }) => {
                         (2, "", target)
                     }
+                    // The run stopped after a `Call` event (see above).
+                    Some(EventKind::NoReturn) => match trace.events.iter().rev().nth(1) {
+                        Some(e) => match e.kind {
+                            EventKind::Call { target, .. } => {
+                                call_at = Some(e.va.0);
+                                (2, "", target)
+                            }
+                            _ => (4, "", 0),
+                        },
+                        None => (4, "", 0),
+                    },
                     Some(EventKind::StepLimit) => (3, "", 0),
                     _ => (4, "", 0),
                 };
-                let end_name = match kind {
-                    0 => "return",
-                    1 => "trap",
-                    2 => "jump out",
-                    7 => "jump into another function",
+                let end_name = match (kind, call_at) {
+                    (0, _) => "return",
+                    (1, _) => "trap",
+                    (2, Some(_)) => "call",
+                    (2, None) => "jump out",
                     _ => "step limit",
                 };
                 *outcome.ends.entry(end_name).or_default() += 1;
                 let must_finish = kind != 3 && stats.steps <= BUDGET;
-                let output: Vec<u64> = interp
+                let mut output: Vec<u64> = interp
                     .regs()
                     .iter()
                     .zip(isa.regs)
                     .map(|(v, d)| if d.bits > 64 { 0 } else { v.low_u64() })
                     .collect();
-                let stores: Vec<(u64, u64, u64)> = trace
+                let mut stores: Vec<(u64, u64, u64)> = trace
                     .events
                     .iter()
                     .filter_map(|e| match e.kind {
@@ -545,6 +595,18 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                         _ => None,
                     })
                     .collect();
+                // The C pushes the return address before the call: the stack pointer is lower by
+                // an address and the last store is that address, the one after the instruction.
+                if let Some(at) = call_at {
+                    let bytes = u64::from(isa.ptr_bits / 8);
+                    let insn = session
+                        .image()
+                        .bytes_from(at)
+                        .and_then(|b| fd_m68k::decode(b, at as u32).ok())
+                        .expect("a call is a decodable instruction");
+                    output[sp] = output[sp].wrapping_sub(bytes) & 0xffff_ffff;
+                    stores.push((output[sp], bytes, at + u64::from(insn.len)));
+                }
                 writer.record(
                     va,
                     seed,
@@ -559,7 +621,7 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
     writer.out.flush().expect("flush");
     drop(writer);
     assert!(header_written, "{label}: no function to compare");
-    Prepared { label: label.to_string(), input_path, c: recompiled.c, outcome }
+    Prepared { label: label.to_string(), input_path, c: with_stubs(&recompiled.c, &entries), outcome }
 }
 
 /// Builds the C (`mutate` changes it first: the negative controls) with `cc` and `flags`, runs it
@@ -593,7 +655,6 @@ fn execute(
     outcome.records = field("records");
     outcome.compared = field("compared");
     outcome.inconclusive = field("inconclusive");
-    outcome.continued = field("continued");
     outcome.mismatches = field("mismatches");
     for line in text.lines().filter(|l| l.starts_with("MISMATCH ")) {
         let va = line
@@ -869,6 +930,8 @@ struct Candidate {
     text: String,
     /// Control goes on to the next instruction, whichever way it goes.
     straight: bool,
+    /// A call or a jump: the run stops there, so it can only end a sequence.
+    ender: bool,
 }
 
 /// For each of the 65,536 operation words, the instruction it decodes to (with extension words
@@ -885,10 +948,10 @@ fn candidates(keep: &dyn Fn(u16) -> bool) -> Vec<Candidate> {
             let mut ext: Vec<u16> = (0..14)
                 .map(|_| if variant == 0 { rng.next_u32() as u16 } else { rng.below(16) as u16 })
                 .collect();
-            let branch = opword >> 12 == 6;
+            let branch = opword >> 12 == 6 && opword >> 8 != 0x61;
             if branch {
-                // `bra` and `bcc` (not `bsr`): short, word and long forms.
-                if opword >> 8 == 0x61 || variant == 1 {
+                // `bra` and `bcc` (not `bsr`, a call): short, word and long forms.
+                if variant == 1 {
                     continue;
                 }
                 let tail = [0x7007, 0x4e71];
@@ -916,7 +979,14 @@ fn candidates(keep: &dyn Fn(u16) -> bool) -> Vec<Candidate> {
             let text = format!("{opword:04x}: {text}  [{}]", hexbytes(&bytes));
             let straight =
                 branch || insn.flow == fd_m68k::Flow::Next || (opword >> 12 == 5 && opword & 0xf8 == 0xc8);
-            found.push(Candidate { bytes, text, straight });
+            let ender = matches!(
+                insn.flow,
+                fd_m68k::Flow::Call(_)
+                    | fd_m68k::Flow::CallIndirect
+                    | fd_m68k::Flow::JumpIndirect
+                    | fd_m68k::Flow::Jump(_)
+            );
+            found.push(Candidate { bytes, text, straight, ender });
         }
     }
     found
@@ -952,17 +1022,23 @@ fn instruction_session(keep: &dyn Fn(u16) -> bool) -> (Session, HashMap<u64, Str
 /// instruction leaves in a register or a flag and the next one reads is the emitter's business
 /// (dead writes, values read once), and a lone instruction does not show it.
 fn sequence_session(count: usize) -> (Session, HashMap<u64, String>) {
-    let pool: Vec<Candidate> = candidates(&|_| true).into_iter().filter(|c| c.straight).collect();
+    let all = candidates(&|_| true);
+    let pool: Vec<&Candidate> = all.iter().filter(|c| c.straight).collect();
+    let enders: Vec<&Candidate> = all.iter().filter(|c| c.ender).collect();
     let mut rng = Rng::new(0x5e90_ec7e);
     let functions: Vec<(Vec<u8>, String)> = (0..count)
         .map(|_| {
-            let picked: Vec<&Candidate> =
-                (0..2 + rng.below(5)).map(|_| &pool[rng.below(pool.len() as u64) as usize]).collect();
+            let mut picked: Vec<&Candidate> =
+                (0..2 + rng.below(5)).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect();
+            // A third of them end with a call or a jump, which the comparison stops at.
+            if rng.chance(1, 3) {
+                picked.push(enders[rng.below(enders.len() as u64) as usize]);
+            }
             let bytes = picked.iter().flat_map(|c| c.bytes.iter().copied()).collect();
             (bytes, picked.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n      "))
         })
         .collect();
-    functions_session("sequences", &functions, 192)
+    functions_session("sequences", &functions, 224)
 }
 
 fn hexbytes(bytes: &[u8]) -> String {
@@ -1031,7 +1107,8 @@ fn the_harness_sees_each_operation_go_wrong() {
     });
 }
 
-/// Two to six instructions in a row (none of them a call, a jump out or a return), then `rts`.
+/// Two to six instructions in a row (none of them a call, a jump out or a return), a third of
+/// them followed by a call or a jump, then `rts`.
 #[test]
 fn instruction_sequences_run_in_c_as_the_interpreter_runs_the_ir() {
     if !fd_testkit::cc::cc_available() {
@@ -1043,4 +1120,71 @@ fn instruction_sequences_run_in_c_as_the_interpreter_runs_the_ir() {
     report(&outcome, "instruction sequences");
     assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
     assert!(outcome.functions >= 1000, "{}", outcome.summary("sequences"));
+}
+
+/// The stop at a call or a jump is compared as closely as the rest: a wrong return address pushed,
+/// a stack pointer one word off, a register changed just before the call, a wrong target (an
+/// address in a register, an absolute one, a function of the file called by name) are all seen.
+#[test]
+fn the_harness_sees_a_wrong_call() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    // `jsr`, `jmp` (every mode) and `bsr` of the decoder.
+    let (session, texts) = instruction_session(&|w| w >> 8 == 0x61 || (w & 0xff80) == 0x4e80);
+    let prepared = prepare(&session, "call-mutations", 24);
+    let mutations: [(&str, &str, &str); 4] = [
+        ("return address pushed wrong", "fd_store(s, s->r[15], 4, ", "fd_store(s, s->r[15], 4, 2 + "),
+        ("stack pointer wrong before a call", "s->r[15] = (s->r[15] - 4) & ", "s->r[15] = (s->r[15] - 6) & "),
+        (
+            "register changed just before a call",
+            "    fd_store(s, s->r[15], 4, ",
+            "    s->r[0] ^= 1; fd_store(s, s->r[15], 4, ",
+        ),
+        ("target of a call or jump wrong", "fd_dispatch(s, ", "fd_dispatch(s, 2 + "),
+    ];
+    let describe = |va: u64| texts.get(&va).cloned().unwrap_or_default();
+    for (name, from, to) in mutations {
+        let broken = |c: &str| {
+            let (header, body) = functions_of(c);
+            assert!(body.contains(from), "{name}: nothing to mutate");
+            format!("{header}{}", body.replace(from, to))
+        };
+        let outcome = execute(&prepared, &broken, &["-O0", "-w"], &describe);
+        eprintln!("mutation `{name}`: {} mismatching runs", outcome.mismatches);
+        assert!(outcome.mismatches > 0, "the harness did not see: {name}");
+    }
+
+    // A call by name, to a function of the file: `calc` calls itself and its neighbours.
+    let session = open("calc").expect("calc");
+    let prepared = prepare(&session, "call-by-name", 24);
+    let broken = |c: &str| {
+        let (header, body) = functions_of(c);
+        let other: Vec<&str> = header
+            .lines()
+            .chain(body.lines().take_while(|l| l.starts_with("static void f_")))
+            .filter_map(|l| l.strip_prefix("static void ")?.strip_suffix("(fd_state *s);"))
+            .collect();
+        let mut out = String::from(header);
+        let mut changed = 0;
+        for line in body.split_inclusive('\n') {
+            let name = line
+                .strip_prefix("    ")
+                .and_then(|l| l.strip_suffix("(s);\n"))
+                .filter(|n| n.starts_with("f_"));
+            match name.and_then(|n| other.iter().find(|o| **o != n)) {
+                Some(o) => {
+                    out.push_str(&format!("    {o}(s);\n"));
+                    changed += 1;
+                }
+                None => out.push_str(line),
+            }
+        }
+        assert!(changed > 0, "a call by name to break");
+        out
+    };
+    let outcome = execute(&prepared, &broken, &["-O1", "-w"], &|va| format!("calc @ {va:#x}"));
+    eprintln!("mutation `function called by name is another`: {} mismatching runs", outcome.mismatches);
+    assert!(outcome.mismatches > 0, "the harness did not see a call to another function");
 }

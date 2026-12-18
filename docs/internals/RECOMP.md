@@ -162,26 +162,37 @@ that is read when it runs`.
   table: a byte nobody wrote reads as `Memory::background(seed, address)` (the C harness
   re-implements the hash), and the C keeps what it writes in an overlay. Compared at the end of
   each run: every register of 64 bits or fewer (flags included, exactly, so a slot left unmasked
-  is a difference), how the run ended (return, trap and its kind, jump out of the function and its
-  target), and every store, in order, with its address, width and value. The C harness defines
+  is a difference), how the run ended (return, trap and its kind, call or jump out of the function
+  and its target), and every store, in order, with its address, width and value. The C harness defines
   `FD_TICK` as a budget of 4,000 basic blocks: a run beyond it is given up unless the
   interpreter finished the same run in fewer instructions than that (the C must then have too).
-  A run that ends by a jump into another function of the file is not compared (the C goes on
-  there, the interpreter stops). `undef` is 0 in the C, so the interpreter's oracle answers 0.
-  The inputs are the 45 Amiga fixtures (113 of their 196 functions, 96 states each), every instruction shape
-  the m68k decoder accepts (one function per shape and per two kinds of extension words,
-  7,562 compared of 8,086, 32 states each; `bcc` and `dbcc` laid out so both ways end in the function), and 6,000
-  random sequences of two to six such instructions (4,961 compared of 6,014, 24 states each; where the emitter's dead-write and
-  single-use rules act across instructions). Three more tests are negative controls: the same
-  comparison on C whose additions are subtractions, and on C where one helper is swapped for
-  another (rotate left/right, arithmetic/logical shift, multiply as add, add overflow as sub
-  overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off) must report mismatches.
+  A run stops where the function calls or jumps to another function (or to any address): in
+  the interpreter every call site is made `noreturn` in a copy of the IR, in the C the functions
+  are renamed `real_f_<hex>` and each old name is a stub that records the target and leaves the
+  run, so a direct call, a call by `fd_dispatch`, a tail call (`FD_TAIL`) and an indirect jump
+  all reach it. Registers and stores up to that point and the target are compared. The C pushes
+  the return address before a call and the IR does not: the expectation built from the IR has the
+  stack pointer lowered by an address and that push as its last store, with the address computed
+  from the decoded instruction, so both are checked. `undef` is 0 in the C, so the interpreter's oracle answers 0.
+  The inputs are the 45 Amiga fixtures (195 of their 196 functions, 96 states each; 113 before
+  calls were compared), every instruction shape the m68k decoder accepts (one function per shape
+  and per two kinds of extension words, 7,588 compared of 8,092, 32 states each; `bcc` and `dbcc`
+  laid out so both ways end in the function), and 6,000 random sequences of two to six such
+  instructions, a third of them ending with a call or a jump (6,126 compared of 7,186, 24 states
+  each; 4,961 of 6,014 before calls were compared; here the emitter's dead-write and single-use
+  rules act across instructions). Negative controls: the same comparison on C whose additions are subtractions, on C where one
+  helper is swapped for another (rotate left/right, arithmetic/logical shift, multiply as add, add
+  overflow as sub overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off), and on
+  C with a wrong call (return address pushed wrong, stack pointer off, a register changed just
+  before the call, a wrong target by address or by name) must report mismatches.
   `FD_DIFF_IMAGES=path:path cargo test -p fd-pipeline --test recomp_diff the_images_named` runs the
   same comparison, 16 states each, on any image (a ROM or a program kept outside the repository; only
-  counts are printed): on the Kickstart 3.1 ROM 1,958 of 5,160 functions compared, 12,678 runs, no
-  mismatch.
-  Limits: no function with a call (the callee is the host's and the C pushes a return address
-  the IR does not), no host effect, nothing the emitter does not translate (the FPU and the
+  counts are printed): on the Kickstart 3.1 ROM 5,110 of 5,160 functions compared, 79,552 runs, and on the 1.3 ROM
+  2,751 of 2,782, 42,729 runs: no mismatch.
+  Limits: only the code up to the first call or jump out of the function is compared, not what
+  the callee does or what runs after it (the check after the call, the registers the callee
+  leaves); library calls (`fd_lib_call`, only with `--fd-dir`) are not exercised, their hook gets
+  names and not the target address; no host effect (`fd_system`), nothing the emitter does not translate (the FPU and the
   64-bit multiply and divide, which the lifter writes in wide types); IR operations the m68k
   lifter never writes are not exercised (`mulhi`, `umin`/`umax`/`smin`/`smax`, `ctz`, `popcnt`,
   `bswap`, `parity`, `neg`, `switch`, `unreachable`); the states are random, so a rarely taken path (an exact
@@ -232,10 +243,10 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   (exact in the lifter) and every FPU arithmetic instruction (an `unknown` in the lifter) reach
   `fd_unknown`. The Kickstart 3.1 ROM has 41 FPU instructions in 12 functions. The reasons the arithmetic is not lifted are in M68K.md
   (*Limits and next steps*).
-- The per-function differential test (*Checks*) leaves out the functions with calls, the
-  host's unknown effects and the operations the emitter does not translate, and follows no jump
-  from one function into another: a callee's behaviour (the return address pushed with
-  `fd_store`, the check after the call) is compared only through whole programs.
+- The per-function differential test (*Checks*) leaves out the host's unknown effects and the
+  operations the emitter does not translate, stops at the first call or jump out of the function,
+  and does not exercise `fd_lib_call`: the code after a call (the check of `s->ra`, the `longjmp`
+  resume points) and what a callee does are compared only through whole programs.
 - A host for the ROM: the memory map, the custom chips, the CIAs, interrupts and DMA. The plan
   treats it as a separate project.
 - Self-modifying code and `SetFunction` patches: a patched vector goes through `fd_dispatch` only
