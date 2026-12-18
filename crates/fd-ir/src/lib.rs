@@ -9,6 +9,7 @@ mod interp;
 mod isa;
 pub mod lift;
 mod ops;
+pub mod softx80;
 mod text;
 mod types;
 mod uses;
@@ -28,8 +29,8 @@ pub use interp::{
 pub use isa::{AbiDesc, Endian, IntrinsicDesc, IsaDesc, RegClass, RegDesc, RegId, RegSet, test_isa};
 pub use lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
 pub use ops::{
-    FToIMode, FloatCC, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind, UndefReason,
-    UnknownReason,
+    FToIMode, FloatCC, FxFn, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind,
+    UndefReason, UnknownReason,
 };
 pub use text::{ParseError, parse, parse_into, print, print_canonical};
 pub use types::{Lane, Sub, Ty};

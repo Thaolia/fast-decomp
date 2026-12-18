@@ -468,8 +468,8 @@ fn eval_scalar(
     Ok(eval_wide(op, sub, ty, aux, a, b, c)?.zext(ty))
 }
 
-/// Scalar evaluation when the result or an operand is wider than 64 bits. Float ops never get
-/// here (their operands and results are at most 64 bits).
+/// Scalar evaluation when the result or an operand is wider than 64 bits. The binary32/binary64
+/// float ops never get here (their operands and results are at most 64 bits); `FExt` does.
 fn eval_wide(op: Op, sub: Sub, ty: Ty, aux: u32, a: &Value, b: &Value, c: &Value) -> Result<Value, TrapKind> {
     let bit = Value::from_bool;
     Ok(match op {
@@ -592,6 +592,7 @@ fn eval_wide(op: Op, sub: Sub, ty: Ty, aux: u32, a: &Value, b: &Value, c: &Value
             clamped.trunc(ty)
         }
         Op::Extract => a.extract(aux, ty),
+        Op::FExt => crate::softx80::eval(sub, ty, a, b, c),
         Op::Insert => a.insert(aux, b),
         Op::Concat => Value::concat(a, b),
         Op::Select => *if a.bit(0) { b } else { c },

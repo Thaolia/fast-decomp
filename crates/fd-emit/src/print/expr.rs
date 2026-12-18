@@ -13,7 +13,7 @@
 //! - `F`: a `float` or `double`; `P`: a pointer; `Lit`: an integer literal, printed as asked.
 
 use fd_core::Va;
-use fd_ir::{FloatCC, IntCC, MinMaxKind, Op, RoundMode, Ty, UndefReason};
+use fd_ir::{FloatCC, FxFn, IntCC, MinMaxKind, Op, RoundMode, Ty, UndefReason};
 
 use super::text::{self, container, float_type, is_standard, signed_type, unsigned_type};
 use super::{Printer, write_reg_comment};
@@ -1520,9 +1520,28 @@ impl Printer<'_> {
                 self.expr(a, Want::F, Ctx::NONE);
                 self.out.push(')');
             }
+            Op::FExt => self.fx_call(kind, args),
             // An op the printer has no form for: named after the IR, so that nothing is hidden.
             _ => self.wide_op(id),
         }
+    }
+
+    /// The 68881 extended-precision op: `fx_<function>(a, b, fpcr)`, without `b` for a function
+    /// that reads `a` only. The call returns the exception byte above the value, as the op does.
+    fn fx_call(&mut self, kind: u8, args: [ExprId; 3]) {
+        let function = FxFn::from_raw(kind).unwrap_or(FxFn::Round);
+        self.out.push_str("fx_");
+        self.out.push_str(function.name());
+        self.out.push('(');
+        let [a, b, fpcr] = args;
+        let shown = if function.is_unary() { &[a, fpcr][..] } else { &[a, b, fpcr][..] };
+        for (index, &operand) in shown.iter().enumerate() {
+            if index != 0 {
+                self.out.push_str(", ");
+            }
+            self.expr(operand, Want::Z, Ctx::NONE);
+        }
+        self.out.push(')');
     }
 
     fn fcmp(&mut self, cc: FloatCC, a: ExprId, b: ExprId, ctx: Ctx) {

@@ -2181,3 +2181,32 @@ b3(v8:64):
     let text = support::emit_with(ir, &plain, &fd_emit::NoNames, EmitOptions::default());
     assert!(text.contains("struct Circle *v1;") || text.contains("struct Rect *v1;"), "{text}");
 }
+
+/// The 68881 extended-precision op prints as a call named after its function, without the
+/// operand a one-operand function ignores.
+#[test]
+fn extended_precision_op_prints_as_a_call() {
+    check(
+        r#"func @0x1300 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:80 = zext v0
+  v2:80 = const 0x3fff8000000000000000
+  v3:32 = const 0x40
+  v4:88 = fx.add v1, v2, v3
+  v5:80 = extract v4, 0
+  v6:88 = fx.sqrt v5, v2, v3
+  v7:80 = extract v6, 0
+  v8:40 = fx.toi32 v7, v2, v3
+  v9:32 = extract v8, 0
+  v10:64 = zext v9
+  return [r0=v10]
+}"#,
+        r#"// 0x1300 sub_1300
+uint64_t sub_1300(uint64_t r1)
+{
+    return /*r0*/ (uint32_t)fx_toi32(fx_sqrt(fx_add((uint128_t)r1, u128(0x3fff, 0x8000000000000000), 64) & u128(0xffff, 0xffffffffffffffff), 64) & u128(0xffff, 0xffffffffffffffff), 64);
+}
+"#,
+    );
+}

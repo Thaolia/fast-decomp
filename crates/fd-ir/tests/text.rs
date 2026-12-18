@@ -128,6 +128,13 @@ b0:
   v115:256 = const 0x123456789abcdef00112233445566778899aabbccddeeff
   v116:256 = const 7
   v117:256 = add.x128 v115, v116
+  v300:80 = const 0x3fff8000000000000000
+  v301:88 = fx.add v300, v300, v46
+  v302:80 = extract v301, 0
+  v303:12 = fx.cmp v302, v300, v46
+  v304:40 = fx.toi32 v302, v300, v46
+  v305:72 = fx.tof64 v302, v300, v46
+  v306:88 = fx.sglmul v302, v300, v46
   v118:64 = load v0 ; @0x401010
   v119:128 = load v118
   store v0, v119 ; @0x401018

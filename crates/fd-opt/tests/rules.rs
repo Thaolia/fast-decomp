@@ -99,6 +99,27 @@ fn folds_operations_on_constants() {
 }
 
 #[test]
+fn folds_the_extended_precision_op_and_keeps_it_otherwise() {
+    // 1.0 + 2.0 = 3.0 with no exception: 88 bits, the exception byte above the value.
+    rule(
+        "v9:64 = const 0x2000; v0:80 = const 0x3fff8000000000000000; v1:80 = const 0x40008000000000000000; v2:32 = const 0; v3:88 = fx.add v0, v1, v2; store v9, v3; return []",
+        "v9:64 = const 0x2000; v3:88 = const 0x4000c000000000000000; store v9, v3; return []",
+    );
+    // 1 / 3 rounded to single toward zero: INEX2 (0x02) in the byte.
+    rule(
+        "v9:64 = const 0x2000; v0:80 = const 0x3fff8000000000000000; v1:80 = const 0x4000c000000000000000; v2:32 = const 0x50; v3:88 = fx.div v0, v1, v2; store v9, v3; return []",
+        "v9:64 = const 0x2000; v3:88 = const 0x023ffdaaaaaa0000000000; store v9, v3; return []",
+    );
+    // Unknown operands: nothing changes, and the operands are not put in another order.
+    kept(
+        "v9:64 = const 0x2000; v0:80 = load v9; v8:64 = const 0x2010; v1:80 = load v8; v2:32 = const 0; v3:88 = fx.add v1, v0, v2; store v9, v3; return []",
+    );
+    kept(
+        "v9:64 = const 0x2000; v0:80 = load v9; v2:32 = const 0; v3:88 = fx.sqrt v0, v0, v2; v4:8 = extract v3, 80; store v9, v4; return []",
+    );
+}
+
+#[test]
 fn does_not_fold_a_trapping_division_or_an_undef() {
     kept("v0:64 = const 1; v1:64 = const 0; v2:64 = udiv v0, v1; return [r0=v2]");
     // `sdiv MIN, -1` traps as well.

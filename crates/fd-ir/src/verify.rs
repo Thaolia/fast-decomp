@@ -11,7 +11,7 @@ use fd_core::IdxVec;
 
 use crate::cfg::{Cfg, DomTree};
 use crate::ops::{
-    FToIMode, FloatCC, IntCC, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind, UndefReason,
+    FToIMode, FloatCC, FxFn, IntCC, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind, UndefReason,
 };
 use crate::{Block, Form, Function, Inst, Ty};
 
@@ -151,6 +151,7 @@ pub fn check_inst(func: &Function, inst: Inst) -> Result<(), Rule> {
         SubKind::FToI => FToIMode::from_raw(kind).is_some(),
         SubKind::Trap => TrapKind::from_raw(kind).is_some(),
         SubKind::Undef => UndefReason::from_raw(kind).is_some(),
+        SubKind::Fx => FxFn::from_raw(kind).is_some(),
     };
     check(kind_ok, Rule::BadSubKind)?;
     // One encoding per instruction: an aux word the op does not use is zero.
@@ -304,6 +305,12 @@ pub fn check_inst(func: &Function, inst: Inst) -> Result<(), Rule> {
             check(parent.op == Op::Intrinsic, Rule::BadProjection)?;
             let desc = isa.intrinsics.get(parent.aux() as usize).ok_or(Rule::BadIntrinsic)?;
             check(desc.results.get(data.aux() as usize) == Some(&ty), Rule::BadIntrinsic)?;
+        }
+        Op::FExt => {
+            // `from_raw` cannot fail: the sub-kind was checked above.
+            let function = data.fx_fn();
+            check(w == 8 + function.value_bits(), Rule::BadResultType)?;
+            operands(ta == Ty::I80 && tb == Ty::I80 && tc == Ty::I32)?;
         }
         Op::TrapIf | Op::Branch => operands(ta == Ty::I1)?,
         Op::Switch => operands(ta.bits() <= 64)?,

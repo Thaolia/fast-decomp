@@ -10,3 +10,6 @@ workspace = true
 
 [dependencies]
 fd-core.workspace = true
+
+[dev-dependencies]
+fd-testkit.workspace = true

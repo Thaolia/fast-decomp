@@ -17,6 +17,7 @@ impl Ty {
     pub const I16: Ty = Ty(16);
     pub const I32: Ty = Ty(32);
     pub const I64: Ty = Ty(64);
+    pub const I80: Ty = Ty(80);
     pub const I128: Ty = Ty(128);
     pub const I256: Ty = Ty(256);
     pub const I512: Ty = Ty(512);

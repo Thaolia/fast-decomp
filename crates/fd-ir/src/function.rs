@@ -7,7 +7,7 @@
 use fd_core::{IdxVec, ListRef, Va, define_id};
 
 use crate::ops::{
-    FToIMode, FloatCC, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, TrapKind, UndefReason,
+    FToIMode, FloatCC, FxFn, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, TrapKind, UndefReason,
 };
 use crate::{IsaDesc, Lane, RegId, RegSet, Sub, Ty, UnknownReason, Value};
 
@@ -136,6 +136,10 @@ impl InstData {
 
     pub fn ftoi_mode(&self) -> FToIMode {
         FToIMode::from_raw(self.sub.kind()).unwrap_or(FToIMode::new(RoundMode::NearestEven, false))
+    }
+
+    pub fn fx_fn(&self) -> FxFn {
+        FxFn::from_raw(self.sub.kind()).unwrap_or(FxFn::Round)
     }
 
     pub fn trap_kind(&self) -> TrapKind {

@@ -7,7 +7,7 @@
 
 use fd_core::Va;
 
-use crate::ops::{FToIMode, FloatCC, IntCC, MinMaxKind, Op, RoundMode, TrapKind, UndefReason};
+use crate::ops::{FToIMode, FloatCC, FxFn, IntCC, MinMaxKind, Op, RoundMode, TrapKind, UndefReason};
 #[cfg(debug_assertions)]
 use crate::verify::check_inst;
 use crate::{Block, Function, Inst, InstData, Lane, RegId, SYNTHETIC, SiteData, Sub, Ty, Value};
@@ -290,6 +290,14 @@ impl<'f> Builder<'f> {
     /// Float to unsigned integer of type `ty`.
     pub fn ftoui(&mut self, mode: FToIMode, ty: Ty, a: Inst) -> Inst {
         self.emit(InstData::unary(Op::FToUI, Sub::kind_only(mode.raw()), ty, a, 0))
+    }
+
+    /// The extended-precision float op `fx.<function>` of the 68881/68882. `a` and `b` are 80-bit
+    /// extended values (`b` is ignored by the unary functions), `fpcr` the 32-bit control register.
+    /// The result is `8 + function.value_bits()` wide: the exception byte above the value.
+    pub fn fx(&mut self, function: FxFn, a: Inst, b: Inst, fpcr: Inst) -> Inst {
+        let ty = Ty::bits_of(8 + function.value_bits());
+        self.emit(InstData::ternary(Op::FExt, Sub::kind_only(function as u8), ty, a, b, fpcr))
     }
 
     // ---- lane-wise ----

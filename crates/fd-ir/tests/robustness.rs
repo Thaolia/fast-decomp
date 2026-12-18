@@ -305,6 +305,38 @@ fn random_program(rng: &mut Rng) -> Function {
         }
         values.push(b.undef(ty, UndefReason::Value));
     }
+    // The extended-precision op takes 80-bit operands and a 32-bit control word, widths the loop
+    // above does not make: leaves of every encoding (normal, denormal, unnormal, infinity, NaNs,
+    // zeros) and one instruction of every function.
+    let ext = Ty::new(80).unwrap();
+    let mut extended = vec![];
+    for bits in [
+        0x3FFFu128 << 64 | 1 << 63,
+        0x8000 << 64 | 1 << 63,
+        0x3FFE << 64 | 0xAAAA_AAAA_AAAA_AAAB,
+        0x4005 << 64 | 0xFF00_0000_0000_0000,
+        1,
+        1 << 63,
+        0x4000 << 64 | 3,
+        0x7FFF << 64,
+        0xFFFF << 64,
+        0x7FFF << 64 | 0xC000_0000_0000_0001,
+        0x7FFF << 64 | 0x8000_0000_0000_0001,
+        0x7FFE << 64 | u64::MAX as u128,
+        0,
+    ] {
+        extended.push(b.const_value(&Value::from_u128(ext, bits)));
+    }
+    for _ in 0..6 {
+        let bits = (rng.below(usize::MAX) as u128) << 64 | rng.below(usize::MAX) as u128;
+        extended.push(b.const_value(&Value::from_u128(ext, bits)));
+    }
+    let controls: Vec<Inst> =
+        (0..6).map(|_| b.const_value(&Value::new(Ty::I32, rng.below(usize::MAX) as u64))).collect();
+    for &function in FxFn::ALL {
+        let (x, y) = (extended[rng.below(extended.len())], extended[rng.below(extended.len())]);
+        values.push(b.fx(function, x, y, controls[rng.below(controls.len())]));
+    }
     let mut accepted = 0;
     for _ in 0..40_000 {
         if accepted == 400 {

@@ -133,6 +133,7 @@ name = "fd-ir"
 version = "0.1.0"
 dependencies = [
  "fd-core",
+ "fd-testkit",
 ]
 
 [[package]]

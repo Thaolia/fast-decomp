@@ -274,48 +274,97 @@ quiet one, then the first operand). Tests check this against the host CPU.
 The 68881/68882 (and the 68040's FPU) compute in an 80-bit extended format whose results depend on the
 rounding mode and the rounding precision that `FPCR` holds at run time, and report exceptions. The float ops
 above (binary32/binary64, premise P2: one fixed environment) cannot say that, so one more op does, and the
-existing ones are unchanged (the x86 exports stay byte for byte).
+existing ones are unchanged (the x86 exports stay byte for byte; `fx` is the last op, so no other op's number
+moved).
 
 `fx.<fn> a, b, c` (pure, no lanes). The operands are `a`, `b` of 80 bits (`b` is ignored by a unary
 function: pass any value of that type) and `c` of 32 bits, the value of `FPCR`: only bits 7-6 (rounding
-precision: 0 extended, 1 single, 2 double) and 5-4 (rounding mode: 0 nearest even, 1 toward zero, 2 down,
-3 up) are read. The result is `8 + w` bits: the **exception byte** on top (bit 7 BSUN, 6 SNAN, 5 OPERR,
-4 OVFL, 3 UNFL, 2 DZ, 1 INEX2, 0 INEX1: the layout of the `FPSR` exception status byte shifted down), below
-it the value, `w` bits (80 unless the function says so). An op that reads only the value takes
-`extract.w(result, 0)`; the exception byte is `extract.8(result, w)`. Being pure it is folded and numbered
-like any pure op, and the evaluator (`fd-ir/src/softx80.rs`) is the definition.
+precision: 0 extended, 1 single, 2 double; 3, reserved, is read as extended) and 5-4 (rounding mode: 0 nearest
+even, 1 toward zero, 2 down, 3 up) are read. The result is `8 + w` bits: the **exception byte** on top (bit 7
+BSUN, 6 SNAN, 5 OPERR, 4 OVFL, 3 UNFL, 2 DZ, 1 INEX2, 0 INEX1: the layout of the `FPSR` exception status byte
+shifted down; BSUN and INEX1 are never set, they belong to branches and packed decimal), below it the value,
+`w` bits (80 unless the function says so). The byte holds the exceptions of this one operation, not accrued
+ones. An op that reads only the value takes `extract.w(result, 0)`; the exception byte is
+`extract.8(result, w)`. Being pure it is folded and numbered like any pure op, and the evaluator
+(`fd-ir/src/softx80.rs`, whose module documentation is the full statement of the rules below) is the
+definition. Rust API: `fd_ir::softx80::compute(FxFn, a, b, fpcr)` and `Builder::fx(FxFn, a, b, fpcr)`.
 
-The 80-bit value has the 68881 layout: sign in bit 79, 15-bit biased exponent in bits 78-64, the 64-bit
-significand below it with its integer bit explicit (bit 63). Infinity is exponent `$7FFF` and a zero
-fraction (the integer bit is ignored on input and clear in a result); a NaN is exponent `$7FFF` and a
+**Format.** The 80-bit value has the 68881 layout: sign in bit 79, 15-bit biased exponent `e` in bits 78-64,
+the 64-bit mantissa below it with its integer bit explicit (bit 63). A finite value is
+`mantissa · 2^(e − 16383 − 63)` with **no special case for `e = 0`** (manual table 3-3: a denormalized number is
+`2^-16383 · 0.f`, and an exponent-0 number with the integer bit set is *normalized*). The smallest normalized
+number is therefore `2^-16383` and the smallest denormalized one `2^-16446`: one binade below the x87's
+`2^-16382`/`2^-16445`, which is why the x87 cross-check leaves denormals out. Infinity is exponent `$7FFF` and a
+zero fraction (the integer bit is ignored on input and clear in a result); a NaN is exponent `$7FFF` and a
 non-zero fraction, quiet when bit 62 is set. An operand that is denormalized or unnormalized is normalized
-before use; results are canonical. A NaN result is the one the manuals give (the first NaN operand, quieted;
-for an invalid operation without a NaN operand the default NaN, all ones in the fraction).
+before use; results are canonical.
+
+**Rounding, overflow and underflow** (manual 4.5.5.2, 6.1.4, 6.1.5, 6.1.7). An arithmetic result is computed
+exactly, checked for underflow, rounded and checked for overflow, in that order:
+
+- *Tiny*: the result before rounding is below the smallest normalized number of the selected precision
+  (`2^-16383`, `2^-126`, `2^-1022`). UNFL is set whether or not the result is exact (the `EXC` byte follows the
+  trap-enabled IEEE definition of 6.1.5; only the accrued byte needs a loss of accuracy), and the result is
+  denormalized: rounded by the mode to a multiple of `2^-16446`, `2^-149`, `2^-1074`. A single or double
+  denormal stays a normalized extended number in the register.
+- Otherwise the mantissa is rounded to 64, 24 or 53 bits (ties to even for nearest) and INEX2 is set when the
+  rounding discarded a non-zero part. INEX2 describes the mantissa rounding only (figure 6-3 sets it before the
+  overflow test; the note under 6.1.7 says OVFL can come without it): an exactly representable result whose
+  exponent is too large gives OVFL alone.
+- *Overflow*: the rounded exponent exceeds the largest of the precision (`2^16383`, `2^127`, `2^1023`). OVFL is
+  set and the result is infinity (nearest; the directed mode that points away from zero) or the largest finite
+  number of the precision (toward zero; the directed mode that points the other way): `(2 − 2^-23)·2^127` for
+  single.
+- `sglmul`, `sgldiv` ignore the precision field: each operand's mantissa is **truncated** to 24 bits, the exact
+  result is rounded to a 24-bit mantissa, and underflow and overflow use the *extended* thresholds and results
+  (4.5.5.2).
+
+**NaNs and invalid operations.** A NaN operand wins over everything, including `0 · inf`. With two NaN
+operands the destination register's is returned: `a` for add, sub, mul, div, sglmul and sgldiv (`a` is `FPn`,
+`b` the source: `fsub src, FPn` is `fx.sub FPn, src`, `fdiv src, FPn` is `fx.div FPn, src`), `b` for `cmp`. A
+signalling NaN adds SNAN and is quieted by setting bit 62; every other bit, the sign included, is kept (so
+`neg` and `abs` do not change a NaN's sign). An invalid operation without NaN operand (inf − inf, `0 · inf`,
+`0 / 0`, inf / inf, sqrt of a negative number) sets OPERR and returns the default NaN: positive, all ones in
+the mantissa. `x / 0` with `x` finite and non-zero is a signed infinity and DZ. A sum of opposite signs that is
+exactly zero is `+0`, `−0` in round-down mode; `b` of a unary function never takes part in NaN selection or
+flags.
 
 | `fn` | `w` | Semantics (`c` selects the rounding of the result) |
 | --- | --- | --- |
-| `round` | 80 | `a` rounded to the precision and mode of `c` (`fmove` between registers, and after a conversion) |
+| `round` | 80 | `a` rounded to the precision and mode of `c`, with the range control above (`fmove` between registers, and after a conversion) |
 | `add` `sub` `mul` `div` | 80 | `a + b`, `a - b`, `a * b`, `a / b`: one rounding |
-| `sglmul` `sgldiv` | 80 | `fsglmul`, `fsgldiv`: the operands rounded to single precision, the result computed as the 68881 does |
-| `sqrt` | 80 | square root of `a` |
-| `neg` `abs` | 80 | `-a`, `\|a\|`, rounded like any result (the 68881 rounds them) |
-| `int` `intrz` | 80 | `a` rounded to an integer by the mode of `c`, or toward zero |
-| `cmp` | 4 | the condition codes `N Z I NaN` (bits 3-0) of `fcmp a, b` (the comparison of `b - a` without the arithmetic: no exception but SNAN, OPERR and BSUN rules of the manual); `ftst` is `cmp` of `a` with zero |
-| `fromi` | 80 | the signed integer in the low bits of `a` sign-extended to 80 bits, exactly (no rounding: 32 bits fit) |
-| `toi8` `toi16` `toi32` | 8, 16, 32 | `a` rounded to an integer by the mode of `c`; out of range: the largest magnitude of its sign and OPERR; a NaN: the largest positive and OPERR; INEX2 when rounding changed it |
-| `fromf32` `fromf64` | 80 | the binary32 / binary64 in the low bits of `a`, exactly (a denormal is normalized, SNAN raised for a signalling NaN) |
-| `tof32` `tof64` | 32, 64 | `a` rounded to binary32 / binary64 by the mode of `c`, with OVFL, UNFL, INEX2 as the manual says |
+| `sglmul` `sgldiv` | 80 | `fsglmul`, `fsgldiv` as above |
+| `sqrt` | 80 | square root of `a`; `sqrt(−0) = −0` |
+| `neg` `abs` | 80 | `-a`, `\|a\|`, **not rounded** (the manual clears INEX2 and OVFL for `FNEG`/`FABS`); UNFL only for a denormalized `a`. A lifter that wants the precision applied follows with `round` |
+| `int` `intrz` | 80 | `a` rounded to an integer by the mode of `c`, or toward zero; zero results keep the sign; INEX2 when the value changed, never UNFL/OVFL; the precision field does not apply |
+| `cmp` | 4 | the condition codes `N Z I NaN` (bits 3-0) of `fcmp a, b` (the condition codes of `b − a`: `a` is the source, `b` the destination register) without the arithmetic: N is the sign of the difference, Z when it is zero (for two zeros N is the sign of `b`, as in the manual's table); **I is always clear**; with a NaN operand NaN is set and N is the sign of the NaN returned. Exception byte: SNAN only |
+| `fromi` | 80 | the low 64 bits of `a` as a signed integer, exactly (a lifter sign-extends a byte, word or long to 64 bits first) |
+| `toi8` `toi16` `toi32` | 8, 16, 32 | `a` rounded to an integer by the mode of `c`; out of range: the largest magnitude of its sign (`0x7f`/`0x80`, ...) and OPERR; INEX2 when the rounding changed it (also together with OPERR); an infinity: the same clamp and OPERR; **a quiet NaN: the top 8/16/32 bits of its mantissa and OPERR; a signalling NaN: the same bits of the quieted NaN and SNAN only** (manual 6.1.2, 6.1.3 and table 6-2; the first design text said "largest positive"); a tiny value gives 0 or 1 without UNFL |
+| `fromf32` `fromf64` | 80 | the binary32 / binary64 in the low bits of `a`, exactly (a denormal is normalized, SNAN for a signalling NaN, which is quieted; the integer bit of a NaN is 1) |
+| `tof32` `tof64` | 32, 64 | `a` rounded to binary32 / binary64 by the mode of `c` (the precision field does not apply to a store), with OVFL, UNFL, INEX2 as above for the destination's range; a NaN's fraction is truncated (quiet bit set), SNAN for a signalling one |
 
-Not in the op, because the value is a bit pattern or a table: the condition codes `N Z I NaN` of a result
-(built with integer ops from the 80-bit value), `fmovecr` (a ROM of constants), the transcendental
-functions (`fsin`, `fetox`, ...: their results differ between the 68881, the 68882 and the 68040/060, and
-cannot be exact), the packed decimal format, `frem`/`fmod`/`fscale`/`fgetexp`/`fgetman` (later functions of
-the same op). A lifter that meets one keeps it `Unknown`.
+`ftst x` is `fx.cmp(0, x)` plus **I from the bit pattern of `x`**: `fcmp` clears I, `ftst` sets it for an
+infinity (the manual's two tables differ there), so `cmp` alone is not `ftst`. In general the condition codes
+`N Z I NaN` of a *result* are built with integer ops from its 80-bit value. `fromi` of a byte/word/long and
+`round` compose: `fmove.l <ea>, FPn` under single precision is `round(fromi(x))` and takes its exception byte
+from the `round`.
+
+Not in the op, because the value is a bit pattern or a table: `fmovecr` (a ROM of constants), the
+transcendental functions (`fsin`, `fetox`, ...: their results differ between the 68881, the 68882 and the
+68040/060, and cannot be exact), the packed decimal format, `frem`/`fmod`/`fscale`/`fgetexp`/`fgetman` (later
+functions of the same op). A lifter that meets one keeps it `Unknown`.
 
 **Verification.** The two sides of V1 for these ops are the evaluator and an independent implementation
 (the `m68k` crate's 68881 softfloat, run through whole instructions in `fd-m68k/tests/v1_020.rs`); the C
 runtime of `fd-recomp` carries a second implementation of the evaluator and is compared with it by
-`tests/recomp_diff.rs`.
+`tests/recomp_diff.rs` (not translated yet: `fd-recomp` reports `fx` as unsupported). In `fd-ir` the evaluator
+is tested by hand-computed vectors (`tests/softx80.rs`) and, on an x86-64 host with `cc`, against the x87
+(`tests/softx80_x87.rs`: 330,000 random normal-range cases over the four modes and three precisions; no NaN,
+denormal, unnormal, overflow, underflow or `cmp` comparison, where the two differ or the x87 has no
+equivalent). Points the manual leaves open and the evaluator decides (the independent emulator may disagree:
+settle them there): the e = 0 scale; UNFL on an exact tiny result; INEX2 absent on an exact overflow;
+`neg`/`abs` not rounding; SNAN without OPERR for an integer conversion; the sign and N bit of a NaN in `cmp`;
+the 24-bit truncation of `sglmul`/`sgldiv` operands.
 
 ### Lane-wise ops
 
@@ -448,7 +497,7 @@ function := "func" "@" number "isa=" name "form=" ("reg" | "ssa") [ "entry=" blo
             { block [ "(" value ":" type { "," value ":" type } ")" ] ":" NL { inst NL } }
             "}"
 inst     := [ value [ ":" type ] "=" ] mnemonic operands [ ";" "@" number ]
-mnemonic := opname [ "." kind ] [ ".x" lanebits ]          e.g. add   ult.x8   fcmp.olt.x32   ftosi.rtz.sat
+mnemonic := opname [ "." kind ] [ ".x" lanebits ]          e.g. add   ult.x8   fcmp.olt.x32   ftosi.rtz.sat   fx.add
 value    := "v" digits      block := "b" digits      set := "s" digits      type := 1 … 512
 number   := decimal (up to 64 bits) | "0x" hex (up to 512 bits)
 regset   := "{" [ reg { "," reg } ] "}"
@@ -458,7 +507,7 @@ reads    := "[" [ reg [ "=" value ] { "," reg [ "=" value ] } ] "]"
 
 Operands by instruction (examples are in section 3):
 
-- pure ops: values separated by commas; `extract v, lo`; `insert v, v, lo`; `shuffle.xN v, v, [i, …, z]`;
+- pure ops: values separated by commas (`fx.<fn> v, v, v`: always three); `extract v, lo`; `insert v, v, lo`; `shuffle.xN v, v, [i, …, z]`;
   `const number`; `undef.<reason>` has none, except `undef.clobber reg`;
 - `getreg reg`, `entryreg reg`, `setreg reg, value`, `calldef value, reg`, `effectdef value, reg`,
   `result value, index`, `load value`, `store address, value`, `trapif.<kind> value`, `trap.<kind>`;
@@ -502,8 +551,8 @@ The parser checks syntax and names only; types and forms are the verifier's busi
 | `MisplacedParam` | the `Param` instructions of a block are exactly its first `num_params` instructions |
 | `NopInBlock`, `BadOperand` | no tombstone in a block; operands are instructions that are in a block |
 | `VoidOperand` | operands have a value (a projection's operand is its void parent) |
-| `BadResultType`, `OperandType`, `BadOperandCount` | the typing rules of section 3 and 4 |
-| `BadLane`, `BadSubKind`, `BadAux` | lane only on L ops, dividing `T` into ≥ 2 lanes; a valid kind (0 when the op has none); offsets in range, and an aux word of 0 when the op has none (one encoding per instruction) |
+| `BadResultType`, `OperandType`, `BadOperandCount` | the typing rules of section 3 and 4 (`fx`: operands 80, 80 and 32 bits, whatever the function; result `8 + w` bits, `w` by function: 80, except `cmp` 4, `toi8/16/32` 8/16/32, `tof32` 32, `tof64` 64) |
+| `BadLane`, `BadSubKind`, `BadAux` | lane only on L ops, dividing `T` into ≥ 2 lanes; a valid kind (0 when the op has none; for `fx` one of its 21 functions); offsets in range, and an aux word of 0 when the op has none (one encoding per instruction) |
 | `BadRegister`, `BadSite`, `BadIntrinsic`, `BadConstant`, `BadShuffleTable` | registers exist with the right width (`undef.clobber r` has `r`'s); site, intrinsic, constant and table exist and are in range; a site's `writes` and `clobbers` are disjoint, and empty on terminators |
 | `WrongForm` | `GetReg`/`SetReg` only in register form; `Param`, `EntryReg`, `CallDef`, `EffectDef` only in SSA form |
 | `UseBeforeDef`, `DefDoesNotDominate` | a used value is defined earlier in the same block, or in a block that strictly dominates the use. A block argument is used at the end of the edge's source block. Uses inside unreachable blocks are only checked within their block |
@@ -602,7 +651,7 @@ registers and the stores of one lifted instruction with a native execution.
   execution all of them for one register are the same value, so two may be merged (CSE does); nothing else
   may be concluded from it either.
 - Float operands are not interchangeable: the reference result of a NaN operation depends on operand order,
-  so commuting `fadd`/`fmul` changes traces on NaN inputs with different payloads.
+  so commuting `fadd`/`fmul` changes traces on NaN inputs with different payloads. The same holds for the operands of `fx` (the destination's NaN wins).
 - Trapping: `udiv sdiv urem srem` and `TrapIf` trap where they stand. Do not move them across stores, calls
   or other traps, and do not delete them unless the trap is proven impossible.
 - Calls, unknown effects, impure intrinsics, loads and stores keep their relative order. A `Load` may only
@@ -635,6 +684,8 @@ cfg.compute(&func);            // cfg.preds(b), cfg.pred_edges(b), cfg.rpo(), cf
 dom.compute(&func, &cfg);      // dom.idom(b), dom.children(b), dom.dominates(a, b, &cfg)   (Lengauer-Tarjan)
 uses.compute(&func);           // uses.count(v), uses.users(v), uses.replace_all_uses(&mut func, old, new), …
 ```
+
+`b.fx(function, a, b, fpcr)` builds the extended-precision op (result `8 + w` bits).
 
 Lane-wise helpers: `vunary`, `vbinary`, `vbinary_kind` (comparisons, `fmin`/`fmax`), `vcast`, `vselect`,
 `shuffle`.

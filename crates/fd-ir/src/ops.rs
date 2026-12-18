@@ -31,6 +31,7 @@ pub enum SubKind {
     FToI,
     Trap,
     Undef,
+    Fx,
 }
 
 const P: u8 = 1; // pure: the result depends on the operands only, no state is read or changed
@@ -168,6 +169,9 @@ ops! {
     IndirectJump "ijump" Variadic, None, T | S | V;
     Trap "trap" Nullary, Trap, T | V;
     Unreachable "unreachable" Nullary, None, T | V;
+
+    // Appended last so that no other op's discriminant moves.
+    FExt "fx" Fixed(3), Fx, P;
 }
 
 /// [`Op::inline_args`] of an op stored in the operand pool.
@@ -434,6 +438,52 @@ impl FToIMode {
 }
 
 kind_enum! {
+    /// Which function of the extended-precision float op [`Op::FExt`] (`fx`) computes. The
+    /// semantics are in `docs/internals/IR.md` and [`softx80`](crate::softx80).
+    FxFn {
+        /// The operand rounded to the precision and mode of the control word.
+        Round = "round",
+        Add = "add", Sub = "sub", Mul = "mul", Div = "div",
+        /// `fsglmul` and `fsgldiv`: single-precision mantissa, extended exponent range.
+        SglMul = "sglmul", SglDiv = "sgldiv",
+        Sqrt = "sqrt",
+        Neg = "neg", Abs = "abs",
+        /// Integer part by the rounding mode of the control word, and toward zero.
+        Int = "int", IntRz = "intrz",
+        /// The condition codes of a comparison (4 bits).
+        Cmp = "cmp",
+        /// A signed integer to extended precision.
+        FromI = "fromi",
+        /// Extended precision to a signed 8, 16 or 32-bit integer.
+        ToI8 = "toi8", ToI16 = "toi16", ToI32 = "toi32",
+        FromF32 = "fromf32", FromF64 = "fromf64",
+        ToF32 = "tof32", ToF64 = "tof64",
+    }
+}
+
+impl FxFn {
+    /// Width in bits of the value part of the result (the exception byte is above it).
+    pub const fn value_bits(self) -> u32 {
+        match self {
+            FxFn::Cmp => 4,
+            FxFn::ToI8 => 8,
+            FxFn::ToI16 => 16,
+            FxFn::ToI32 | FxFn::ToF32 => 32,
+            FxFn::ToF64 => 64,
+            _ => 80,
+        }
+    }
+
+    /// The functions that read only the operand `a` (`b` is ignored).
+    pub const fn is_unary(self) -> bool {
+        !matches!(
+            self,
+            FxFn::Add | FxFn::Sub | FxFn::Mul | FxFn::Div | FxFn::SglMul | FxFn::SglDiv | FxFn::Cmp
+        )
+    }
+}
+
+kind_enum! {
     /// Why execution traps.
     TrapKind {
         /// Integer division by zero or quotient overflow (x86 `#DE`).
@@ -542,5 +592,10 @@ mod tests {
         }
         assert_eq!(FToIMode::from_raw(10), None);
         assert_eq!(FToIMode::new(RoundMode::TowardZero, true).name(), "rtz.sat");
+        for &f in FxFn::ALL {
+            assert_eq!(FxFn::from_name(f.name()), Some(f));
+            assert_eq!(FxFn::from_raw(f as u8), Some(f));
+        }
+        assert!(FxFn::ALL.len() <= 32);
     }
 }

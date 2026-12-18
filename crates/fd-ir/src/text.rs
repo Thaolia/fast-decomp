@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use fd_core::Va;
 
 use crate::ops::{
-    FToIMode, FloatCC, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind, UndefReason,
+    FToIMode, FloatCC, FxFn, IntCC, MemEffect, MinMaxKind, Op, RoundMode, Shape, SubKind, TrapKind,
+    UndefReason,
 };
 use crate::{
     Block, Edge, Form, Function, Inst, InstData, IsaDesc, Lane, RegId, RegSet, SYNTHETIC, SiteData, Sub, Ty,
@@ -162,6 +163,7 @@ impl Printer<'_> {
             SubKind::FToI => Some(FToIMode::from_raw(kind).map_or("?", FToIMode::name)),
             SubKind::Trap => Some(data.trap_kind().name()),
             SubKind::Undef => Some(data.undef_reason().name()),
+            SubKind::Fx => Some(FxFn::from_raw(kind).map_or("?", FxFn::name)),
         };
         match (data.op, kind_name) {
             // Integer comparisons are common enough to go by their predicate alone.
@@ -1162,6 +1164,7 @@ fn parse_mnemonic(mnemonic: &str) -> Result<(Op, Sub), String> {
         SubKind::FToI => FToIMode::from_name(&kind_name).map(FToIMode::raw),
         SubKind::Trap => TrapKind::from_name(&kind_name).map(|k| k as u8),
         SubKind::Undef => UndefReason::from_name(&kind_name).map(|k| k as u8),
+        SubKind::Fx => FxFn::from_name(&kind_name).map(|k| k as u8),
     };
     let Some(kind) = kind else {
         return Err(if op.sub_kind() == SubKind::None {
