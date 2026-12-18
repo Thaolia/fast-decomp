@@ -49,6 +49,24 @@ const D3: RegId = RegId(3);
 /// Lifts the one instruction `bytes` at $10000 (followed by `illegal`), runs it from `regs` over
 /// `mem`, and returns the registers, the memory, and how the run ended.
 fn run_one(bytes: &[u8], regs: &[(RegId, u32)], mem: &[(u32, u32)]) -> (RegState, Memory, EventKind) {
+    let mem: Vec<(u32, Vec<u8>)> = mem.iter().map(|&(at, v)| (at, v.to_be_bytes().to_vec())).collect();
+    run_with(
+        bytes,
+        |state| {
+            for &(reg, value) in regs {
+                state.set_u64(reg, u64::from(value));
+            }
+        },
+        &mem,
+    )
+}
+
+/// As `run_one`, with the registers set by `prepare` (any width) and the memory given as bytes.
+fn run_with(
+    bytes: &[u8],
+    prepare: impl FnOnce(&mut RegState),
+    mem: &[(u32, Vec<u8>)],
+) -> (RegState, Memory, EventKind) {
     let pc = 0x10000u32;
     let insn = fd_m68k::decode(bytes, pc).expect("the instruction decodes");
     assert_eq!(usize::from(insn.len), bytes.len(), "the whole encoding is one instruction");
@@ -70,12 +88,10 @@ fn run_one(bytes: &[u8], regs: &[(RegId, u32)], mem: &[(u32, u32)]) -> (RegState
     assert!(scratch.unlifted().is_empty(), "lifted exactly: {:?}", scratch.unlifted());
 
     let mut state = RegState::zeroed(&ISA);
-    for &(reg, value) in regs {
-        state.set_u64(reg, u64::from(value));
-    }
+    prepare(&mut state);
     let mut memory = Memory::new(1);
-    for &(at, value) in mem {
-        memory.write(u64::from(at), &value.to_be_bytes());
+    for (at, value) in mem {
+        memory.write(u64::from(*at), value);
     }
     let mut interp = Interp::new();
     let mut trace = Trace::new();
@@ -422,4 +438,100 @@ fn movec_to_and_from_the_vector_base_and_the_user_stack_pointer() {
     assert_eq!(reg(&out, D1), 0x00ff_0000);
     let (out, _, _) = run_one(&[0x4e, 0x7b, 0x28, 0x00], &[(D2, 0x7000)], &[]);
     assert_eq!(reg(&out, USP), 0x7000);
+}
+
+// ---- fmovem: the FPU's registers and control registers to and from memory, without conversion ----
+
+const FP0: RegId = RegId(30);
+const FP1: RegId = RegId(31);
+const FP2: RegId = RegId(32);
+const FP3: RegId = RegId(33);
+const FPIAR: RegId = RegId(40);
+
+/// An extended value: the sign and exponent word on top of the 64-bit mantissa.
+fn extended(sign_exponent: u16, mantissa: u64) -> fd_ir::Value {
+    let mut bytes = [0u8; 10];
+    bytes[..8].copy_from_slice(&mantissa.to_le_bytes());
+    bytes[8..].copy_from_slice(&sign_exponent.to_le_bytes());
+    fd_ir::Value::from_le_bytes(fd_ir::Ty::new(80).expect("an 80-bit type"), &bytes)
+}
+
+/// The 12 bytes of an extended value in memory: the sign and exponent word, a zero word, the mantissa.
+fn in_memory(sign_exponent: u16, pad: u16, mantissa: u64) -> Vec<u8> {
+    let mut bytes = sign_exponent.to_be_bytes().to_vec();
+    bytes.extend(pad.to_be_bytes());
+    bytes.extend(mantissa.to_be_bytes());
+    bytes
+}
+
+fn bytes_at(memory: &mut Memory, at: u32, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    memory.read(u64::from(at), &mut bytes);
+    bytes
+}
+
+/// `fmovem.x fp0-fp1,-(sp)`: fp1 is stored first, 12 bytes below the stack pointer, then fp0 12
+/// below that, so that memory holds fp0 then fp1; the pad word is zero.
+#[test]
+fn fmovem_of_registers_to_a_predecrement() {
+    let (out, mut memory, end) = run_with(
+        &[0xf2, 0x27, 0xe0, 0x03],
+        |state| {
+            state.set_u64(SP, 0x2000);
+            state.set(FP0, extended(0x4000, 0xc000_0000_0000_0000));
+            state.set(FP1, extended(0xbfff, 0x8000_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    assert_eq!(reg(&out, SP), 0x2000 - 24);
+    assert_eq!(bytes_at(&mut memory, 0x2000 - 24, 12), in_memory(0x4000, 0, 0xc000_0000_0000_0000));
+    assert_eq!(bytes_at(&mut memory, 0x2000 - 12, 12), in_memory(0xbfff, 0, 0x8000_0000_0000_0000));
+}
+
+/// `fmovem.x (a0)+,fp2-fp3`: the registers come from memory in order, the pad word is ignored and
+/// a0 ends 24 bytes on.
+#[test]
+fn fmovem_of_registers_from_a_postincrement() {
+    let (out, _, end) = run_with(
+        &[0xf2, 0x18, 0xd0, 0x30],
+        |state| state.set_u64(A0, 0x1000),
+        &[
+            (0x1000, in_memory(0x3fff, 0xffff, 0x8000_0000_0000_0000)),
+            (0x100c, in_memory(0xc001, 0x1234, 0xa000_0000_0000_0001)),
+        ],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    assert_eq!(reg(&out, A0), 0x1000 + 24);
+    assert_eq!(out.get(FP2), extended(0x3fff, 0x8000_0000_0000_0000));
+    assert_eq!(out.get(FP3), extended(0xc001, 0xa000_0000_0000_0001));
+}
+
+/// `fmovem.l fpcr/fpsr,(a0)` and `fmovem.l (a0),fpcr/fpsr/fpiar`: the control registers go to
+/// ascending longs in the order fpcr, fpsr, fpiar.
+#[test]
+fn fmovem_of_control_registers_is_in_the_order_fpcr_fpsr_fpiar() {
+    let (_, mut memory, _) = run_with(
+        &[0xf2, 0x10, 0xb8, 0x00],
+        |state| {
+            state.set_u64(A0, 0x1000);
+            state.set_u64(FPCR, 0x0000_0090);
+            state.set_u64(FPSR, 0x0800_0000);
+            state.set_u64(FPIAR, 0xdead_beef);
+        },
+        &[(0x1008, vec![0; 4])],
+    );
+    assert_eq!(long_at(&mut memory, 0x1000), 0x0000_0090);
+    assert_eq!(long_at(&mut memory, 0x1004), 0x0800_0000);
+    assert_eq!(long_at(&mut memory, 0x1008), 0, "fpiar was not in the list");
+    let (out, _, _) = run_with(
+        &[0xf2, 0x10, 0x9c, 0x00],
+        |state| state.set_u64(A0, 0x1000),
+        &[
+            (0x1000, 0x11u32.to_be_bytes().to_vec()),
+            (0x1004, 0x22u32.to_be_bytes().to_vec()),
+            (0x1008, 0x33u32.to_be_bytes().to_vec()),
+        ],
+    );
+    assert_eq!((reg(&out, FPCR), reg(&out, FPSR), reg(&out, FPIAR)), (0x11, 0x22, 0x33));
 }

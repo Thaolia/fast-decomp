@@ -194,6 +194,10 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   instructions the lifter keeps as `unknown` (privileged, coprocessor, cache and MMU control);
   those that did not become an `fd_system` (`movec`, `moves`, the coprocessor, cache and MMU
   control, a privileged instruction with an indexed operand) stop the program at run time.
+- The floating-point registers are 80 bits and the emitter stops at 64: the `fmovem` of data registers
+  (exact in the lifter) and every FPU arithmetic instruction (an `unknown` in the lifter) reach
+  `fd_unknown`. The Kickstart 3.1 ROM has 41 FPU instructions in 12 functions. The reasons the arithmetic is not lifted are in M68K.md
+  (*Limits and next steps*).
 - A per-function differential test against the IR interpreter on random states (the plan's
   validation); the tests above compare whole programs only.
 - A host for the ROM: the memory map, the custom chips, the CIAs, interrupts and DMA. The plan

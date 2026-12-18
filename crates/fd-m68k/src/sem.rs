@@ -785,6 +785,7 @@ impl Lifter<'_, '_, '_> {
                 self.write(loc, Size::Byte, v);
             }
             Op::Movem => return self.movem(i),
+            Op::Fmovem => return self.fmovem(i),
             Op::Movep => return self.movep(i),
             Op::Chk => {
                 let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };
@@ -1455,6 +1456,91 @@ impl Lifter<'_, '_, '_> {
                 }
             }
             _ => return false,
+        }
+        true
+    }
+
+    /// `fmovem`: floating-point registers, or several FPU control registers, to or from memory,
+    /// without conversion. A register is 12 bytes in memory: the sign and exponent word, a zero
+    /// word (ignored on a load), the 64-bit mantissa; the control registers are longs in the order
+    /// fpcr, fpsr, fpiar. A register list held in a data register stays unknown.
+    fn fmovem(&mut self, i: Insn) -> bool {
+        /// The registers of an `fmovem` list, in the order of memory: `fp0` first, or fpcr first.
+        enum List {
+            Data(u8),
+            Control(u8),
+        }
+        let (list, ea, to_memory) = match (i.ops[0], i.ops[1]) {
+            (Operand::FpList(mask), Operand::Ea(ea)) => (List::Data(mask), ea, true),
+            (Operand::Ea(ea), Operand::FpList(mask)) => (List::Data(mask), ea, false),
+            (Operand::FpCtl(mask), Operand::Ea(ea)) => (List::Control(mask), ea, true),
+            (Operand::Ea(ea), Operand::FpCtl(mask)) => (List::Control(mask), ea, false),
+            _ => return false,
+        };
+        let registers: Vec<(RegId, u32)> = match list {
+            List::Data(mask) => (0..8u8)
+                .filter(|r| mask & (1 << r) != 0)
+                .map(|r| (RegId(regs::FP0.0 + u16::from(r)), 12))
+                .collect(),
+            List::Control(mask) => [
+                (crate::insn::fpctl::FPCR, regs::FPCR),
+                (crate::insn::fpctl::FPSR, regs::FPSR),
+                (crate::insn::fpctl::FPIAR, regs::FPIAR),
+            ]
+            .into_iter()
+            .filter(|(bit, _)| mask & bit != 0)
+            .map(|(_, reg)| (reg, 4))
+            .collect(),
+        };
+        let total: u32 = registers.iter().map(|&(_, size)| size).sum();
+        // The address register of `-(an)` and `(an)+` ends past the whole transfer.
+        let (mut addr, step_register) = match ea {
+            Ea::PreDec(an) => {
+                let start = self.get(gpr(an));
+                let t = self.c32(total);
+                (self.b.sub(start, t), Some(an))
+            }
+            Ea::PostInc(an) => (self.get(gpr(an)), Some(an)),
+            other => (self.address_of(other), None),
+        };
+        let first = addr;
+        let mut loaded = Vec::new();
+        for (reg, size) in registers {
+            if to_memory {
+                let v = self.get(reg);
+                if size == 12 {
+                    let exponent = self.b.extract(Ty::I16, v, 64);
+                    let mantissa = self.b.extract(Ty::I64, v, 0);
+                    let zero = self.c(Ty::I16, 0);
+                    let four = self.c32(4);
+                    let at_mantissa = self.b.add(addr, four);
+                    let two = self.c32(2);
+                    let at_pad = self.b.add(addr, two);
+                    self.b.store(addr, exponent);
+                    self.b.store(at_pad, zero);
+                    self.b.store(at_mantissa, mantissa);
+                } else {
+                    self.b.store(addr, v);
+                }
+            } else if size == 12 {
+                let exponent = self.b.load(Ty::I16, addr);
+                let four = self.c32(4);
+                let at_mantissa = self.b.add(addr, four);
+                let mantissa = self.b.load(Ty::I64, at_mantissa);
+                loaded.push((reg, self.b.concat(exponent, mantissa)));
+            } else {
+                loaded.push((reg, self.b.load(Ty::I32, addr)));
+            }
+            let s = self.c32(size);
+            addr = self.b.add(addr, s);
+        }
+        for (reg, v) in loaded {
+            self.set(reg, v);
+        }
+        match (ea, step_register) {
+            (Ea::PreDec(an), Some(_)) => self.set(gpr(an), first),
+            (Ea::PostInc(an), Some(_)) => self.set(gpr(an), addr),
+            _ => {}
         }
         true
     }
