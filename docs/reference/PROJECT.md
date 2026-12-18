@@ -327,7 +327,8 @@ block reads as a record and its `c` block as a `types.h` without a finding (`tes
 the fixture and, with `FD_CORPUS`, on `small/cpp-gcc-O2` and `bin/sqlite-gcc-O2-stripped`). An
 image that announces Amiga resident tags has one more section, "Amiga libraries": the `romtags`
 and `library` requests of [SERVE.md](SERVE.md), the second naming the first auto-init library of
-that image (`crates/fd-cli/tests/serve.rs` runs them on the `lib` fixture).
+that image (`crates/fd-cli/tests/serve.rs` runs them on the `lib` fixture). An image of an Amiga
+program has "Amiga hardware", the `hwregs` request.
 
 ## 12. Measured
 

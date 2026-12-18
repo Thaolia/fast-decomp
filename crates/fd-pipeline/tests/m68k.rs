@@ -1106,3 +1106,38 @@ fn stores_into_the_programs_own_code_are_found() {
     // A program that writes only to its data has none.
     assert!(fd_pipeline::patched_code(&open("calc")).is_empty());
 }
+
+/// A register stepped by the source of a move (`move.w (a0)+,(a1)+`, `patchstep.s`) is stepped for
+/// the store through it that follows: the word rewritten is the second of `patch`, not the first.
+#[test]
+fn a_register_stepped_by_the_source_of_a_move_is_stepped_for_the_store_after_it() {
+    assert_eq!(fd_pipeline::patched_code(&open("patchstep")), [(0x20001e, 2)]);
+}
+
+/// Who reads and who writes the hardware registers (`hwaccess.s`): `_main` writes INTENA through a6,
+/// the two halves of COP1LC by one absolute long store and reads VHPOSR; `other` reads CIAA_PRA and
+/// reads and writes it with `bset`, reads COLOR00 through a register that its postincrement leaves on
+/// COLOR01, which it writes. The store to data is no hardware. Sorted by address.
+#[test]
+fn the_functions_that_read_and_write_each_hardware_register_are_found() {
+    let session = open("hwaccess");
+    let (main, other) = (0x200008, 0x200024);
+    let found: Vec<_> = fd_pipeline::hardware_registers(&session)
+        .into_iter()
+        .map(|r| (r.address, r.name, r.readers, r.writers))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (0xbfe001, "CIAA_PRA", vec![other], vec![other]),
+            (0xdff006, "VHPOSR", vec![main], vec![]),
+            (0xdff080, "COP1LCH", vec![], vec![main]),
+            (0xdff082, "COP1LCL", vec![], vec![main]),
+            (0xdff09a, "INTENA", vec![], vec![main]),
+            (0xdff180, "COLOR00", vec![other], vec![]),
+            (0xdff182, "COLOR01", vec![], vec![other]),
+        ]
+    );
+    // A program that never touches the hardware has none.
+    assert!(fd_pipeline::hardware_registers(&open("calc")).is_empty());
+}

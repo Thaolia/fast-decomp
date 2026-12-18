@@ -299,7 +299,8 @@ JSON response per line on standard output (`{"id":1,"op":"decompile","function":
 operations are this page's commands with the same fields (`functions`, `decompile`, `disasm`,
 `xrefs`, `strings`, `globals`, `classes`, `class`, `vtables`, `annotate`, `project_init`,
 `project_check`, `project_status`, `info`) plus `callers`/`callees` to a depth, `common_refs`,
-`romtags` and `library` (the resident tags of an Amiga image, and a library's vectors),
+`romtags` and `library` (the resident tags of an Amiga image, and a library's vectors), `hwregs` (who reads and
+writes each hardware register of an Amiga program),
 `changes_since`, `batch` and `help`. Every `decompile` text is the full export's for the current
 project; annotations through the session, by one-shot `annotate` or by editing the project's
 files apply at the next request. It ends when standard input closes.

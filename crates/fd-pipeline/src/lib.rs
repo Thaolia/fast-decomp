@@ -19,9 +19,11 @@ mod demand;
 mod describe;
 mod facts;
 mod fixpoint;
+mod hwregs;
 mod invalidate;
 mod json;
 pub mod libsig;
+mod memscan;
 mod names;
 mod patched;
 mod project;
@@ -60,6 +62,7 @@ pub use data::{
 };
 pub use describe::{decompile_json, write_decompile_fields};
 pub use fixpoint::{FixpointStats, RecursionStats};
+pub use hwregs::{HardwareRegister, hardware_registers};
 pub use json::{JsonWriter, escape as json_escape};
 pub use names::{
     FuncName, FunctionName, ImportName, MAX_STRING_LEN, MIN_STRING_LEN, NameForms, NameSource, Names,

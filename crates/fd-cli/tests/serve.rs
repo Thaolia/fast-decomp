@@ -586,6 +586,60 @@ fn an_amiga_library_is_listed_by_its_resident_tags_and_its_vectors() {
     c.finish();
 }
 
+/// The `AGENTS.md` of an Amiga program has the `hwregs` request, and it runs; an image of another
+/// machine has no such section.
+#[test]
+fn agents_md_of_an_amiga_program_has_the_hardware_request() {
+    let fixture = format!("{}/../fd-image/tests/fixtures/amiga/hwaccess", env!("CARGO_MANIFEST_DIR"));
+    let dir = scratch("agents-amiga-hw");
+    std::fs::copy(&fixture, dir.join("hwaccess")).expect("copy the fixture");
+    run(&dir, &["project", "init", "hwaccess"]);
+    let agents = std::fs::read_to_string(dir.join("hwaccess.fdproj").join("AGENTS.md")).expect("AGENTS.md");
+    let section = agents.split("## Amiga hardware").nth(1).expect("a hardware section");
+    let block =
+        section.split("```jsonl\n").nth(1).and_then(|b| b.split("```").next()).expect("a jsonl block");
+    let mut c = Client::start(&dir, &["serve", "hwaccess"]);
+    let reply = c.ok(block.lines().find(|l| !l.trim().is_empty()).expect("a request"));
+    assert_eq!(reply.get("total").and_then(Json::as_u64), Some(1), "{}", show(&reply));
+    c.finish();
+    assert!(!agents.contains("## Amiga libraries"), "no resident tags in this program");
+    let Some(_) = project_fixture(&dir) else { return };
+    run(&dir, &["project", "init", "prog"]);
+    let plain = std::fs::read_to_string(dir.join("prog.fdproj").join("AGENTS.md")).expect("AGENTS.md");
+    assert!(!plain.contains("## Amiga hardware"));
+}
+
+/// `hwregs` lists the hardware registers a program accesses with the functions that read and write
+/// each (`hwaccess.s`), by address, filtered by a part of the register's name, paged.
+#[test]
+fn the_hardware_registers_are_listed_with_their_readers_and_writers() {
+    let fixture = format!("{}/../fd-image/tests/fixtures/amiga/hwaccess", env!("CARGO_MANIFEST_DIR"));
+    let dir = scratch("amiga-hw");
+    let mut c = Client::start(&dir, &["serve", &fixture, "--jobs", "2"]);
+    let all = c.ok(r#"{"op":"hwregs"}"#);
+    assert_eq!(all.get("total").and_then(Json::as_u64), Some(7), "{}", show(&all));
+    let Some(Json::Array(rows)) = all.get("registers") else { panic!("{}", show(&all)) };
+    let names: Vec<&str> = rows.iter().map(|r| str_of(r, "name")).collect();
+    assert_eq!(names, ["CIAA_PRA", "VHPOSR", "COP1LCH", "COP1LCL", "INTENA", "COLOR00", "COLOR01"]);
+    let strings = |row: &Json, key: &str| -> Vec<String> {
+        let Some(Json::Array(items)) = row.get(key) else { panic!("{}", show(row)) };
+        items.iter().map(|i| i.as_str().expect("a string").to_string()).collect()
+    };
+    assert_eq!(str_of(&rows[0], "address"), "0xbfe001");
+    let other = vec!["other".to_string()];
+    assert_eq!((strings(&rows[0], "readers"), strings(&rows[0], "writers")), (other.clone(), other));
+    assert_eq!(
+        (strings(&rows[4], "readers"), strings(&rows[4], "writers")),
+        (vec![], vec!["_main".to_string()])
+    );
+    // A part of a name, ignoring case, keeps the registers it names; a page cuts the rows.
+    let colors = c.ok(r#"{"op":"hwregs","name":"color"}"#);
+    assert_eq!(colors.get("total").and_then(Json::as_u64), Some(2), "{}", show(&colors));
+    let page = c.ok(r#"{"op":"hwregs","limit":3}"#);
+    assert_eq!(page.get("next").map(show), Some("\"3\"".to_string()), "{}", show(&page));
+    c.finish();
+}
+
 /// The AGENTS.md of an Amiga image with resident tags says how to list them, and its requests run.
 #[test]
 fn agents_md_of_an_amiga_library_has_its_requests() {

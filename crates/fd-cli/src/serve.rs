@@ -188,6 +188,15 @@ pub(crate) const OPS: &[Op] = &[
         params: &[req("name", Kind::Str, "the tag's name (`exec.library`) or a part of it")],
     },
     Op {
+        name: "hwregs",
+        about: "The Amiga hardware registers (custom chip, CIA-A, CIA-B) the program accesses at an address an instruction or a constant address register names: address, name, readers and writers (function names). A read-modify-write is both. Paged.",
+        params: &[
+            p("name", Kind::Str, "keep registers whose name contains this (ignoring case)"),
+            LIMIT_P,
+            CURSOR,
+        ],
+    },
+    Op {
         name: "vtables",
         about: "Virtual function tables: table, class, evidence, slot, function, name, installers. Paged.",
         params: &[
@@ -644,6 +653,7 @@ impl Server {
             "vtables" => self.vtables(&mut j, params)?,
             "romtags" => self.romtags(&mut j),
             "library" => self.library(&mut j, params)?,
+            "hwregs" => self.hwregs(&mut j, params)?,
             "callers" => self.graph(&mut j, params, true)?,
             "callees" => self.graph(&mut j, params, false)?,
             "common_refs" => self.common_refs(&mut j, params)?,
@@ -1046,6 +1056,38 @@ impl Server {
             j.end_object();
         }
         j.end_array();
+        Ok(())
+    }
+
+    fn hwregs(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+        let session = self.session();
+        let name = params.str("name")?.map(str::to_lowercase);
+        let rows: Vec<_> = fd_pipeline::hardware_registers(session)
+            .into_iter()
+            .filter(|r| name.as_ref().is_none_or(|n| r.name.to_lowercase().contains(n)))
+            .collect();
+        let (range, next) = page(rows.len(), params.cursor()?, params.limit()?);
+        let function = |entry: u64| {
+            session
+                .select(Selector::Address(Va(entry)))
+                .map_or_else(|_| format!("{entry:#x}"), |id| session.names().function(id).to_string())
+        };
+        j.array_field("registers");
+        for row in &rows[range] {
+            j.begin_object();
+            j.str_field("address", &format!("{:#x}", row.address));
+            j.str_field("name", row.name);
+            for (key, entries) in [("readers", &row.readers), ("writers", &row.writers)] {
+                j.array_field(key);
+                for &entry in entries {
+                    j.str_element(&function(entry));
+                }
+                j.end_array();
+            }
+            j.end_object();
+        }
+        j.end_array();
+        write_page_end(j, rows.len(), next);
         Ok(())
     }
 

@@ -220,6 +220,27 @@ on this image (each answers `\"ok\": true`):
     )
 }
 
+/// What an agent needs to know of an Amiga program's use of the hardware: the `hwregs` request,
+/// with a register every Amiga program uses as the example; empty for any other image.
+fn amiga_hardware_section(session: &Session) -> String {
+    if session.image().arch() != fd_pipeline::Arch::M68k {
+        return String::new();
+    }
+    "
+## Amiga hardware
+
+`hwregs` lists the custom chip and CIA registers that the program's instructions access at an
+address they name (an absolute address, or an address register that holds a constant in the same
+block: `lea $dff000,a6` then `move.w d0,$96(a6)`), with the names of the functions that read them
+and the ones that write them. Who writes the interrupt enables, in each function:
+
+```jsonl
+{\"op\":\"hwregs\",\"name\":\"intena\"}
+```
+"
+    .to_string()
+}
+
 pub(crate) fn generate(session: &Session, file: &str) -> String {
     let bin =
         std::path::Path::new(file).file_name().map_or(file.to_string(), |n| n.to_string_lossy().into_owned());
@@ -228,7 +249,7 @@ pub(crate) fn generate(session: &Session, file: &str) -> String {
     let (size, sha) = meta.as_ref().map_or((0, String::new()), |m| (m.size, m.sha256.clone()));
     let example = find_example(session);
     let requests = session_examples(example.as_ref());
-    let amiga = amiga_section(session);
+    let amiga = amiga_section(session) + &amiga_hardware_section(session);
     let _ = write!(
         s,
         "# The fast-decomp project of `{bin}`
