@@ -30,6 +30,17 @@ pub struct RecompOptions<'a> {
 }
 
 impl Session {
+    /// Calls `visit` with the entry address and the register-form IR of each function, in the
+    /// order [`Session::recompile`] emits them and as it hands them to the emitter. For checks
+    /// that run that IR themselves (`tests/recomp_diff.rs` compares it with the emitted C).
+    pub fn for_each_lifted(&self, mut visit: impl FnMut(u64, &fd_ir::Function)) -> Result<(), String> {
+        let mut worker = self.new_worker();
+        for f in self.program().functions() {
+            visit(f.entry().0, worker.lifted(self, f.id())?);
+        }
+        Ok(())
+    }
+
     /// Recompiles every function of the image to C. Only the m68k is implemented.
     pub fn recompile(&self) -> Result<Recompiled, String> {
         self.recompile_with(false)

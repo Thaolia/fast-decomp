@@ -153,6 +153,36 @@ that is read when it runs`.
   translated; the file compiles without error with gcc and with `clang --target=wasm32 -c`.
   Compiling is not running: the ROM has not been executed.
 
+- `tests/recomp_diff.rs` (fd-pipeline), the per-function differential test. The register-form IR
+  that `Session::for_each_lifted` hands over (the very IR `recompile` gives the emitter) is run
+  by the IR interpreter (`fd_ir::Interp`) and, as the C the emitter writes for it, natively, on the
+  same seeded pseudo-random states: data registers drawn from small, edge and random values,
+  address registers mostly in a small window (aligned or not, often aliasing one another),
+  flags, and `sr_sys` and the other registers random. Memory is the same on both sides without a
+  table: a byte nobody wrote reads as `Memory::background(seed, address)` (the C harness
+  re-implements the hash), and the C keeps what it writes in an overlay. Compared at the end of
+  each run: every register of 64 bits or fewer (flags included, exactly, so a slot left unmasked
+  is a difference), how the run ended (return, trap and its kind, jump out of the function and its
+  target), and every store, in order, with its address, width and value. The C harness defines
+  `FD_TICK` as a budget of 4,000 basic blocks: a run beyond it is given up unless the
+  interpreter finished the same run in fewer instructions than that (the C must then have too).
+  A run that ends by a jump into another function of the file is not compared (the C goes on
+  there, the interpreter stops). `undef` is 0 in the C, so the interpreter's oracle answers 0.
+  The inputs are the 45 Amiga fixtures (113 of their 196 functions, 96 states each), every instruction shape
+  the m68k decoder accepts (one function per shape and per two kinds of extension words,
+  7,562 compared of 8,086, 32 states each; `bcc` and `dbcc` laid out so both ways end in the function), and 6,000
+  random sequences of two to six such instructions (4,961 compared of 6,014, 24 states each; where the emitter's dead-write and
+  single-use rules act across instructions). Three more tests are negative controls: the same
+  comparison on C whose additions are subtractions, and on C where one helper is swapped for
+  another (rotate left/right, arithmetic/logical shift, multiply as add, add overflow as sub
+  overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off) must report mismatches.
+  Limits: no function with a call (the callee is the host's and the C pushes a return address
+  the IR does not), no host effect, nothing the emitter does not translate (the FPU and the
+  64-bit multiply and divide, which the lifter writes in wide types); IR operations the m68k
+  lifter never writes are not exercised (`mulhi`, `umin`/`umax`/`smin`/`smax`, `ctz`, `popcnt`,
+  `bswap`, `parity`, `neg`, `switch`, `unreachable`); the states are random, so a rarely taken path (an exact
+  overflow, a particular condition) is reached by chance; the host `cc` at `-O1` only.
+
 With `--embed-image` (`Session::recompile_with(true)`) the C also holds the image's initial memory,
 relocations applied: `fd_segments[]` (address, size, bytes), `fd_num_segments` and the entry point
 `fd_entry`. A host copies the segments into its memory and calls `fd_dispatch(fd_entry)`: the result
@@ -198,8 +228,10 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   (exact in the lifter) and every FPU arithmetic instruction (an `unknown` in the lifter) reach
   `fd_unknown`. The Kickstart 3.1 ROM has 41 FPU instructions in 12 functions. The reasons the arithmetic is not lifted are in M68K.md
   (*Limits and next steps*).
-- A per-function differential test against the IR interpreter on random states (the plan's
-  validation); the tests above compare whole programs only.
+- The per-function differential test (*Checks*) leaves out the functions with calls, the
+  host's unknown effects and the operations the emitter does not translate, and follows no jump
+  from one function into another: a callee's behaviour (the return address pushed with
+  `fd_store`, the check after the call) is compared only through whole programs.
 - A host for the ROM: the memory map, the custom chips, the CIAs, interrupts and DMA. The plan
   treats it as a separate project.
 - Self-modifying code and `SetFunction` patches: a patched vector goes through `fd_dispatch` only
