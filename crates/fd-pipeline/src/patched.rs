@@ -7,9 +7,9 @@ use crate::session::Session;
 
 /// The bytes of the program's instructions that an instruction of the program stores to at an
 /// address it names, as sorted, merged `(address, size)` ranges. An address is named by the
-/// instruction (`move.w d1,$3f7a0.l`) or by an address register that holds a constant in the same
-/// block (`lea $3f7a0,a0` then `move.b d0,(a0)`, `move.b d0,(a0)+`, `move.b d0,2(a0)`). A store
-/// through any other register, or through an index, is not found. Empty on an image that is not
+/// instruction (`move.w d1,$3f7a0.l`) or by an address register that holds a constant there, in
+/// the same function (`lea $3f7a0,a0` then `move.b d0,(a0)`, `move.b d0,(a0)+`, `move.b d0,2(a0)`;
+/// see `memscan::scan`). A store through any other register, or through an index, is not found. Empty on an image that is not
 /// an Amiga one.
 pub fn patched_code(session: &Session) -> Vec<(u64, u32)> {
     if session.image().arch() != Arch::M68k {

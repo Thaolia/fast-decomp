@@ -230,8 +230,9 @@ fn amiga_hardware_section(session: &Session) -> String {
 ## Amiga hardware
 
 `hwregs` lists the custom chip and CIA registers that the program's instructions access at an
-address they name (an absolute address, or an address register that holds a constant in the same
-block: `lea $dff000,a6` then `move.w d0,$96(a6)`), with the names of the functions that read them
+address they name (an absolute address, or an address register that holds a constant in
+the same function: `lea $dff000,a6` then `move.w d0,$96(a6)`, also after a branch or in a loop, but
+not after a call), with the names of the functions that read them
 and the ones that write them. Who writes the interrupt enables, in each function:
 
 ```jsonl

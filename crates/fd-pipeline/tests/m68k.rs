@@ -1107,6 +1107,30 @@ fn stores_into_the_programs_own_code_are_found() {
     assert!(fd_pipeline::patched_code(&open("calc")).is_empty());
 }
 
+/// The constant of an address register across the blocks of a function (`hwflow.s`): written in a
+/// block after the one that loads it, after a join of two paths that both carry it, and in a loop;
+/// not after a join of two different constants, nor after a call. Those two have the absolute read
+/// next to them.
+#[test]
+fn an_address_register_keeps_its_constant_across_the_blocks_that_agree_on_it() {
+    let session = open("hwflow");
+    let (main, looping, diverge, callreset) = (0x200008, 0x200024, 0x200036, 0x200054);
+    let found: Vec<_> = fd_pipeline::hardware_registers(&session)
+        .into_iter()
+        .map(|r| (r.name, r.readers, r.writers))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("VHPOSR", vec![diverge], vec![]),
+            ("DSKDATR", vec![callreset], vec![]),
+            ("DMACON", vec![], vec![main]),
+            ("INTENA", vec![], vec![main]),
+            ("COLOR00", vec![], vec![looping]),
+        ]
+    );
+}
+
 /// A register stepped by the source of a move (`move.w (a0)+,(a1)+`, `patchstep.s`) is stepped for
 /// the store through it that follows: the word rewritten is the second of `patch`, not the first.
 #[test]
