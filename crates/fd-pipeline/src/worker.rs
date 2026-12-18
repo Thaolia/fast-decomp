@@ -1515,7 +1515,12 @@ impl Worker {
             component,
             &self.resolver,
         );
-        let input = LiftInput { abi: session.abi(), resolver: &resolver, through_rax: &session.through_rax };
+        let input = LiftInput {
+            abi: session.abi(),
+            resolver: &resolver,
+            through_rax: &session.through_rax,
+            volatile: session.image().volatile(),
+        };
         self.stats.lift = crate::cpu::lift(&self.graph, &code, &input, &mut self.func, &mut self.lift);
         self.written = written_registers(&self.func);
         self.diagnostics.extend(self.lift.diagnostics().iter().cloned());

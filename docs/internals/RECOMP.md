@@ -54,6 +54,8 @@ across a call are not restored, and the lifted code keeps none between machine i
 | `fd_unknown(s, va, what)` | an operation the emitter cannot translate (counted, see below) |
 | `fd_trap(s, va, kind)` | the IR's `trap`/`trapif`, unreachable code |
 | `fd_unresolved(s, va, target)` | a call or jump to an address no recompiled function starts at; it may return, standing for the callee (a host function: it ends with `fd_host_return(s)`, which pops the return address and records it) |
+| `fd_system(s, va, next, kind, operand)` | an instruction the machine performs and the IR cannot say: see *A host that is a machine* |
+| `fd_hook(s, addr)` | with `--hooks`, a function the host stands for; the same contract as `fd_unresolved` |
 | `fd_lib_call(s, library, name, lvo)` | with `--fd-dir`, an Amiga library call the `.fd` files name: `fd_lib_call(s, "dos.library", "Open", 30)`; the same contract as `fd_unresolved` (stands for the callee, ends with `fd_host_return(s)`); only defined by hosts of files that contain such a call |
 
 Memory, the chip-set, interrupts and the ROM/RAM map are therefore the embedder's: the C is the
@@ -61,8 +63,62 @@ CPU, nothing more. The generated prologue also defines `FD_SP` (the stack pointe
 and `FD_PTR_BYTES`. `crates/fd-pipeline/tests/recomp.rs` has a complete small embedder (flat
 memory, a C-convention `call` helper).
 
+## A host that is a machine
+
+A program that owns the machine (a boot block, a trackloader, a demo) runs in supervisor mode,
+takes interrupts, loads its own code and writes over it. The host of such a program is the
+machine's memory, time and devices; what follows is what the C gives it. None of it changes the C
+of a host that defines nothing: the three macros are empty by default.
+
+**Privileged instructions.** The writes of the status register (`move` to SR, `andi`, `ori` and
+`eori` to SR), `stop`, `reset`, `trap #n`, `rte` and the moves of the user stack pointer are
+emitted as `fd_system(s, va, next, FD_SYS_..., operand); if (s->ra != next) return;`. The host
+does what the instruction does (the swap of the stack pointers when the supervisor bit changes,
+the exception frame) and leaves in `s->ra` the address execution goes on at: `next` to continue,
+any other to leave the function as a non-local return does. `rte` is the hook followed by a
+return: the host pops the frame. The operand is a constant, a register or a word of memory read
+in the instruction's addressing mode (`move (a0)+,sr` reads it and steps `a0`); an indexed mode
+stays an `fd_unknown`. The kinds are in `fd_recomp.h`.
+
+**Time and interrupts.** `FD_TICK(va, cost)` is emitted between two machine instructions, before
+the one at `va`, once for each run of instructions that start in the same block; `cost` is four
+for each word of those instructions, the time the 68000 takes to fetch them (a host adds what the
+data accesses cost in `fd_load` and `fd_store`). A host advances its clock there and delivers an
+interrupt between two instructions: it pushes the frame, calls the handler through
+`fd_dispatch`, and the handler's `rte` returns to it.
+
+**Hooked functions.** `--hooks FILE` (`RecompOptions::hooks`) lists addresses of functions the host
+stands for: each is emitted as `FD_ENTER(va); fd_hook(s, va);` in place of its code. An address no
+function starts at is refused.
+
+**Code that changes.** `--function-table` (`RecompOptions::function_table`) appends
+`fd_code_ranges[]`, `fd_functions[]` and `fd_num_functions`: for each function its start, the runs
+of bytes its blocks cover and the FNV-1a hash (64 bits) of those bytes in address order. With
+them a host knows whether its memory still holds the code a function was translated from:
+
+- `FD_ENTER(va)` is the first statement of the function that starts at `va`;
+- `FD_RETURNED(va)` follows the check after each call and each `fd_system`: control came back
+  into a function while other code ran, which may have written over it.
+
+Both are statements in a `void` function, so a definition may return from it. The C of several
+snapshots of one memory links into one program when each file is compiled with its own names
+for `fd_dispatch` and the three tables (`-Dfd_dispatch=...`), the functions being `static`.
+
+**Operands the program rewrites.** A snapshot may name *volatile* bytes (IMAGE.md, *Amiga memory
+snapshots*). An operand whose extension words hold one is read from memory when the instruction
+runs (M68K.md, *Operands read at run time*), and those bytes are left out of the function's runs
+and hash: one translation serves every value the program stores there. A volatile byte anywhere
+else in an instruction (the operation word, a branch displacement, a `movem` mask) is reported
+with the operations not translated: `the program rewrites this instruction, outside an operand
+that is read when it runs`.
+
 ## Checks
 
+- `tests/recomp.rs` (fd-pipeline), on snapshots built by the test: the privileged instructions
+  and `trap #n` reach the host with their kind and operand and execution goes on where the host
+  says; the ticks of each block and their costs; a hooked function and the `FD_RETURNED` after
+  its call; the table's hashes against the bytes; an operand named volatile follows the memory
+  (`105 1077`) where the same code without the range keeps the snapshot's constant (`105 105`).
 - `tests/recomp.rs` (fd-pipeline): the `calc` fixture recompiled, built with the host `cc` and run
   (`max`, `sum` over an array, recursive `fact`, `clamp`, a caller storing through a pointer; the
   stack pointer must come back exactly); the `prog` fixture executed from its own relocated
@@ -110,14 +166,17 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
 
 ## Not done
 
-- The 158 operations of the ROM that are not translated are instructions the lifter keeps as
-  `unknown` (privileged, coprocessor, cache and MMU control); they stop the program at run time.
+- The 158 operations of the ROM that are not translated (counted before `fd_system`) are
+  instructions the lifter keeps as `unknown` (privileged, coprocessor, cache and MMU control);
+  those that did not become an `fd_system` (`movec`, `moves`, the coprocessor, cache and MMU
+  control, a privileged instruction with an indexed operand) stop the program at run time.
 - A per-function differential test against the IR interpreter on random states (the plan's
   validation); the tests above compare whole programs only.
 - A host for the ROM: the memory map, the custom chips, the CIAs, interrupts and DMA. The plan
   treats it as a separate project.
 - Self-modifying code and `SetFunction` patches: a patched vector goes through `fd_dispatch` only
-  if its target was discovered; otherwise `fd_unresolved` is called. There is no interpreter
-  fallback yet.
+  if its target was discovered; otherwise `fd_unresolved` is called. The C never follows code that
+  changed: with `--function-table` a host can see that it did and translate again (*A host that is
+  a machine*); an operand is read at run time only when a snapshot names it volatile.
 - Linking to WebAssembly: `__int128` is used by the multiply-high and carry helpers, which needs
   the compiler runtime (`__multi3` and friends) at link time on wasm32.

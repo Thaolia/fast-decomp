@@ -9,7 +9,9 @@
 
 mod emit;
 
-pub use emit::{Context, Report, emit_dispatch, emit_function, emit_prototypes, function_name};
+pub use emit::{
+    Context, Report, SystemOp, SystemOperand, emit_dispatch, emit_function, emit_prototypes, function_name,
+};
 
 /// The runtime every emitted file includes: the state, the hooks, the operations C lacks.
 pub const RUNTIME_HEADER: &str = include_str!("../runtime/fd_recomp.h");

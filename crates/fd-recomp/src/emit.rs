@@ -13,6 +13,31 @@ pub struct Report {
     pub unsupported: Vec<(Va, String)>,
 }
 
+/// A machine instruction the IR keeps as an unknown effect and the host of the emitted code
+/// performs: a change of the processor's mode, a trap, a return from an exception. It is emitted
+/// as a call of `fd_system` with the address of the instruction and of the one after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemOp {
+    /// The runtime header's name of the operation (`FD_SYS_STATUS_SET`).
+    pub kind: &'static str,
+    pub operand: SystemOperand,
+    /// Execution goes on at the next instruction when the host returns there. False for an
+    /// operation that always leaves the function (a return from an exception).
+    pub falls_through: bool,
+}
+
+/// The value a [`SystemOp`] hands to the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemOperand {
+    None,
+    Const(u64),
+    /// The low `bits` of a register.
+    Reg { reg: RegId, bits: u32 },
+    /// `bytes` loaded at `base + disp`. The base register moves by `step` bytes: before the load
+    /// when negative, after it when positive.
+    Mem { base: Option<RegId>, disp: i64, bytes: u32, step: i64 },
+}
+
 /// The C name of the function starting at `va`.
 pub fn function_name(va: u64) -> String {
     format!("f_{va:x}")
@@ -72,10 +97,22 @@ pub struct Context<'a> {
     /// The library, function and vector of the library call at an instruction, when `.fd` files
     /// name it: it is emitted as a call of the host's `fd_lib_call`.
     pub library_call: &'a dyn Fn(u64) -> Option<(String, String, u32)>,
+    /// What the machine instruction that starts at an address costs, in the unit the host counts
+    /// time in; `None` for an address no instruction starts at. The costs of a block's
+    /// instructions are the second argument of its `FD_TICK`.
+    pub insn_cost: &'a dyn Fn(u64) -> Option<u32>,
+    /// The host operation the instruction at an address is, for one the IR has as an unknown
+    /// effect ([`SystemOp`]).
+    pub system_op: &'a dyn Fn(u64) -> Option<SystemOp>,
+    /// Whether the host stands for the function at an address: it is emitted as a call of
+    /// `fd_hook` and nothing else.
+    pub hooked: &'a dyn Fn(u64) -> bool,
 }
 
 struct Emitter<'a> {
     func: &'a Function,
+    /// The address the function starts at.
+    va: u64,
     ctx: &'a Context<'a>,
     /// The return addresses of the calls of `returns_twice` functions in the function, in order.
     resumes: Vec<u64>,
@@ -83,9 +120,16 @@ struct Emitter<'a> {
     report: &'a mut Report,
 }
 
-/// Appends the C function `name` for `func`, which must be in register form.
-pub fn emit_function(func: &Function, name: &str, ctx: &Context<'_>, out: &mut String, report: &mut Report) {
-    let mut e = Emitter { func, ctx, resumes: Vec::new(), out, report };
+/// Appends the C function `name` for `func`, which starts at `va` and must be in register form.
+pub fn emit_function(
+    func: &Function,
+    va: u64,
+    name: &str,
+    ctx: &Context<'_>,
+    out: &mut String,
+    report: &mut Report,
+) {
+    let mut e = Emitter { func, va, ctx, resumes: Vec::new(), out, report };
     e.function(name);
 }
 
@@ -110,6 +154,10 @@ impl Emitter<'_> {
     fn function(&mut self, name: &str) {
         let func = self.func;
         let _ = writeln!(self.out, "static void {name}(fd_state *s)\n{{");
+        if (self.ctx.hooked)(self.va) {
+            let _ = writeln!(self.out, "    FD_ENTER({0});\n    fd_hook(s, {0});\n}}\n", lit(self.va));
+            return;
+        }
         let mut decls: Vec<String> = Vec::new();
         for block in func.blocks() {
             for inst in func.block_insts(block) {
@@ -127,19 +175,94 @@ impl Emitter<'_> {
         for k in 0..self.resumes.len() {
             let _ = writeln!(self.out, "    uint64_t sp{k};");
         }
+        let _ = writeln!(self.out, "    FD_ENTER({});", lit(self.va));
         let first = func.blocks().next();
         if let Some(entry) = func.entry().expand()
             && Some(entry) != first
         {
             let _ = writeln!(self.out, "    goto {};", label(entry));
         }
+        let mut charged = std::collections::HashSet::new();
         for block in func.blocks() {
             let _ = writeln!(self.out, "{}:;", label(block));
+            let tick = self.tick(block, &mut charged);
             for inst in func.block_insts(block) {
+                if let Some((at, va, cost)) = tick
+                    && at == inst
+                {
+                    let _ = writeln!(self.out, "    FD_TICK({}, {cost});", lit(va));
+                }
                 self.inst(inst);
             }
         }
         self.out.push_str("}\n\n");
+    }
+
+    /// Where the block's `FD_TICK` goes and what it says: before the first IR instruction of the
+    /// first machine instruction that starts in the block, with that instruction's address and
+    /// the cost of every machine instruction that starts in the block. A machine instruction
+    /// starts in the first block (in layout order) that holds one of its IR instructions, so a
+    /// block that continues an instruction begun in another does not count it again, and the
+    /// tick is always between two machine instructions: the host may run an interrupt there.
+    fn tick(&self, block: Block, charged: &mut std::collections::HashSet<u64>) -> Option<(Inst, u64, u64)> {
+        let mut first = None;
+        let mut total = 0u64;
+        for inst in self.func.block_insts(block) {
+            let va = self.func.inst_va(inst).0;
+            if charged.contains(&va) {
+                continue;
+            }
+            let Some(cost) = (self.ctx.insn_cost)(va) else { continue };
+            charged.insert(va);
+            total += u64::from(cost);
+            first.get_or_insert((inst, va));
+        }
+        first.map(|(inst, va)| (inst, va, total))
+    }
+
+    /// A machine instruction the host performs: `fd_system`, which says where execution goes on
+    /// by the address it leaves in `s->ra`, as a callee does.
+    fn system(&mut self, inst: Inst, va: u64, sys: SystemOp) {
+        let Some(next) = (self.ctx.insn_len)(va).map(|len| va + u64::from(len)) else {
+            self.unsupported(inst, "host operation whose instruction length is unknown".to_string());
+            return;
+        };
+        let m = lit(mask(u32::from(self.func.isa().ptr_bits)));
+        let call = |operand: &str| format!("fd_system(s, {}, {}, {}, {operand});", lit(va), lit(next), sys.kind);
+        match sys.operand {
+            SystemOperand::None => {
+                let _ = writeln!(self.out, "    {}", call("0"));
+            }
+            SystemOperand::Const(c) => {
+                let _ = writeln!(self.out, "    {}", call(&lit(c)));
+            }
+            SystemOperand::Reg { reg, bits } => {
+                let _ = writeln!(self.out, "    {}", call(&format!("s->r[{}] & {}", reg.0, lit(mask(bits)))));
+            }
+            SystemOperand::Mem { base, disp, bytes, step } => {
+                // Two's complement: adding the displacement modulo 2^64, then the mask.
+                let disp = lit(disp as u64);
+                let moved = |r: RegId| format!("s->r[{0}] = (s->r[{0}] + {1}) & {m};", r.0, lit(step as u64));
+                self.out.push_str("    {\n");
+                if let Some(r) = base.filter(|_| step < 0) {
+                    let _ = writeln!(self.out, "        {}", moved(r));
+                }
+                let address = match base {
+                    Some(r) => format!("(s->r[{}] + {disp}) & {m}", r.0),
+                    None => format!("{disp} & {m}"),
+                };
+                let _ = writeln!(self.out, "        uint64_t fd_operand = fd_load(s, {address}, {bytes});");
+                if let Some(r) = base.filter(|_| step > 0) {
+                    let _ = writeln!(self.out, "        {}", moved(r));
+                }
+                let _ = writeln!(self.out, "        {}\n    }}", call("fd_operand"));
+            }
+        }
+        if sys.falls_through {
+            let _ = writeln!(self.out, "    if (s->ra != {0}) return;\n    FD_RETURNED({0});", lit(next));
+        } else {
+            self.out.push_str("    return;\n");
+        }
     }
 
     /// The return address of `inst` when it calls a function that returns twice.
@@ -340,6 +463,12 @@ impl Emitter<'_> {
                 }
                 return;
             }
+            Op::Unknown if (self.ctx.system_op)(va).is_some() => {
+                if let Some(sys) = (self.ctx.system_op)(va) {
+                    self.system(inst, va, sys);
+                }
+                return;
+            }
             _ => {
                 self.unsupported(inst, op.name().to_string());
                 if !data.ty.is_void() {
@@ -442,6 +571,9 @@ impl Emitter<'_> {
         }
         if let Some(k) = resume {
             let _ = writeln!(self.out, "r{:x}:;", self.resumes[k]);
+        }
+        if ret != 0 {
+            let _ = writeln!(self.out, "    FD_RETURNED({});", lit(ret));
         }
     }
 }
