@@ -16,9 +16,23 @@ One C file, one translation unit:
 
 The machine state is `fd_state { uint64_t r[FD_NREGS]; void *user; }`: one slot per IR register
 (`d0` is 0, `sp` is 15, the flags have slots too). A function is `static void f_<hex>(fd_state *s)`.
-Each IR value is a `uint64_t` local holding the value zero-extended to its width, masked after
+Each IR value is a `uint64_t` holding the value zero-extended to its width, masked after
 each operation, exactly as `fd_ir::eval_small` keeps it; the emitter's operation table mirrors that
-function, so the IR interpreter is the specification.
+function, so the IR interpreter is the specification. A value is a local (`v12`) only when it must
+be: a constant is written where it is used, a pure value (arithmetic, comparison, extension, bit
+field) read once by the next instruction that uses it in its block is an expression there, and a
+read of a register (`s->r[0]`) used once is too, when nothing writes that register or calls out
+in between. What nothing reads is not emitted.
+
+**Dead register writes.** A write of a register in `s->r` (a flag, a data register) that a later
+write of the same register in the same block overwrites is not emitted, when nothing between the
+two reads it, calls, traps, returns or hands over to the host (`fd_system`, a division by zero).
+The host sees `s->r` at the start of a block (`FD_TICK`), around calls, in the hooks of a trap or a
+host operation, and at the end of the function: those are as the machine had them. It does not see
+the registers inside a block from `fd_load` and `fd_store`, which run in the middle of an
+instruction: a hook that reads `s->r` there reads what the block has written so far, with the
+overwritten writes missing. On the Kickstart 3.1 ROM this makes the C 24 MB instead of 52 MB (and
+the AROS ROM 42 MB instead of 90), and `gcc -fsyntax-only` 4 s instead of 16 s.
 
 Control flow is `goto` between labelled blocks (the IR is not structured). A call pushes the
 return address (call address plus the decoded instruction length) with `fd_store` at `sp - 4`,

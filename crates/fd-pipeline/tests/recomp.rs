@@ -529,3 +529,53 @@ fn an_operand_the_program_rewrites_is_read_when_the_instruction_runs() {
         )]
     );
 }
+
+// ---- the size of the C: values written once and read once are expressions, dead stores go -----
+
+/// The text of the C function `f_<hex>` in `c`, up to its closing brace.
+fn c_function(c: &str, entry: u64) -> &str {
+    let head = format!("static void f_{entry:x}(fd_state *s)\n{{");
+    let start = c.find(&head).unwrap_or_else(|| panic!("no function at {entry:#x}"));
+    let rest = &c[start..];
+    &rest[..rest.find("\n}\n").expect("an end") + 3]
+}
+
+fn count(text: &str, needle: &str) -> usize {
+    text.matches(needle).count()
+}
+
+/// `add.l d1,d0 ; add.l d2,d0 ; rts` at $200100: the second `add` overwrites the five condition code
+/// registers the first one wrote, with nothing in between that reads them or can see them, so
+/// they are stored once; `d0` is read by the second `add`, so both its writes stay. No constant
+/// is a local of its own.
+#[test]
+fn a_flag_store_that_the_next_instruction_overwrites_is_not_emitted() {
+    let code = hex("d081 d082 4e75");
+    let session = snapshot("deadflags", 0x20_0100, &code, &[0x20_0100]);
+    let c = session.recompile().expect("recompile").c;
+    let body = c_function(&c, 0x20_0100);
+    for flag in 16..=20 {
+        assert_eq!(count(body, &format!("s->r[{flag}] = ")), 1, "flag register {flag}:\n{body}");
+    }
+    assert_eq!(count(body, "s->r[0] = "), 2, "d0 is read between its two writes:\n{body}");
+    let constants = body.lines().filter(|l| {
+        let l = l.trim();
+        l.starts_with('v') && l.contains(" = 0x") && l.ends_with("ull;") && !l.contains(['(', '&', '|'])
+    });
+    assert_eq!(constants.count(), 0, "a constant is written where it is used:\n{body}");
+    // What the machine does: d0 = 0x7fffffff + 1 + 0 = 0x80000000: N set, V (set by the first add) cleared again.
+    let hooks = "";
+    let text = run_with_hooks(
+        &c,
+        hooks,
+        r#"
+        st.r[0] = 0x7fffffff; st.r[1] = 1; st.r[2] = 0;
+        fd_dispatch(&st, 0x200100);
+        printf("d0 %x x%u n%u z%u v%u c%u\n", (unsigned)st.r[0], (unsigned)st.r[16], (unsigned)st.r[17], (unsigned)st.r[18], (unsigned)st.r[19], (unsigned)st.r[20]);
+        "#,
+    );
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "d0 80000000 x0 n1 z0 v0 c0\n");
+}

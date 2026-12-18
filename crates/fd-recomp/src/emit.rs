@@ -126,6 +126,13 @@ struct Emitter<'a> {
     resumes: Vec<u64>,
     out: &'a mut String,
     report: &'a mut Report,
+    /// Per IR instruction: not emitted (a register write overwritten later in its block with
+    /// nothing in between that can see it, a pure value nothing reads).
+    skip: Vec<bool>,
+    /// Per IR instruction: its value is the C expression in `text` where it is read, not a local.
+    inline: Vec<bool>,
+    /// The C expression of each inlined value, parenthesized unless it is a single token.
+    text: std::collections::HashMap<Inst, String>,
 }
 
 /// Appends the C function `name` for `func`, which starts at `va` and must be in register form.
@@ -137,7 +144,17 @@ pub fn emit_function(
     out: &mut String,
     report: &mut Report,
 ) {
-    let mut e = Emitter { func, va, ctx, resumes: Vec::new(), out, report };
+    let mut e = Emitter {
+        func,
+        va,
+        ctx,
+        resumes: Vec::new(),
+        out,
+        report,
+        skip: Vec::new(),
+        inline: Vec::new(),
+        text: std::collections::HashMap::new(),
+    };
     e.function(name);
 }
 
@@ -166,11 +183,15 @@ impl Emitter<'_> {
             let _ = writeln!(self.out, "    FD_ENTER({0});\n    fd_hook(s, {0});\n}}\n", lit(self.va));
             return;
         }
+        self.plan();
         let mut decls: Vec<String> = Vec::new();
         for block in func.blocks() {
             for inst in func.block_insts(block) {
                 if let Some(ret) = self.resume_point(inst) {
                     self.resumes.push(ret);
+                }
+                if self.skip[inst.index()] || self.inline[inst.index()] {
+                    continue;
                 }
                 if !func.inst(inst).ty.is_void() || matches!(func.inst(inst).op, Op::Call | Op::Unknown) {
                     decls.push(v(inst));
@@ -204,6 +225,222 @@ impl Emitter<'_> {
             }
         }
         self.out.push_str("}\n\n");
+    }
+
+    /// Whether the emission of `inst` gives up on it (`fd_unknown`): a vector or wide operation, or
+    /// a load or store that is not a whole number of bytes.
+    fn gives_up(&self, inst: Inst) -> bool {
+        let func = self.func;
+        let data = func.inst(inst);
+        let args = func.args(inst);
+        let bits = data.ty.bits();
+        let ta = args.first().map_or(0, |&x| func.ty(x).bits());
+        let tb = args.get(1).map_or(0, |&x| func.ty(x).bits());
+        let wide = bits > 64 || ta > 64 || tb > 64 || !data.lane().is_scalar();
+        if wide && !matches!(data.op, Op::Call | Op::Return | Op::TailCall | Op::IndirectJump | Op::Unknown) {
+            return true;
+        }
+        match data.op {
+            Op::Load => !bits.is_multiple_of(8),
+            Op::Store => !tb.is_multiple_of(8),
+            _ => false,
+        }
+    }
+
+    /// Whether `inst` computes a value from its operands and nothing else: it reads no register
+    /// or memory, has no effect, and cannot trap, so it may be evaluated where its value is used,
+    /// or not at all when nothing uses it.
+    fn is_pure(&self, inst: Inst) -> bool {
+        matches!(
+            self.func.inst(inst).op,
+            Op::Const
+                | Op::Undef
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::MulHiU
+                | Op::MulHiS
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Shl
+                | Op::LShr
+                | Op::AShr
+                | Op::Rol
+                | Op::Ror
+                | Op::UMin
+                | Op::UMax
+                | Op::SMin
+                | Op::SMax
+                | Op::Not
+                | Op::Neg
+                | Op::Clz
+                | Op::Ctz
+                | Op::Popcnt
+                | Op::Bswap
+                | Op::Parity
+                | Op::AddCarry
+                | Op::SubBorrow
+                | Op::AddOverflow
+                | Op::SubOverflow
+                | Op::ICmp
+                | Op::ZExt
+                | Op::SExt
+                | Op::Trunc
+                | Op::Extract
+                | Op::Insert
+                | Op::Concat
+                | Op::Select
+        ) && !self.gives_up(inst)
+    }
+
+    /// Whether the C text of `inst` mentions each of its operands once, so that an operand may be
+    /// an expression: the minimum, maximum, division and remainder repeat theirs.
+    fn reads_operands_once(&self, inst: Inst) -> bool {
+        !matches!(
+            self.func.inst(inst).op,
+            Op::UMin | Op::UMax | Op::SMin | Op::SMax | Op::UDiv | Op::URem | Op::SDiv | Op::SRem
+        )
+    }
+
+    /// What a block's instructions do to the registers in the state (`s->r`): nothing but reads
+    /// and writes by `GetReg` and `SetReg`, for what is not a call, a trap, a return, a host
+    /// operation or a division (which traps). The host sees the registers at the others.
+    fn leaves_registers_alone(&self, inst: Inst) -> bool {
+        self.is_pure(inst)
+            || (matches!(self.func.inst(inst).op, Op::GetReg | Op::SetReg) && !self.gives_up(inst))
+            || (matches!(self.func.inst(inst).op, Op::Load | Op::Store) && !self.gives_up(inst))
+    }
+
+    /// Decides what is not emitted and what is written where it is used.
+    ///
+    /// A write of a register (`SetReg`) is dropped when a later write of the same register in the
+    /// same block overwrites it with no read of it, call, trap, return or host operation in
+    /// between: nothing can have seen it. Values nothing reads are dropped when they are pure or
+    /// the read of a register. A constant is written where it is used. A pure value that is read
+    /// once, in its own block by an instruction that does not repeat its operands, and a register
+    /// read that is used once with no write of that register or call between, are written there
+    /// too. Every other value is a local.
+    fn plan(&mut self) {
+        let func = self.func;
+        let blocks: Vec<Block> = func.blocks().collect();
+        let insts: Vec<Vec<Inst>> = blocks.iter().map(|&b| func.block_insts(b).collect()).collect();
+        let size = insts.iter().flatten().map(|i| i.index() + 1).max().unwrap_or(0);
+        self.skip = vec![false; size];
+        self.inline = vec![false; size];
+        // Where each instruction is: its block and its place in it.
+        let mut place = vec![(usize::MAX, 0usize); size];
+        for (b, list) in insts.iter().enumerate() {
+            for (k, &i) in list.iter().enumerate() {
+                place[i.index()] = (b, k);
+            }
+        }
+        // Register writes overwritten before anyone can see them, going backwards through a block.
+        for list in &insts {
+            let mut overwritten: std::collections::HashSet<u16> = std::collections::HashSet::new();
+            for &i in list.iter().rev() {
+                let data = func.inst(i);
+                match data.op {
+                    Op::SetReg => {
+                        if !overwritten.insert(data.reg().0) {
+                            self.skip[i.index()] = true;
+                        }
+                    }
+                    Op::GetReg => {
+                        overwritten.remove(&data.reg().0);
+                    }
+                    _ if self.leaves_registers_alone(i) => {}
+                    _ => overwritten.clear(),
+                }
+            }
+        }
+        // How often each value is read, by the instructions that are emitted, and by whom.
+        let mut uses = vec![0u32; size];
+        let mut reader = vec![None::<Inst>; size];
+        for list in &insts {
+            for &i in list {
+                if self.skip[i.index()] {
+                    continue;
+                }
+                for &a in func.args(i) {
+                    uses[a.index()] += 1;
+                    reader[a.index()] = Some(i);
+                }
+            }
+        }
+        // A value nothing reads is dropped when that has no effect; what it read goes with it.
+        let droppable =
+            |this: &Self, i: Inst| this.is_pure(i) || (func.inst(i).op == Op::GetReg && !this.gives_up(i));
+        let mut work: Vec<Inst> = insts
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&i| !self.skip[i.index()] && uses[i.index()] == 0 && droppable(self, i))
+            .collect();
+        while let Some(i) = work.pop() {
+            if self.skip[i.index()] {
+                continue;
+            }
+            self.skip[i.index()] = true;
+            for &a in func.args(i) {
+                uses[a.index()] -= 1;
+                if uses[a.index()] == 0 && !self.skip[a.index()] && droppable(self, a) {
+                    work.push(a);
+                }
+            }
+        }
+        // What is written where it is read: constants, then pure values read once.
+        for (b, list) in insts.iter().enumerate() {
+            for &i in list {
+                if self.skip[i.index()] {
+                    continue;
+                }
+                if matches!(func.inst(i).op, Op::Const | Op::Undef) && self.is_pure(i) {
+                    self.inline[i.index()] = true;
+                    continue;
+                }
+                let Some(user) = reader[i.index()].filter(|_| self.is_pure(i) && uses[i.index()] == 1) else {
+                    continue;
+                };
+                if place[user.index()].0 == b && !self.skip[user.index()] && self.reads_operands_once(user) {
+                    self.inline[i.index()] = true;
+                }
+            }
+        }
+        // Then the reads of a register read once. The read happens where its value is finally used,
+        // at the end of the chain of expressions it is part of: the register must be the same there,
+        // with no write of it and no call between.
+        for (b, list) in insts.iter().enumerate() {
+            for (k, &i) in list.iter().enumerate() {
+                if self.skip[i.index()] || func.inst(i).op != Op::GetReg || self.gives_up(i) {
+                    continue;
+                }
+                let Some(user) = reader[i.index()].filter(|_| uses[i.index()] == 1) else { continue };
+                if place[user.index()].0 != b || self.skip[user.index()] || !self.reads_operands_once(user) {
+                    continue;
+                }
+                let mut last = user;
+                while self.inline[last.index()] {
+                    let Some(next) = reader[last.index()] else { break };
+                    last = next;
+                }
+                let end = place[last.index()].1;
+                let reg = func.inst(i).reg().0;
+                let changed = list[k + 1..end].iter().any(|&m| {
+                    !self.skip[m.index()]
+                        && (func.inst(m).op == Op::SetReg && func.inst(m).reg().0 == reg
+                            || !self.leaves_registers_alone(m))
+                });
+                if end - k <= 48 && !changed {
+                    self.inline[i.index()] = true;
+                }
+            }
+        }
+    }
+
+    /// The C text of a value where it is read.
+    fn val(&self, inst: Inst) -> String {
+        self.text.get(&inst).cloned().unwrap_or_else(|| v(inst))
     }
 
     /// Where the block's `FD_TICK` goes and what it says: before the first IR instruction of the
@@ -295,15 +532,18 @@ impl Emitter<'_> {
     }
 
     fn inst(&mut self, inst: Inst) {
+        if self.skip[inst.index()] {
+            return;
+        }
         let func = self.func;
         let data = func.inst(inst);
         let op = data.op;
         let args = func.args(inst);
         let va = func.inst_va(inst).0;
         let bits = data.ty.bits();
-        let a = args.first().map(|&x| v(x)).unwrap_or_default();
-        let b = args.get(1).map(|&x| v(x)).unwrap_or_default();
-        let c = args.get(2).map(|&x| v(x)).unwrap_or_default();
+        let a = args.first().map(|&x| self.val(x)).unwrap_or_default();
+        let b = args.get(1).map(|&x| self.val(x)).unwrap_or_default();
+        let c = args.get(2).map(|&x| self.val(x)).unwrap_or_default();
         let ta = args.first().map_or(0, |&x| func.ty(x).bits());
         let tb = args.get(1).map_or(0, |&x| func.ty(x).bits());
         let wide = bits > 64 || ta > 64 || tb > 64 || !data.lane().is_scalar();
@@ -486,6 +726,14 @@ impl Emitter<'_> {
                 return;
             }
         };
+        if self.inline[inst.index()] {
+            let atom = expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || (expr.starts_with("s->r[")
+                    && expr[5..].trim_end_matches(']').chars().all(|c| c.is_ascii_digit()));
+            let text = if atom { expr } else { format!("({expr})") };
+            self.text.insert(inst, text);
+            return;
+        }
         let _ = writeln!(self.out, "    {dst} = {expr};");
     }
 
@@ -499,7 +747,7 @@ impl Emitter<'_> {
                 let _ = writeln!(self.out, "    goto {};", target(edges[0]));
             }
             Op::Branch => {
-                let cond = v(func.args(inst)[0]);
+                let cond = self.val(func.args(inst)[0]);
                 let _ = writeln!(
                     self.out,
                     "    if ({cond} & 1) goto {}; else goto {};",
@@ -508,7 +756,7 @@ impl Emitter<'_> {
                 );
             }
             _ => {
-                let sel = v(func.args(inst)[0]);
+                let sel = self.val(func.args(inst)[0]);
                 let _ = writeln!(self.out, "    switch ({sel}) {{");
                 let last = edges.len() - 1;
                 for (i, &e) in edges.iter().enumerate() {
@@ -559,7 +807,7 @@ impl Emitter<'_> {
                 let _ = writeln!(self.out, "    fd_dispatch(s, {});", lit(t.0));
             }
             (None, None) => {
-                let target = v(func.args(inst)[0]);
+                let target = self.val(func.args(inst)[0]);
                 let _ = writeln!(self.out, "    fd_dispatch(s, {target});");
             }
         }
