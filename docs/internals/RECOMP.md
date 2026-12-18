@@ -122,9 +122,10 @@ for `fd_dispatch` and the three tables (`-Dfd_dispatch=...`), the functions bein
 
 **Operands the program rewrites.** A snapshot may name *volatile* bytes (IMAGE.md, *Amiga memory
 snapshots*). An operand whose extension words hold one is read from memory when the instruction
-runs (M68K.md, *Operands read at run time*), and those bytes are left out of the function's runs
-and hash: one translation serves every value the program stores there. A volatile byte anywhere
-else in an instruction (the operation word, a branch displacement, a `movem` mask) is reported
+runs (M68K.md, *Operands read at run time*), the data byte of a `moveq` too, and those bytes are
+left out of the function's runs and hash: one translation serves every value the program stores
+there. A volatile byte anywhere else in an instruction (the rest of the operation word, a branch
+displacement, a `movem` mask) is reported
 with the operations not translated: `the program rewrites this instruction, outside an operand
 that is read when it runs`.
 

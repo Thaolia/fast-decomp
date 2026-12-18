@@ -530,6 +530,50 @@ fn an_operand_the_program_rewrites_is_read_when_the_instruction_runs() {
     );
 }
 
+/// The data of a `moveq` is the low byte of its operation word, and programs store into it as
+/// they do into an immediate (`move.b d1,patch+1` ahead of `patch: moveq #0,d0`). Named volatile,
+/// it is read from memory when the instruction runs, sign-extended, with the flags of that value.
+///
+/// ```text
+/// 200400  moveq  #5,d0             7005                 the data, at 200401
+/// 200402  bpl.s  200406            6a02
+/// 200404  neg.l  d0                4480
+/// 200406  rts                      4e75
+/// ```
+#[test]
+fn the_data_of_a_moveq_the_program_rewrites_is_read_when_it_runs() {
+    let code = hex("7005 6a02 4480 4e75");
+    let main = r#"
+        static const uint8_t code[] = {0x70, 0x05, 0x6a, 0x02, 0x44, 0x80, 0x4e, 0x75};
+        memcpy(at(0x200400, sizeof code), code, sizeof code);
+        printf("%u ", (unsigned)(CALL(0x200400, 0) & 0xffffffff));
+        fd_store(&st, 0x200401, 1, 0x7f);
+        printf("%u ", (unsigned)(CALL(0x200400, 0) & 0xffffffff));
+        fd_store(&st, 0x200401, 1, 0x80);
+        printf("%u\n", (unsigned)(CALL(0x200400, 0) & 0xffffffff));
+        "#;
+    let fixed = snapshot("moveq-fixed", 0x20_0400, &code, &[0x20_0400]);
+    let text = run(&fixed.recompile().expect("recompile").c, main);
+    if text.is_empty() {
+        return;
+    }
+    assert_eq!(text, "5 5 5\n");
+
+    let session = snapshot_with_volatile("moveq-volatile", 0x20_0400, &code, &[0x20_0400], &[(0x20_0401, 1)]);
+    let result = session
+        .recompile_opts(&RecompOptions { function_table: true, ..RecompOptions::default() })
+        .expect("recompile");
+    assert_eq!(result.unsupported, []);
+    // $7f is 127; $80 is -128, negative, so the branch is not taken and `neg` makes it 128.
+    assert_eq!(run(&result.c, main), "5 127 128\n");
+    // The byte of the operation, then the rest: the data byte is not part of the function's hash.
+    assert!(
+        result.c.contains("fd_code_ranges[] = {\n    {0x200400ull, 1},\n    {0x200402ull, 6},\n};"),
+        "{}",
+        result.c
+    );
+}
+
 // ---- the size of the C: values written once and read once are expressions, dead stores go -----
 
 /// The text of the C function `f_<hex>` in `c`, up to its closing brace.

@@ -7,7 +7,7 @@
 //! hold one is lifted as a load of those words when the instruction runs, not as the constant of
 //! the snapshot.
 
-use crate::insn::{Ea, Flow, Insn, Operand, Size};
+use crate::insn::{Ea, Flow, Insn, Op, Operand, Size};
 
 /// The extension words of one operand: their offset from the operation word and their length,
 /// in bytes.
@@ -68,7 +68,8 @@ pub fn is_volatile(volatile: &[(u64, u64)], start: u64, end: u64) -> bool {
 /// bytes are not what runs, and nothing the lift produces says so: the caller must refuse the
 /// instruction). An operand is read from memory when it is an immediate, an absolute address or
 /// a displacement from a register or from the PC; an indexed mode, an instruction that
-/// transfers control and two operands that are the same are not.
+/// transfers control and two operands that are the same are not. The data of a `moveq`, the low
+/// byte of its operation word, is read from memory too.
 pub fn dynamic_fields(insn: &Insn, volatile: &[(u64, u64)]) -> ([Option<Field>; 2], bool) {
     let pc = u64::from(insn.pc);
     if !is_volatile(volatile, pc, pc + u64::from(insn.len)) {
@@ -76,11 +77,17 @@ pub fn dynamic_fields(insn: &Insn, volatile: &[(u64, u64)]) -> ([Option<Field>; 
     }
     let mut dynamic = [None, None];
     let supported = insn.flow == Flow::Next && insn.ops[0] != insn.ops[1];
-    if let (true, Some(fields)) = (supported, operand_fields(insn)) {
+    let fields = if insn.op == Op::Moveq {
+        Some([Some(Field { offset: 1, len: 1 }), None])
+    } else {
+        operand_fields(insn)
+    };
+    if let (true, Some(fields)) = (supported, fields) {
         for k in 0..2 {
-            let (Some(field), Operand::Ea(ea)) = (fields[k], insn.ops[k]) else { continue };
+            let Some(field) = fields[k] else { continue };
             let start = pc + u64::from(field.offset);
-            if matches!(ea, Ea::Indexed(_)) || !is_volatile(volatile, start, start + u64::from(field.len)) {
+            let indexed = matches!(insn.ops[k], Operand::Ea(Ea::Indexed(_)));
+            if indexed || !is_volatile(volatile, start, start + u64::from(field.len)) {
                 continue;
             }
             dynamic[k] = Some(field);
@@ -153,6 +160,18 @@ mod tests {
         // The operation word cannot be read at run time.
         assert_eq!(dynamic_fields(&insn, &[(0x1000, 2)]), ([None, None], true));
         assert_eq!(dynamic_fields(&insn, &[(0x1000, 4)]), ([imm, None], true));
+    }
+
+    #[test]
+    fn the_data_byte_of_a_moveq_is_dynamic() {
+        // 1000: moveq #$51,d0. The data is the low byte of the operation word.
+        let insn = decode(&[0x70, 0x51]);
+        let data = Some(Field { offset: 1, len: 1 });
+        assert_eq!(dynamic_fields(&insn, &[]), ([None, None], false));
+        assert_eq!(dynamic_fields(&insn, &[(0x1001, 1)]), ([data, None], false));
+        // The operation and the register are in the other byte, which cannot be read at run time.
+        assert_eq!(dynamic_fields(&insn, &[(0x1000, 1)]), ([None, None], true));
+        assert_eq!(dynamic_fields(&insn, &[(0x1000, 2)]), ([data, None], true));
     }
 
     #[test]

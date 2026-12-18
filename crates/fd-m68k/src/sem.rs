@@ -480,7 +480,15 @@ impl Lifter<'_, '_, '_> {
                     self.set(gpr(r), v);
                 }
                 (Operand::Quick(q), Operand::Ea(Ea::D(r))) => {
-                    let v = self.c32(q as u32);
+                    let v = match self.dynamic[0] {
+                        // The data byte, which the program rewrites: read where the instruction is.
+                        Some(field) if i.op == Op::Moveq => {
+                            let address = self.c32(i.pc.wrapping_add(u32::from(field.offset)));
+                            let byte = self.b.load(Ty::I8, address);
+                            self.b.sext(Ty::I32, byte)
+                        }
+                        _ => self.c32(q as u32),
+                    };
                     self.set(gpr(r), v);
                     self.set_logic_flags(v);
                 }
