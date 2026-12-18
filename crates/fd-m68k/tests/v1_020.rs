@@ -382,6 +382,9 @@ struct Case {
     fp: [(u16, u64); 8],
     fpctl: [u32; 3],
     seed: u64,
+    /// Bytes put in memory after the random background, on both sides: the operands of the
+    /// compare and swap and of the bounds checks, which random memory would never make equal.
+    poke: Vec<(u32, Vec<u8>)>,
 }
 
 impl Case {
@@ -390,7 +393,7 @@ impl Case {
         let ccr = rng.u32() as u8 & 0x1f;
         let fp = std::array::from_fn(|_| (rng.u32() as u16, rng.next()));
         let fpctl = std::array::from_fn(|_| rng.u32());
-        Case { insn, bytes, regs, ccr, vbr, fp, fpctl, seed: rng.next() }
+        Case { insn, bytes, regs, ccr, vbr, fp, fpctl, seed: rng.next(), poke: Vec::new() }
     }
 }
 
@@ -571,6 +574,9 @@ impl V1 {
         let regs = Self::entry_regs(case);
         self.memory.reset(case.seed);
         self.memory.write(u64::from(case.insn.pc), &case.bytes);
+        for (at, bytes) in &case.poke {
+            self.memory.write(u64::from(*at), bytes);
+        }
         self.memory.record_accesses(true);
         self.interp.run(&self.func, &regs, &mut self.memory, &mut Fill(ones), 1000, &mut self.trace);
         // The interpreter's memory is 64-bit: an access across 4 GiB does not wrap to 0 there.
@@ -681,6 +687,9 @@ impl V1 {
         bus.written.clear();
         bus.vbr = case.vbr;
         bus.mem.write(u64::from(case.insn.pc), &case.bytes);
+        for (at, bytes) in &case.poke {
+            bus.mem.write(u64::from(*at), bytes);
+        }
         core.run_mode = 0;
         core.stopped = 0;
         core.exception_processing = false;
@@ -909,6 +918,10 @@ struct Tally {
     trapped: u32,
     /// Of the checked cases, those that left V set (a multiply or divide that overflowed).
     v_set: u32,
+    /// Of the checked cases of `cas`, `cas2`, `cmp2` and `chk2`, those that left Z set (the operand
+    /// equal to the compare register or to a bound: the swap happened) and C set (cmp2 and chk2: outside the bounds; cas and cas2: a borrow).
+    z_set: u32,
+    c_set: u32,
     skipped: BTreeMap<&'static str, u32>,
     not_exact: u32,
     /// Differences that are not the lifter's, by the rule they break.
@@ -1038,6 +1051,9 @@ impl Report {
             entry.trapped += u32::from(ir.trap.is_some());
             let arithmetic = name.starts_with("mul") || name.starts_with("div");
             entry.v_set += u32::from(arithmetic && ir.trap.is_none() && ir.ccr & 2 != 0);
+            let compares = matches!(name, "cas" | "cas2" | "cmp2" | "chk2");
+            entry.z_set += u32::from(compares && ir.ccr & 4 != 0);
+            entry.c_set += u32::from(compares && ir.ccr & 1 != 0);
             for kind in mode_kinds(&case.insn) {
                 *self.modes.entry(kind).or_default() += 1;
             }
@@ -1056,13 +1072,202 @@ impl Report {
     /// A case from `bytes` (the instruction, then whatever follows) and the registers; `false` when
     /// the bytes do not decode.
     fn directed(&mut self, v1: &mut V1, rng: &mut Rng, bytes: &[u8], regs: [u32; 16]) -> bool {
+        self.directed_poked(v1, rng, bytes, regs, Vec::new())
+    }
+
+    /// As `directed`, with `poke` put in memory on both sides.
+    fn directed_poked(
+        &mut self,
+        v1: &mut V1,
+        rng: &mut Rng,
+        bytes: &[u8],
+        regs: [u32; 16],
+        poke: Vec<(u32, Vec<u8>)>,
+    ) -> bool {
         let base = v1.base();
         let pc = base + PC_OFFSET;
         let Ok(insn) = decode(bytes, pc) else { return false };
         let bytes = bytes[..usize::from(insn.len)].to_vec();
-        let case = Case::random(rng, insn, bytes, regs, VBR);
+        let mut case = Case::random(rng, insn, bytes, regs, VBR);
+        case.poke = poke;
         self.check(v1, &case, base);
         true
+    }
+}
+
+/// Where the operands of the directed compare cases live: clear of the code pages, the vector
+/// table and the stacks.
+const DATA: u32 = 0x0020_0000;
+
+/// The low `n` bytes of `value`, as they go to memory.
+fn bytes_of(value: u32, n: u32) -> Vec<u8> {
+    value.to_be_bytes()[4 - n as usize..].to_vec()
+}
+
+fn size_mask(n: u32) -> u32 {
+    if n == 4 { u32::MAX } else { (1 << (8 * n)) - 1 }
+}
+
+fn random_registers(rng: &mut Rng) -> [u32; 16] {
+    let mut regs = [0u32; 16];
+    for r in &mut regs {
+        *r = rng.reg();
+    }
+    regs[15] &= !1;
+    regs
+}
+
+/// The memory operand next to a register value: the same, the same in the low bytes only, one bit
+/// off, or unrelated. Random memory would hardly ever make `cas` or `cas2` swap.
+fn operand_near(rng: &mut Rng, register: &mut u32, n: u32) -> u32 {
+    let mask = size_mask(n);
+    match rng.u32() % 6 {
+        0 | 1 => *register & mask,
+        2 => {
+            *register ^= rng.u32() & !mask;
+            *register & mask
+        }
+        3 => (*register & mask) ^ (1 << (rng.u32() % (8 * n))),
+        4 => rng.u32() & mask,
+        _ => EDGES[rng.u32() as usize % EDGES.len()] & mask,
+    }
+}
+
+/// `cas` on a byte, a word and a long, in every memory mode it has, with the operand equal to `Dc`
+/// or not by a little, and `Du` the same register as `Dc` or another one.
+fn compare_and_swap_edges(report: &mut Report, v1: &mut V1, rng: &mut Rng, rounds: u32) {
+    for _ in 0..rounds {
+        for (size_bits, n) in [(0x0a00u16, 1u32), (0x0c00, 2), (0x0e00, 4)] {
+            for mode in 0..5 {
+                let an = if rng.u32() & 3 == 0 { 7 } else { (rng.u32() % 7) as usize };
+                let (dc, du) = ((rng.u32() % 8) as usize, (rng.u32() % 8) as usize);
+                let mut regs = random_registers(rng);
+                let start = DATA + 0x1000 + (rng.u32() & 0xf);
+                regs[8 + an] = start;
+                let step = if n == 1 && an == 7 { 2 } else { n };
+                let displacement = (rng.u32() % 65) as i16 - 32;
+                let mut bytes = Vec::new();
+                let (ea, at, tail): (u16, u32, Vec<u8>) = match mode {
+                    0 => (0x10 | an as u16, start, vec![]),
+                    1 => (0x18 | an as u16, start, vec![]),
+                    2 => (0x20 | an as u16, start - step, vec![]),
+                    3 => (
+                        0x28 | an as u16,
+                        start.wrapping_add(displacement as u32),
+                        displacement.to_be_bytes().to_vec(),
+                    ),
+                    _ => {
+                        let at = DATA + 0x2000 + (rng.u32() & 0xf);
+                        (0x39, at, at.to_be_bytes().to_vec())
+                    }
+                };
+                bytes.extend((0x00c0 | size_bits | ea).to_be_bytes());
+                bytes.extend(((du << 6 | dc) as u16).to_be_bytes());
+                bytes.extend(tail);
+                let operand = operand_near(rng, &mut regs[dc], n);
+                report.directed_poked(v1, rng, &bytes, regs, vec![(at, bytes_of(operand, n))]);
+            }
+        }
+    }
+}
+
+/// `cas2` on words and longs: two operands, each equal to its `Dc` or not, the address registers
+/// data or address registers, the two addresses the same, near each other or apart, and compare and
+/// update registers that overlap.
+fn compare_and_swap_pair_edges(report: &mut Report, v1: &mut V1, rng: &mut Rng, rounds: u32) {
+    for _ in 0..rounds * 4 {
+        for (opword, n) in [(0x0cfcu16, 2u32), (0x0efc, 4)] {
+            let dc1 = rng.u32() as usize % 8;
+            let mut dc2 = rng.u32() as usize % 8;
+            // One time in eight the two compare registers are the same: unknown, counted.
+            if rng.u32() & 7 != 0 && dc2 == dc1 {
+                dc2 = (dc2 + 1) % 8;
+            }
+            let (du1, du2) = (rng.u32() as usize % 8, rng.u32() as usize % 8);
+            let rn1 = rng.u32() as usize % 16;
+            let rn2 = if rng.u32() & 7 == 0 { rn1 } else { rng.u32() as usize % 16 };
+            let mut regs = random_registers(rng);
+            let first = DATA + 0x4000 + (rng.u32() & 0xf);
+            let apart = [0, 1, 2, 4, 8, 0x100, 0x101][rng.u32() as usize % 7];
+            regs[rn1] = first;
+            regs[rn2] = first + apart;
+            let (at1, at2) = (regs[rn1], regs[rn2]);
+            let operand1 = operand_near(rng, &mut regs[dc1], n);
+            let operand2 = operand_near(rng, &mut regs[dc2], n);
+            let ext = |rn: usize, du: usize, dc: usize| ((rn << 12 | du << 6 | dc) as u16).to_be_bytes();
+            let mut bytes = opword.to_be_bytes().to_vec();
+            bytes.extend(ext(rn1, du1, dc1));
+            bytes.extend(ext(rn2, du2, dc2));
+            let poke = vec![(at1, bytes_of(operand1, n)), (at2, bytes_of(operand2, n))];
+            report.directed_poked(v1, rng, &bytes, regs, poke);
+        }
+    }
+}
+
+/// `cmp2` and `chk2` of every size against a data and an address register, with the register on a
+/// bound, next to it, between and outside, and the bounds in either order.
+fn bounds_edges(report: &mut Report, v1: &mut V1, rng: &mut Rng, rounds: u32) {
+    for _ in 0..rounds * 4 {
+        for (size_bits, n) in [(0x0000u16, 1u32), (0x0200, 2), (0x0400, 4)] {
+            for chk in [0u16, 0x0800] {
+                let mask = size_mask(n);
+                let register = rng.u32() as usize % 16;
+                let mut an = rng.u32() as usize % 8;
+                if register >= 8 && register - 8 == an {
+                    an = (an + 1) % 8;
+                }
+                let mut regs = random_registers(rng);
+                let start = DATA + 0x6000 + (rng.u32() & 0xf);
+                regs[8 + an] = start;
+                let pool =
+                    [0, 1, mask, mask >> 1, (mask >> 1) + 1, mask - 1, (mask >> 1) - 1, rng.u32() & mask];
+                let lower = pool[rng.u32() as usize % pool.len()];
+                let upper = if rng.u32() & 3 == 0 { lower } else { pool[rng.u32() as usize % pool.len()] };
+                let near = |rng: &mut Rng| match rng.u32() % 8 {
+                    0 => lower,
+                    1 => upper,
+                    2 => lower.wrapping_add(1),
+                    3 => lower.wrapping_sub(1),
+                    4 => upper.wrapping_add(1),
+                    5 => upper.wrapping_sub(1),
+                    6 => rng.u32(),
+                    _ => lower.wrapping_add(upper) / 2,
+                } & mask;
+                let value = near(rng);
+                regs[register] = if register < 8 {
+                    // Only the low bytes of a data register count.
+                    (rng.u32() & !mask) | value
+                } else {
+                    match rng.u32() % 3 {
+                        0 => value,
+                        1 => match n {
+                            1 => value as u8 as i8 as i32 as u32,
+                            2 => value as u16 as i16 as i32 as u32,
+                            _ => value,
+                        },
+                        _ => rng.reg(),
+                    }
+                };
+                let displacement = (rng.u32() % 65) as i16 - 32;
+                let (ea, at, tail): (u16, u32, Vec<u8>) = match rng.u32() % 3 {
+                    0 => (0x10 | an as u16, start, vec![]),
+                    1 => (
+                        0x28 | an as u16,
+                        start.wrapping_add(displacement as u32),
+                        displacement.to_be_bytes().to_vec(),
+                    ),
+                    _ => {
+                        let at = DATA + 0x7000 + (rng.u32() & 0xf);
+                        (0x39, at, at.to_be_bytes().to_vec())
+                    }
+                };
+                let mut bytes = (0x00c0 | size_bits | ea).to_be_bytes().to_vec();
+                bytes.extend(((register as u16) << 12 | chk).to_be_bytes());
+                bytes.extend(tail);
+                let poke = vec![(at, bytes_of(lower, n)), (at + n, bytes_of(upper, n))];
+                report.directed_poked(v1, rng, &bytes, regs, poke);
+            }
+        }
     }
 }
 
@@ -1152,19 +1357,25 @@ fn every_68020_form_against_m68k() {
     }
     if filter.is_none() {
         arithmetic_edges(&mut report, &mut v1, &mut rng);
+        // The register sweep of the compare and swap and of the bounds checks scales with the variants.
+        compare_and_swap_edges(&mut report, &mut v1, &mut rng, variants * 8);
+        compare_and_swap_pair_edges(&mut report, &mut v1, &mut rng, variants * 8);
+        bounds_edges(&mut report, &mut v1, &mut rng, variants * 8);
     }
     std::panic::set_hook(hook);
     println!(
-        "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8}  skipped",
-        "op", "checked", "trapped", "v set", "unknown", "errors"
+        "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  skipped",
+        "op", "checked", "trapped", "v set", "z set", "c set", "unknown", "errors"
     );
     for (name, t) in &report.tally {
         let skipped: Vec<String> = t.skipped.iter().map(|(why, n)| format!("{n} {why}")).collect();
         println!(
-            "{name:<10} {:>8} {:>8} {:>8} {:>8} {:>8}  {}",
+            "{name:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  {}",
             t.checked,
             t.trapped,
             t.v_set,
+            t.z_set,
+            t.c_set,
             t.not_exact,
             report.error_ops.get(name).copied().unwrap_or(0),
             skipped.join(", ")

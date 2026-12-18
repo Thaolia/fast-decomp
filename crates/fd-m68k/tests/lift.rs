@@ -61,12 +61,8 @@ fn run_one(bytes: &[u8], regs: &[(RegId, u32)], mem: &[(u32, u32)]) -> (RegState
     )
 }
 
-/// As `run_one`, with the registers set by `prepare` (any width) and the memory given as bytes.
-fn run_with(
-    bytes: &[u8],
-    prepare: impl FnOnce(&mut RegState),
-    mem: &[(u32, Vec<u8>)],
-) -> (RegState, Memory, EventKind) {
+/// Lifts the one instruction `bytes` at $10000, followed by `illegal`.
+fn lift_one(bytes: &[u8]) -> (Function, LiftScratch) {
     let pc = 0x10000u32;
     let insn = fd_m68k::decode(bytes, pc).expect("the instruction decodes");
     assert_eq!(usize::from(insn.len), bytes.len(), "the whole encoding is one instruction");
@@ -85,6 +81,16 @@ fn run_with(
     let code = CodeSlice { base: Va(u64::from(pc)), bytes: &code };
     lift(&graph, &code, &AMIGAOS, &LiftOptions::default(), &mut func, &mut scratch);
     fd_ir::verify(&func).expect("the lifted IR verifies");
+    (func, scratch)
+}
+
+/// As `run_one`, with the registers set by `prepare` (any width) and the memory given as bytes.
+fn run_with(
+    bytes: &[u8],
+    prepare: impl FnOnce(&mut RegState),
+    mem: &[(u32, Vec<u8>)],
+) -> (RegState, Memory, EventKind) {
+    let (func, scratch) = lift_one(bytes);
     assert!(scratch.unlifted().is_empty(), "lifted exactly: {:?}", scratch.unlifted());
 
     let mut state = RegState::zeroed(&ISA);
@@ -557,4 +563,308 @@ fn fmovem_of_control_registers_is_in_the_order_fpcr_fpsr_fpiar() {
         ],
     );
     assert_eq!((reg(&out, FPCR), reg(&out, FPSR), reg(&out, FPIAR)), (0x10, 0x20, 0x33));
+}
+
+// ---- cmp2, chk2, cas, cas2, pack, unpk, trapcc: worked out by hand from the 68020 User's Manual ----
+
+const XF: RegId = RegId(16);
+const D4: RegId = RegId(4);
+
+/// The flags Z and C after a `cmp2` or `chk2` (N and V are undefined).
+fn zc(out: &RegState) -> (u64, u64) {
+    (reg(out, ZF), reg(out, CF))
+}
+
+/// `cmp2.b (a0),d1`: the bounds are the two bytes at the address, lower first. Only the low byte
+/// of a data register is compared; Z says the register equals a bound, C that it is outside.
+#[test]
+fn cmp2_byte_in_a_data_register() {
+    let cmp2 = [0x00, 0xd0, 0x10, 0x00];
+    let run = |bounds: u32, d1: u32| zc(&run_one(&cmp2, &[(A0, A0_), (D1, d1)], &[(A0_, bounds)]).0);
+    // 0x10 to 0x20.
+    assert_eq!(run(0x1020_0000, 0x15), (0, 0));
+    assert_eq!(run(0x1020_0000, 0x10), (1, 0));
+    assert_eq!(run(0x1020_0000, 0x20), (1, 0));
+    assert_eq!(run(0x1020_0000, 0x0f), (0, 1));
+    assert_eq!(run(0x1020_0000, 0x21), (0, 1));
+    assert_eq!(run(0x1020_0000, 0xffff_ff15), (0, 0), "the upper bits of the register do not count");
+    // -16 to 16: a negative lower bound.
+    assert_eq!(run(0xf010_0000, 0), (0, 0));
+    assert_eq!(run(0xf010_0000, 0xf0), (1, 0));
+    assert_eq!(run(0xf010_0000, 0x7f), (0, 1));
+    assert_eq!(run(0xf010_0000, 0x80), (0, 1));
+    // The lower bound above the upper one (0x20, 0x10): the range wraps around, only what lies
+    // between the bounds is outside.
+    assert_eq!(run(0x2010_0000, 0x18), (0, 1));
+    assert_eq!(run(0x2010_0000, 0x30), (0, 0));
+    assert_eq!(run(0x2010_0000, 0x05), (0, 0));
+    assert_eq!(run(0x2010_0000, 0x20), (1, 0));
+    assert_eq!(run(0x2010_0000, 0x10), (1, 0));
+}
+
+/// `cmp2.b (a0),a1`: an address register is compared whole, against the bounds sign-extended to 32
+/// bits; `cmp2.w`/`cmp2.l (a0),d1` read two words or two longs.
+#[test]
+fn cmp2_in_an_address_register_and_the_other_sizes() {
+    let on_a1 = [0x00, 0xd0, 0x90, 0x00];
+    // -128 to 127.
+    let bounds = 0x807f_0000;
+    let run = |a1: u32| zc(&run_one(&on_a1, &[(A0, A0_), (A1, a1)], &[(A0_, bounds)]).0);
+    assert_eq!(run(0xffff_ff85), (0, 0));
+    assert_eq!(run(0x0000_0085), (0, 1), "133 is above 127");
+    assert_eq!(run(0x7f), (1, 0));
+    assert_eq!(run(0xffff_ff80), (1, 0));
+    assert_eq!(run(0xffff_ff7f), (0, 1), "-129 is below -128");
+    // The same bounds on d1 = 0x85 cover every byte.
+    let on_d1 = [0x00, 0xd0, 0x10, 0x00];
+    assert_eq!(zc(&run_one(&on_d1, &[(A0, A0_), (D1, 0x85)], &[(A0_, bounds)]).0), (0, 0));
+    // cmp2.w (a0),d1: -16 to 16.
+    let word = [0x02, 0xd0, 0x10, 0x00];
+    let run = |d1: u32| zc(&run_one(&word, &[(A0, A0_), (D1, d1)], &[(A0_, 0xfff0_0010)]).0);
+    assert_eq!(run(0xffff_fff8), (0, 0));
+    assert_eq!(run(0x0011), (0, 1));
+    assert_eq!(run(0x8000), (0, 1));
+    assert_eq!(run(0x1_0010), (1, 0));
+    // cmp2.l (a0),d1: -16 to 16.
+    let long = [0x04, 0xd0, 0x10, 0x00];
+    let run = |d1: u32| zc(&run_one(&long, &[(A0, A0_), (D1, d1)], &[(A0_, 0xffff_fff0), (A0_ + 4, 0x10)]).0);
+    assert_eq!(run(0), (0, 0));
+    assert_eq!(run(0x7fff_ffff), (0, 1));
+    assert_eq!(run(0x8000_0000), (0, 1));
+    assert_eq!(run(0xffff_fff0), (1, 0));
+}
+
+/// `chk2.b (a0),d1` takes the CHK exception (the one of `chk`) when the register is outside the
+/// bounds, with C set; inside, it runs on and only sets Z and C.
+#[test]
+fn chk2_traps_outside_the_bounds() {
+    let chk2 = [0x00, 0xd0, 0x18, 0x00];
+    let (out, _, end) = run_one(&chk2, &[(A0, A0_), (D1, 0x21)], &[(A0_, 0x1020_0000)]);
+    assert_eq!(end, EventKind::Trap(TrapKind::BoundRange));
+    assert_eq!(zc(&out), (0, 1));
+    let (out, _, end) = run_one(&chk2, &[(A0, A0_), (D1, 0x20)], &[(A0_, 0x1020_0000)]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode), "on the bound: runs on");
+    assert_eq!(zc(&out), (1, 0));
+    let (_, _, end) = run_one(&chk2, &[(A0, A0_), (D1, 0x05)], &[(A0_, 0x1020_0000)]);
+    assert_eq!(end, EventKind::Trap(TrapKind::BoundRange));
+    // chk2.l (a0),a1 with the bounds 100 and 200.
+    let long = [0x04, 0xd0, 0x98, 0x00];
+    let bounds = [(A0_, 100), (A0_ + 4, 200)];
+    let (_, _, end) = run_one(&long, &[(A0, A0_), (A1, 150)], &bounds);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    let (_, _, end) = run_one(&long, &[(A0, A0_), (A1, 201)], &bounds);
+    assert_eq!(end, EventKind::Trap(TrapKind::BoundRange));
+}
+
+/// `cas.l d1,d2,(a0)`: the operand minus Dc sets the flags as `cmp`; equal, Du goes to memory,
+/// else the operand goes to Dc. X is not touched.
+#[test]
+fn cas_long() {
+    let cas = [0x0e, 0xd0, 0x00, 0x81];
+    let (out, mut memory, _) = run_one(&cas, &[(A0, A0_), (D1, 5), (D2, 0x1234), (XF, 1)], &[(A0_, 5)]);
+    assert_eq!(long_at(&mut memory, A0_), 0x1234);
+    assert_eq!(reg(&out, D1), 5);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF), reg(&out, CF), reg(&out, XF)), (0, 1, 0, 0, 1));
+    // 3 - 5 = -2: Dc takes 3, memory stays, N and the borrow are set.
+    let (out, mut memory, _) = run_one(&cas, &[(A0, A0_), (D1, 5), (D2, 0x1234)], &[(A0_, 3)]);
+    assert_eq!(long_at(&mut memory, A0_), 3);
+    assert_eq!(reg(&out, D1), 3);
+    assert_eq!(reg(&out, D2), 0x1234);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF), reg(&out, CF)), (1, 0, 0, 1));
+    // 0x80000000 - 1 overflows.
+    let (out, _, _) = run_one(&cas, &[(A0, A0_), (D1, 1), (D2, 0)], &[(A0_, 0x8000_0000)]);
+    assert_eq!(reg(&out, D1), 0x8000_0000);
+    assert_eq!((reg(&out, NF), reg(&out, ZF), reg(&out, VF), reg(&out, CF)), (0, 0, 1, 0));
+}
+
+/// `cas.b` and `cas.w` compare and move only the low byte or word of the data registers; with
+/// `(a0)+` the register moves on by the size whichever way the compare went.
+#[test]
+fn cas_byte_and_word() {
+    let cas = [0x0a, 0xd0, 0x00, 0x81];
+    let regs = [(A0, A0_), (D1, 0xaabb_cc05), (D2, 0x1122_3344)];
+    let (out, mut memory, _) = run_one(&cas, &regs, &[(A0_, 0x0506_0708)]);
+    assert_eq!(long_at(&mut memory, A0_), 0x4406_0708, "only the byte is written");
+    assert_eq!(reg(&out, D1), 0xaabb_cc05);
+    assert_eq!(reg(&out, ZF), 1);
+    let (out, mut memory, _) = run_one(&cas, &regs, &[(A0_, 0x0f06_0708)]);
+    assert_eq!(long_at(&mut memory, A0_), 0x0f06_0708);
+    assert_eq!(reg(&out, D1), 0xaabb_cc0f, "only the low byte of Dc is loaded");
+    assert_eq!(reg(&out, D2), 0x1122_3344);
+    // cas.w d1,d2,(a0)+
+    let word = [0x0c, 0xd8, 0x00, 0x81];
+    let regs = [(A0, A0_), (D1, 0xaabb_0506), (D2, 0x1122_3344)];
+    let (out, mut memory, _) = run_one(&word, &regs, &[(A0_, 0x0506_0708)]);
+    assert_eq!((reg(&out, A0), reg(&out, ZF)), (u64::from(A0_ + 2), 1));
+    assert_eq!(long_at(&mut memory, A0_), 0x3344_0708);
+    let (out, _, _) = run_one(&word, &regs, &[(A0_, 0x0507_0708)]);
+    assert_eq!((reg(&out, A0), reg(&out, ZF)), (u64::from(A0_ + 2), 0));
+    assert_eq!(reg(&out, D1), 0xaabb_0507);
+}
+
+/// `cas2.l d1:d2,d3:d4,(a0):(a1)`: both operands are compared with their Dc; only when both are
+/// equal are the Du stored; otherwise both operands go to the Dc. The flags are those of the second
+/// compare when the first one was equal, else of the first.
+#[test]
+fn cas2_long() {
+    let cas2 = [0x0e, 0xfc, 0x80, 0xc1, 0x91, 0x02];
+    let mem = [(A0_, 0xa), (0x3000, 0xb)];
+    let regs = |d1: u32, d2: u32| [(A0, A0_), (A1, 0x3000), (D1, d1), (D2, d2), (D3, 0x111), (D4, 0x222)];
+    let flags = |out: &RegState| (reg(out, NF), reg(out, ZF), reg(out, VF), reg(out, CF));
+    // Both equal: the updates are stored, the compare registers stay.
+    let (out, mut memory, _) = run_one(&cas2, &regs(0xa, 0xb), &mem);
+    assert_eq!((long_at(&mut memory, A0_), long_at(&mut memory, 0x3000)), (0x111, 0x222));
+    assert_eq!((reg(&out, D1), reg(&out, D2)), (0xa, 0xb));
+    assert_eq!(flags(&out), (0, 1, 0, 0));
+    // The first differs (0xa - 9 = 1): nothing is stored, both Dc are loaded.
+    let (out, mut memory, _) = run_one(&cas2, &regs(9, 0x77), &mem);
+    assert_eq!((long_at(&mut memory, A0_), long_at(&mut memory, 0x3000)), (0xa, 0xb));
+    assert_eq!((reg(&out, D1), reg(&out, D2)), (0xa, 0xb));
+    assert_eq!(flags(&out), (0, 0, 0, 0));
+    // The first is equal, the second differs (0xb - 0xc = -1): the flags are the second's.
+    let (out, mut memory, _) = run_one(&cas2, &regs(0xa, 0xc), &mem);
+    assert_eq!((long_at(&mut memory, A0_), long_at(&mut memory, 0x3000)), (0xa, 0xb));
+    assert_eq!((reg(&out, D1), reg(&out, D2)), (0xa, 0xb));
+    assert_eq!(flags(&out), (1, 0, 0, 1));
+}
+
+/// `cas2.w` works on words and leaves the upper half of the data registers alone; with the same
+/// register as both compare registers the order of the two loads decides which value is kept, which
+/// the manual leaves open and the two processor generations of the emulator do differently: that
+/// form stays `Unknown`.
+#[test]
+fn cas2_word_and_the_open_case() {
+    let cas2 = [0x0c, 0xfc, 0x80, 0xc1, 0x91, 0x02];
+    let (out, mut memory, _) = run_one(
+        &cas2,
+        &[
+            (A0, A0_),
+            (A1, 0x3000),
+            (D1, 0xaaaa_0001),
+            (D2, 0xbbbb_0002),
+            (D3, 0x1111_1111),
+            (D4, 0x2222_2222),
+        ],
+        &[(A0_, 0x0001_0000), (0x3000, 0x0002_0000)],
+    );
+    assert_eq!(long_at(&mut memory, A0_), 0x1111_0000);
+    assert_eq!(long_at(&mut memory, 0x3000), 0x2222_0000);
+    assert_eq!((reg(&out, D1), reg(&out, D2)), (0xaaaa_0001, 0xbbbb_0002));
+    // cas2.l d1:d1,d3:d4,(a0):(a1)
+    let same = [0x0e, 0xfc, 0x80, 0xc1, 0x91, 0x01];
+    let (_, scratch) = lift_one(&same);
+    assert_eq!(scratch.unlifted(), [("cas2", 1)]);
+}
+
+/// `pack d0,d1,#adj` adds the adjustment to the low word of the source, then packs bits 11 to 8 and
+/// 3 to 0 into the low byte of the destination; the condition codes are not touched.
+#[test]
+fn pack_between_data_registers() {
+    let pack = [0x83, 0x40, 0x00, 0x01];
+    let (out, _, _) = run_one(&pack, &[(D0, 0x0000_0a0b), (D1, 0xaabb_ccdd), (ZF, 1), (CF, 1)], &[]);
+    assert_eq!(reg(&out, D1), 0xaabb_ccac);
+    assert_eq!((reg(&out, ZF), reg(&out, CF), reg(&out, NF)), (1, 1, 0));
+    // The carry out of bit 15 of the sum and the upper half of the source are ignored.
+    let (out, _, _) = run_one(&pack, &[(D0, 0xffff_ffff), (D1, 0xaabb_ccdd)], &[]);
+    assert_eq!(reg(&out, D1), 0xaabb_cc00);
+    // "35" in ASCII with the adjustment -0x30 (0xffd0): 0x3335 + 0xffd0 wraps to 0x3305 in 16 bits.
+    let ascii = [0x83, 0x40, 0xff, 0xd0];
+    let (out, _, _) = run_one(&ascii, &[(D0, 0x3335), (D1, 0)], &[]);
+    assert_eq!(reg(&out, D1), 0x35);
+}
+
+/// `pack -(a0),-(a1),#0` reads a word and writes a byte; a byte written below `a7` steps it by two.
+#[test]
+fn pack_between_predecrements() {
+    let pack = [0x83, 0x48, 0x00, 0x00];
+    let (out, mut memory, _) =
+        run_one(&pack, &[(A0, A0_ + 2), (A1, 0x3001)], &[(A0_, 0x3335_0000), (0x3000, 0x99aa_bbcc)]);
+    assert_eq!((reg(&out, A0), reg(&out, A1)), (u64::from(A0_), 0x3000));
+    assert_eq!(long_at(&mut memory, 0x3000), 0x35aa_bbcc);
+    // pack -(a0),-(a7),#0
+    let to_sp = [0x8f, 0x48, 0x00, 0x00];
+    let (out, mut memory, _) =
+        run_one(&to_sp, &[(A0, A0_ + 2), (SP, 0x3000)], &[(A0_, 0x3335_0000), (0x2ffc, 0x99aa_bbcc)]);
+    assert_eq!(reg(&out, SP), 0x2ffe);
+    assert_eq!(long_at(&mut memory, 0x2ffc), 0x99aa_35cc);
+}
+
+/// `unpk d0,d1,#adj` spreads the two digits of the low byte of the source into bits 11 to 8 and 3 to
+/// 0 of a word, adds the adjustment, and puts the word in the low half of the destination.
+#[test]
+fn unpk_between_data_registers() {
+    let unpk = [0x83, 0x80, 0x30, 0x30];
+    let (out, _, _) = run_one(&unpk, &[(D0, 0xffff_ff45), (D1, 0xaabb_ccdd), (ZF, 1)], &[]);
+    assert_eq!(reg(&out, D1), 0xaabb_3435);
+    assert_eq!(reg(&out, ZF), 1);
+    // 0x0f0f + 0xf0f1 wraps in 16 bits to zero.
+    let wrap = [0x83, 0x80, 0xf0, 0xf1];
+    let (out, _, _) = run_one(&wrap, &[(D0, 0xff), (D1, 0xaabb_ccdd)], &[]);
+    assert_eq!(reg(&out, D1), 0xaabb_0000);
+}
+
+/// `unpk -(a0),-(a1),#$3030` reads a byte and writes a word; a byte read below `a7` steps it by two.
+#[test]
+fn unpk_between_predecrements() {
+    let unpk = [0x83, 0x88, 0x30, 0x30];
+    let (out, mut memory, _) =
+        run_one(&unpk, &[(A0, A0_ + 1), (A1, 0x3004)], &[(A0_, 0x4500_0000), (0x3000, 0x1111_2222)]);
+    assert_eq!((reg(&out, A0), reg(&out, A1)), (u64::from(A0_), 0x3002));
+    assert_eq!(long_at(&mut memory, 0x3000), 0x1111_3435);
+    // unpk -(a7),-(a1),#$3030
+    let from_sp = [0x83, 0x8f, 0x30, 0x30];
+    let (out, mut memory, _) =
+        run_one(&from_sp, &[(SP, A0_ + 2), (A1, 0x3004)], &[(A0_, 0x4500_0000), (0x3000, 0x1111_2222)]);
+    assert_eq!((reg(&out, SP), reg(&out, A1)), (u64::from(A0_), 0x3002));
+    assert_eq!(long_at(&mut memory, 0x3000), 0x1111_3435);
+}
+
+/// `trapeq`, `trapne.w #d`, `trapne.l #d`, `trapt`, `trapf`: the exception of `trapv` (vector 7)
+/// when the condition holds, else the next instruction; the operand words are skipped.
+#[test]
+fn trapcc_traps_when_the_condition_holds() {
+    let trapeq = [0x57, 0xfc];
+    let (_, _, end) = run_one(&trapeq, &[(ZF, 1)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::Overflow));
+    let (_, _, end) = run_one(&trapeq, &[(ZF, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    let trapne_w = [0x56, 0xfa, 0x12, 0x34];
+    let (_, _, end) = run_one(&trapne_w, &[(ZF, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::Overflow));
+    let (_, _, end) = run_one(&trapne_w, &[(ZF, 1)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    let trapne_l = [0x56, 0xfb, 0x12, 0x34, 0x56, 0x78];
+    let (_, _, end) = run_one(&trapne_l, &[(ZF, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::Overflow));
+    let (_, _, end) = run_one(&trapne_l, &[(ZF, 1)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    // traphi: C and Z both clear.
+    let traphi = [0x52, 0xfc];
+    let (_, _, end) = run_one(&traphi, &[(CF, 0), (ZF, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::Overflow));
+    let (_, _, end) = run_one(&traphi, &[(CF, 1), (ZF, 0)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    // trapt always, trapf never.
+    let (_, _, end) = run_one(&[0x50, 0xfc], &[], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::Overflow));
+    let (_, _, end) = run_one(&[0x51, 0xfa, 0x00, 0x01], &[], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+}
+
+/// What stays `Unknown`, and why: `bkpt` runs a breakpoint acknowledge cycle whose outcome the
+/// hardware around the processor decides; `bfffo` of a register with a register offset and the
+/// 64-bit multiplies and divides with the same register at both ends leave a result the manual
+/// does not define.
+#[test]
+fn what_stays_unknown() {
+    // bkpt #1, bfffo d0{d2:8},d1, mulu.l d3,d4:d4, divu.l d3,d4:d4
+    for (bytes, name) in [
+        (&[0x48, 0x49][..], "bkpt"),
+        (&[0xed, 0xc0, 0x18, 0x88][..], "bfffo"),
+        (&[0x4c, 0x03, 0x44, 0x04][..], "mulu"),
+        (&[0x4c, 0x43, 0x44, 0x04][..], "divu"),
+    ] {
+        let (_, scratch) = lift_one(bytes);
+        assert_eq!(scratch.unlifted(), [(name, 1)], "{name}");
+    }
 }

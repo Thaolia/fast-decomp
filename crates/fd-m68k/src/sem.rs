@@ -811,6 +811,15 @@ impl Lifter<'_, '_, '_> {
                 let v = self.get(regs::VF);
                 self.b.trap_if(v, TrapKind::Overflow);
             }
+            // The operand words of `trapcc.w`/`trapcc.l` are skipped, not read.
+            Op::Trapcc => {
+                let holds = self.cond(i.cond);
+                self.b.trap_if(holds, TrapKind::Overflow);
+            }
+            Op::Cmp2 | Op::Chk2 => return self.bounds_check(i),
+            Op::Cas => return self.compare_and_swap(i),
+            Op::Cas2 => return self.compare_and_swap_pair(i),
+            Op::Pack | Op::Unpk => return self.pack(i),
             _ => return false,
         }
         true
@@ -892,11 +901,181 @@ impl Lifter<'_, '_, '_> {
 
     /// The flags of `cmp d, s` (`d - s`); X is not changed.
     fn compare(&mut self, d: Inst, s: Inst) {
+        let [n, z, v, c] = self.compare_flags(d, s);
+        self.set_flag(regs::NF, n);
+        self.set_flag(regs::ZF, z);
+        self.set_flag(regs::VF, v);
+        self.set_flag(regs::CF, c);
+    }
+
+    /// N, Z, V and C of `d - s`, without setting them.
+    fn compare_flags(&mut self, d: Inst, s: Inst) -> [Inst; 4] {
         let no = self.bool_const(false);
         let r_value = self.b.sub(d, s);
         let borrow = self.b.sub_borrow(d, s, no);
         let overflow = self.b.sub_overflow(d, s, no);
-        self.arith_flags(r_value, borrow, overflow, false, false);
+        let n = self.sign(r_value);
+        let z = self.is_zero(r_value);
+        [n, z, overflow, borrow]
+    }
+
+    /// `cmp2`/`chk2 <ea>,Rn`: the bounds are the two values at the address, lower first. Z is set when
+    /// `Rn` equals a bound, C when it is outside them, N and V are undefined, X is not changed.
+    /// A data register is compared at the size of the operation (its low byte or word); an address
+    /// register whole, against the bounds sign-extended to 32 bits. The test is the one the chip
+    /// makes for both signed and unsigned bounds: `Rn` is outside when `Rn - lower` is above
+    /// `upper - lower` as an unsigned number, so a lower bound above the upper one wraps the range
+    /// around and only the values strictly between them are outside. `chk2` then takes the `chk`
+    /// exception when C is set, after the flags are set (the frame holds them).
+    fn bounds_check(&mut self, i: Insn) -> bool {
+        let (Some(ea), Operand::Ea(Ea::D(r) | Ea::A(r))) = (Self::ea_of(i.ops[0]), i.ops[1]) else {
+            return false;
+        };
+        let size = i.size;
+        let base = self.address_of(ea);
+        let step = self.c32(size.bytes());
+        let upper_at = self.b.add(base, step);
+        let lower = self.b.load(ty_of(size), base);
+        let upper = self.b.load(ty_of(size), upper_at);
+        let (value, lower, upper) = if r >= 8 {
+            let value = self.get(gpr(r));
+            (value, self.widen(lower), self.widen(upper))
+        } else {
+            (self.reg_read(r, size), lower, upper)
+        };
+        let below = self.b.sub(value, lower);
+        let span = self.b.sub(upper, lower);
+        let out = self.b.icmp(IntCC::Ugt, below, span);
+        let at_lower = self.b.icmp(IntCC::Eq, value, lower);
+        let at_upper = self.b.icmp(IntCC::Eq, value, upper);
+        let on_bound = self.b.or(at_lower, at_upper);
+        self.set_flag(regs::ZF, on_bound);
+        self.set_flag(regs::CF, out);
+        for reg in [regs::NF, regs::VF] {
+            let u = self.undef_flag();
+            self.set_flag(reg, u);
+        }
+        if i.op == Op::Chk2 {
+            self.b.trap_if(out, TrapKind::BoundRange);
+        }
+        true
+    }
+
+    /// `cas Dc,Du,<ea>`: the flags are those of `cmp Dc,<ea>`; when the operand equals `Dc`, `Du` is
+    /// stored in it, else the operand is loaded into `Dc`. The IR has no atomic read-modify-write
+    /// and no conditional store: the operand is read, then stored back with `Du` or with its own
+    /// value (the emulator's 68040 writes it back too), in the single-threaded model of the IR.
+    fn compare_and_swap(&mut self, i: Insn) -> bool {
+        let (Operand::Ea(Ea::D(dc)), Operand::Ea(Ea::D(du)), Operand::Ea(ea)) =
+            (i.ops[0], i.ops[1], i.ops[2])
+        else {
+            return false;
+        };
+        let size = i.size;
+        let loc = self.resolve(ea, size);
+        let operand = self.read(loc, size);
+        let compare = self.reg_read(dc, size);
+        let update = self.reg_read(du, size);
+        self.compare(operand, compare);
+        let equal = self.b.icmp(IntCC::Eq, operand, compare);
+        let stored = self.b.select(equal, update, operand);
+        self.write(loc, size, stored);
+        let loaded = self.b.select(equal, compare, operand);
+        self.d_write(dc, size, loaded);
+        true
+    }
+
+    /// `cas2 Dc1:Dc2,Du1:Du2,(Rn1):(Rn2)`: both operands are read and compared with their `Dc`, the
+    /// second only when the first is equal. When both are equal `Du1` and `Du2` are stored, else both
+    /// operands are loaded into `Dc1` and `Dc2`. The flags are those of the last compare made. Atomicity
+    /// is not modelled, as for `cas`. With the same register as `Dc1` and `Dc2` the value the register
+    /// keeps depends on the order of the two loads, which the manual does not give and the emulator
+    /// takes the other way round on the 68040: that form stays unknown.
+    fn compare_and_swap_pair(&mut self, i: Insn) -> bool {
+        let (Operand::Pair(dc1, dc2), Operand::Pair(du1, du2), Operand::IndPair(rn1, rn2)) =
+            (i.ops[0], i.ops[1], i.ops[2])
+        else {
+            return false;
+        };
+        if dc1 == dc2 {
+            return false;
+        }
+        let size = i.size;
+        let ty = ty_of(size);
+        let first = self.get(gpr(rn1));
+        let second = self.get(gpr(rn2));
+        let operand1 = self.b.load(ty, first);
+        let operand2 = self.b.load(ty, second);
+        let compare1 = self.reg_read(dc1, size);
+        let compare2 = self.reg_read(dc2, size);
+        let update1 = self.reg_read(du1, size);
+        let update2 = self.reg_read(du2, size);
+        let flags1 = self.compare_flags(operand1, compare1);
+        let flags2 = self.compare_flags(operand2, compare2);
+        let equal1 = self.b.icmp(IntCC::Eq, operand1, compare1);
+        let equal2 = self.b.icmp(IntCC::Eq, operand2, compare2);
+        let both = self.b.and(equal1, equal2);
+        for (reg, (when_equal, otherwise)) in
+            [regs::NF, regs::ZF, regs::VF, regs::CF].into_iter().zip(flags2.into_iter().zip(flags1))
+        {
+            let flag = self.b.select(equal1, when_equal, otherwise);
+            self.set_flag(reg, flag);
+        }
+        let stored1 = self.b.select(both, update1, operand1);
+        let stored2 = self.b.select(both, update2, operand2);
+        self.b.store(first, stored1);
+        self.b.store(second, stored2);
+        let loaded1 = self.b.select(both, compare1, operand1);
+        let loaded2 = self.b.select(both, compare2, operand2);
+        self.d_write(dc1, size, loaded1);
+        self.d_write(dc2, size, loaded2);
+        true
+    }
+
+    /// `pack` and `unpk`, between data registers or between predecremented memory operands; the
+    /// condition codes are not touched. `pack` adds the adjustment to the source word (the low word of
+    /// the register, or a word of memory) and keeps bits 11 to 8 and 3 to 0 of the sum as the two digits
+    /// of a byte (the low byte of the destination register, or a byte of memory). `unpk` spreads the
+    /// digits of a source byte into bits 11 to 8 and 3 to 0 of a word, adds the adjustment, and stores
+    /// the 16-bit sum (the low word of the destination register, or a word of memory). The source
+    /// register steps first, then the destination register.
+    fn pack(&mut self, i: Insn) -> bool {
+        let (Operand::Ea(src), Operand::Ea(dst), Operand::Quick(adjustment)) = (i.ops[0], i.ops[1], i.ops[2])
+        else {
+            return false;
+        };
+        if !matches!((src, dst), (Ea::D(_), Ea::D(_)) | (Ea::PreDec(_), Ea::PreDec(_))) {
+            return false;
+        }
+        let pack = i.op == Op::Pack;
+        let (from, to) = if pack { (Size::Word, Size::Byte) } else { (Size::Byte, Size::Word) };
+        let sloc = self.resolve(src, from);
+        let source = self.read(sloc, from);
+        let adjustment = self.c(Ty::I16, adjustment as u64 & 0xffff);
+        let result = if pack {
+            let sum = self.b.add(source, adjustment);
+            let four = self.c(Ty::I16, 4);
+            let shifted = self.b.lshr(sum, four);
+            let high_mask = self.c(Ty::I16, 0xf0);
+            let high = self.b.and(shifted, high_mask);
+            let low_mask = self.c(Ty::I16, 0x0f);
+            let low = self.b.and(sum, low_mask);
+            let digits = self.b.or(high, low);
+            self.b.trunc(Ty::I8, digits)
+        } else {
+            let wide = self.b.zext(Ty::I16, source);
+            let four = self.c(Ty::I16, 4);
+            let shifted = self.b.shl(wide, four);
+            let high_mask = self.c(Ty::I16, 0x0f00);
+            let high = self.b.and(shifted, high_mask);
+            let low_mask = self.c(Ty::I16, 0x0f);
+            let low = self.b.and(wide, low_mask);
+            let digits = self.b.or(high, low);
+            self.b.add(digits, adjustment)
+        };
+        let dloc = self.resolve(dst, to);
+        self.write(dloc, to, result);
+        true
     }
 
     /// `mulu.l`/`muls.l <ea>, Dl` (the low 32 bits of the product; V says the product does not fit
@@ -1677,10 +1856,7 @@ impl Lifter<'_, '_, '_> {
         }
         // Exceptions (trap, chk, trapv, division by zero) run a handler that returns here with
         // the stack as it was; rte, rtr and the stack operations move it.
-        if matches!(
-            insn.op,
-            Op::Rte | Op::Rtr | Op::Rtd | Op::Link | Op::Unlk | Op::Pea | Op::Trap | Op::Trapcc
-        ) {
+        if matches!(insn.op, Op::Rte | Op::Rtr | Op::Rtd | Op::Link | Op::Unlk | Op::Pea | Op::Trap) {
             writes.insert(regs::SP);
             memory = true;
         }
