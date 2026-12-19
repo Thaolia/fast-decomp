@@ -45,11 +45,29 @@ the ten conditions, `select`, `zext sext trunc extract insert concat` across the
 suboverflow`, `mulhiu` and `mulhis` (up to 128 bits, from four 64 x 64 products). Not translated on a value of
 more than 64 bits: `udiv urem sdiv srem` (a native `/` and `%` on `unsigned __int128` is a call of
 the compiler runtime, `__udivti3` and `__umodti3`, which a freestanding build lacks, see *Linking to
-WebAssembly* in *Not done*), `load` and `store` (the lifter splits them), the saturating ops, and the float ops; each is an
-`fd_unknown` as before, as is anything wider than 128 bits or lane-wise. Everything moves bits by a
+WebAssembly* in *Not done*), `load` and `store` (the lifter splits them), the saturating ops, and the binary32/binary64 float ops; each is an
+`fd_unknown` as before, as is anything wider than 128 bits or lane-wise. The extended-precision float op
+`fx` is translated (next paragraph). Everything moves bits by a
 count that is not a constant (shifts, rotates, the sign extension of a wide value, the products)
 through helpers of the runtime header written on two 64-bit halves (`fd_shl_w`, `fd_mulhiu_w`, ...), never
 a variable-count shift or a product of two `__int128`.
+
+**The extended-precision float op `fx`.** All 21 functions of `Op::FExt` (`round add sub mul div sglmul
+sgldiv sqrt neg abs int intrz cmp fromi toi8 toi16 toi32 fromf32 fromf64 tof32 tof64`, the 68881/68882
+arithmetic of IR.md, *Extended-precision float ops*) are translated. The emitter writes a call of
+`fd_fx_<fn>(a, b, fpcr)`, a `static inline` function of `fd_recomp.h` that takes the two 80-bit operands as
+`fd_u128` and the control word as `uint64_t` and returns the exception byte above the value
+(`value | exc << value_bits`: 88 bits for an extended result, 72 for `tof64`, 40 for `toi32` and `tof32`, 24,
+16 and 12 for `toi16`, `toi8` and `cmp`); a result of 64 bits or fewer is the `uint64_t` low half of it. The
+op is pure, so a result read once is an expression where it is read. The helpers are a second implementation,
+written from the specification and not from `fd-ir/src/softx80.rs` (which is the definition: where they
+differ the Rust is right unless IR.md says otherwise): the operand unpacked to class, sign, exponent and a
+normalized 64-bit mantissa, the exact sum, product or quotient in 128 bits (`fd_umul64` for the product, a
+bit-by-bit 128/64 division run twice with the last remainder as sticky bit, a digit-by-digit square root, 70
+root bits and the remainder as sticky bit), then one rounding routine (underflow check, rounding by mode and
+precision, overflow check) shared by every function. They use no floating-point type, no library and no
+compiler-runtime routine: on `fd_u128` only addition, subtraction, comparison and shifts by a constant, the
+variable shifts being `fd_shl128` and `fd_shr128` on two halves, so a freestanding `wasm32` build links.
 
 **Dead register writes.** A write of a register in `s->r` (a flag, a data register) that a later
 write of the same register in the same block overwrites is not emitted, when nothing between the
@@ -204,6 +222,43 @@ that is read when it runs`.
   bite: a product, a variable shift and a division of two `unsigned __int128` do name `__multi3`,
   `__ashlti3` and `__udivti3`). The C of the 45 Amiga fixtures, built the same way at the same four
   levels, imports only `fd_load`, `fd_store`, `fd_unresolved`, `fd_trap` and `fd_system`.
+- `tests/recomp_fx.rs` (fd-pipeline), the `fd_fx_<fn>` helpers against `fd_ir::softx80`, bit for bit
+  (value and exception byte), for each of the 21 functions: 400,000 comparisons each (25,000 for each of
+  the 16 combinations of FPCR bits 7-4, which is every rounding mode at every precision, the reserved
+  precision 3 included, with random bits elsewhere in the word and above bit 80 of the operands), 8,400,000
+  in all at `-O2`, then 80,000 each at `-O0` and 80,000 each with `-fsanitize=undefined` (every record is
+  also an undefined-behaviour check on the C), no mismatch. Seeded (`Rng::stream`), streamed to the C
+  program through its standard input. The operands (`tests/common/fx_operands.rs`) are drawn per class:
+  zeros of every exponent, denormals (exponent 0, integer bit clear), pseudo-denormals (exponent 0,
+  integer bit set), unnormals, infinities with and without the integer bit, quiet and signalling NaNs of
+  every payload, normal numbers at the limits of extended, double and single (largest, smallest normal,
+  first denormalized exponents), mantissas on, just above and just below a rounding tie of 24, 53 and 64
+  bits (and of the denormalized grid), operands built for the function (a sum whose smaller operand is
+  half a last place, a cancellation, a product or quotient whose exponent is next to a limit, exact
+  quotients and perfect squares, integers and halves around 2^7, 2^15, 2^31, 2^63 for the conversions,
+  binary32/64 bit patterns with exponent fields 0, 1, maximum), and random bits. Every flag of the
+  exception byte that a function can raise is checked to occur in the expected results of that
+  function (the test prints the counts). Negative controls: 26 breakages of the C text (the round-down
+  and round-up rule inverted, round toward zero away, ties up, ties blind to the sticky bit, the sticky
+  bit of the rounding, of a sum and of a quotient dropped, underflow only when inexact, overflow of the
+  directed modes to infinity, a square root with an odd exponent taken as even, the root of a negative
+  number not invalid, the quiet bit one place off, pseudo-denormals read as the x87 does, the sign of two
+  zeros in `cmp`, the clamp of a negative `toi16`, the largest finite double, the 24-bit truncation of
+  `fsglmul` cut at 28 bits, a product not renormalized, the sign of `fromi`, the half of an integer part, a
+  binary32 denormal not normalized, `neg` of a denormal not flagged, `fsgldiv` truncating its operands, the sign
+  of a NaN in `cmp`, the single precision ignored) are
+  each seen by the function that uses the broken place.
+- `tests/recomp_wide.rs` (fd-pipeline), the `fx` op through the emitter: 47 small functions of IR (each
+  function alone with its result whole, then with the exception byte split from the value; a chain of
+  two `fx` ops with the integer ops between them, a result used once and twice, a `cmp` feeding a
+  `select`, `sext` and `zext` into `fromi` then `round` (`fmove.l` under a precision), constant operands,
+  a result alive across blocks), 1,200 states each (56,400 runs) drawn with the same operand generator,
+  run by the interpreter (`fd_ir::Interp`, which calls `softx80`) and, as the C the emitter writes, by the
+  host `cc` at `-O0`, `-O1` and `-O2`: no mismatch. The calls of the wrong helper (add as sub, mul as
+  sglmul, `toi8` as `toi16`) and `cmp` cut to 8 bits are seen. Its C is also built for `wasm32` at `-O0`,
+  `-O1`, `-O2` and `-Os` with the wide cases' check (no `__multi3`, `__ashlti3`, ...); an object of
+  every `fd_fx_<fn>` built that way (`clang --target=wasm32 -nostdlib -c`) has no undefined symbol but
+  `__linear_memory` and `__stack_pointer`.
 - On the Kickstart 3.1 ROM (local only; the output is never committed): 5,274 functions, about
   50 MB of C, emitted in under three seconds, byte-identical between two runs, 158 operations not
   translated; the file compiles without error with gcc and with `clang --target=wasm32 -c`.
@@ -241,7 +296,7 @@ that is read when it runs`.
   with a call or a jump (6,552 compared of 7,190, 24 states each, 155 with 80-bit values; here the
   emitter's dead-write and single-use rules act across instructions). The functions still skipped
   (359 of the shapes, 638 of the sequences) are the unknown effects (the host's: privileged
-  instructions, `moves`, the FPU's arithmetic, `fsave`, the MMU) and never a wide operation: before the
+  instructions, `moves`, the FPU's transcendental functions, `fmovecr`, packed decimal, `fsave`, the MMU) and never a wide operation: before the
   wide values the lifter's only wide operations were in `fmovem`, which no shape reached. Negative controls: the same comparison on C whose additions are subtractions, on C where one
   helper is swapped for another (rotate left/right, arithmetic/logical shift, multiply as add, add
   overflow as sub overflow, inverted borrow and carry, `clz` as `ctz`, a store one byte off), on C
@@ -250,13 +305,14 @@ that is read when it runs`.
   before the call, a wrong target by address or by name) must report mismatches.
   `FD_DIFF_IMAGES=path:path cargo test -p fd-pipeline --test recomp_diff the_images_named` runs the
   same comparison, 16 states each, on any image (a ROM or a program kept outside the repository; only
-  counts are printed): on the Kickstart 3.1 ROM 5,110 of 5,160 functions compared, 79,552 runs, and on the 1.3 ROM
-  2,751 of 2,782, 42,729 runs: no mismatch.
+  counts are printed): on the Kickstart 3.1 ROM 5,119 of 5,160 functions compared, 79,692 runs, and on the 1.3 ROM
+  2,752 of 2,782, 42,759 runs: no mismatch (measured after the FPU arithmetic was lifted; 8 of the 3.1 functions
+  hold values wider than 64 bits).
   Limits: only the code up to the first call or jump out of the function is compared, not what
   the callee does or what runs after it (the check after the call, the registers the callee
   leaves); library calls (`fd_lib_call`, only with `--fd-dir`) are not exercised, their hook gets
   names and not the target address; no host effect (`fd_system`), nothing the emitter does not translate (what is
-  not: the FPU's arithmetic is an unknown effect, and a division wider than 64 bits); IR operations the m68k
+  not: the FPU instructions the lifter keeps as unknown effects, and a division wider than 64 bits); IR operations the m68k
   lifter never writes are not exercised (`mulhi`, `umin`/`umax`/`smin`/`smax`, `ctz`, `popcnt`,
   `bswap`, `parity`, `neg`, `switch`, `unreachable`); the states are random, so a rarely taken path (an exact
   overflow, a particular condition) is reached by chance; the host `cc` at `-O1` only.
@@ -303,16 +359,17 @@ Linux build (libnix reads `*` as an escape in the command line, so `-e 'k*2'` is
   those that did not become an `fd_system` (`movec`, `moves`, the coprocessor, cache and MMU
   control, a privileged instruction with an indexed operand) stop the program at run time.
 - The floating-point registers are 80 bits and the emitter translates them (`fd_state::w`): the `fmovem`
-  of data registers (exact in the lifter) is C. Every FPU arithmetic instruction is still an `unknown`
-  in the lifter and reaches `fd_unknown` (or the host). The Kickstart 3.1 ROM has 41 FPU instructions
-  in 12 functions; the count of 158 operations not translated above was taken before the wide values and
-  has not been measured again (the ROM is not used by the tests). The reasons the arithmetic is not
-  lifted are in M68K.md (*Limits and next steps*).
+  of data registers (exact in the lifter) is C, and so is the IR op `fx` (the 68881's exact 80-bit
+  arithmetic, *The extended-precision float op `fx`*). What the lifter turns into `fx` is the lifter's
+  business (M68K.md): an FPU instruction it still keeps as `unknown` reaches `fd_unknown` (or the host).
+  The lifter turns the 68881/2 moves, arithmetic and conditionals into `fx` (M68K.md, *The FPU*); what it keeps as
+  `unknown` is `fmovecr`, the transcendental functions, `frem`/`fmod`/`fscale`/`fgetexp`/`fgetman`, packed
+  decimal, `fsave`/`frestore` and the MMU.
 - Not translated on values of more than 64 bits: `udiv`, `urem`, `sdiv` and `srem` (the C `/` and `%` on an
   `unsigned __int128` call `__udivti3` and `__umodti3`, which the C needs from the compiler runtime
   and a freestanding wasm32 link does not have: measured by `clang --target=wasm32 -O0` and `-O1`), for
   `load` and `store` (the lifter splits a wide transfer into 64-bit ones; `fmovem` does), the
-  saturating operations and the float ones, values wider than 128 bits, and lane-wise
+  saturating operations and the binary32/binary64 float ones on wide values (`fx` itself is translated), values wider than 128 bits, and lane-wise
   operations: each is an `fd_unknown` that names the operation. Nothing of the m68k lifter reaches
   them today.
 - The per-function differential test (*Checks*) leaves out the host's unknown effects and the

@@ -305,6 +305,487 @@ static inline uint64_t fd_suboverflow_w(fd_u128 a, fd_u128 b, uint64_t c, unsign
     return fd_bit_w((a ^ b) & (a ^ r), w - 1);
 }
 
+/* ---- the extended-precision float op `fx` --------------------------------------------------
+ * `fd_fx_<fn>(a, b, fpcr)` is the IR op `fx.<fn> a, b, fpcr` (docs/internals/IR.md, "Extended-precision
+ * float ops"): `a` and `b` are 80-bit extended values (`b` is not read by a unary function), `fpcr`
+ * the control register (only bits 7-4 are read). The result is the exception byte shifted above the
+ * value, `value | exc << value_bits`: 88 bits for the functions that give an extended number, 12
+ * for `cmp`, 16, 24 and 40 for `toi8`, `toi16` and `toi32`, 40 for `tof32`, 72 for `tof64`.
+ *
+ * Written from the specification with the arithmetic done on 64-bit pieces: no product, division or
+ * variable-count shift of an `unsigned __int128` (a freestanding wasm32 build has no `__multi3` and
+ * the like), no floating-point type, no library. Only addition, subtraction, comparison and
+ * shifts by a constant are used on `fd_u128` directly. */
+#define FD_FX_SNAN 0x40u
+#define FD_FX_OPERR 0x20u
+#define FD_FX_OVFL 0x10u
+#define FD_FX_UNFL 0x08u
+#define FD_FX_DZ 0x04u
+#define FD_FX_INEX2 0x02u
+
+#define FD_FX_BIAS 16383
+#define FD_FX_EMIN (-16383)
+#define FD_FX_QUIET ((uint64_t)1 << 62)
+
+/* The class of an operand. */
+enum { FD_FXC_ZERO, FD_FXC_INF, FD_FXC_NAN, FD_FXC_FINITE };
+/* What a rounding produced, before it is packed in a format. */
+enum { FD_FXK_ZERO, FD_FXK_INF, FD_FXK_MAX, FD_FXK_VALUE };
+
+/* An unpacked operand: a finite one is `(m / 2^63) * 2^exp` with bit 63 of `m` set. */
+typedef struct {
+    unsigned cls, sign;
+    int exp;
+    uint64_t m;
+    fd_u128 raw; /* the 80 bits as given */
+} fd_fxu;
+/* The result: value and exception byte. */
+typedef struct {
+    fd_u128 v;
+    unsigned x;
+} fd_fxr;
+/* A rounding precision: `p` mantissa bits and finite exponents `emin` to `emax`; below `2^emin` a
+ * result is denormalized to `q` bits; `maxbits` ones make the largest finite number. */
+typedef struct {
+    unsigned p;
+    int emin, emax;
+    unsigned q, maxbits;
+} fd_fxp;
+typedef struct {
+    unsigned kind;
+    uint64_t kept;
+    int qexp;
+    unsigned x;
+} fd_fxrd;
+
+static inline fd_fxr fd_fxi_res(fd_u128 v, unsigned x) {
+    fd_fxr r;
+    r.v = v;
+    r.x = x;
+    return r;
+}
+static inline fd_u128 fd_fxi_sign(unsigned s) { return s ? FD_W(0x8000, 0) : 0; }
+static inline fd_u128 fd_fxi_inf(unsigned s) { return fd_fxi_sign(s) | FD_W(0x7fff, 0); }
+static inline fd_fxr fd_fxi_invalid(void) { return fd_fxi_res(FD_W(0x7fff, ~(uint64_t)0), FD_FX_OPERR); }
+static inline unsigned fd_fxi_clz64(uint64_t x) { return x ? (unsigned)__builtin_clzll(x) : 64; }
+static inline unsigned fd_fxi_clz128(fd_u128 x) {
+    return fd_hi(x) ? fd_fxi_clz64(fd_hi(x)) : 64 + fd_fxi_clz64((uint64_t)x);
+}
+/* The rounding precision of FPCR bits 7-6: 1 single, 2 double, 0 and the reserved 3 extended. */
+static inline fd_fxp fd_fxi_prec(unsigned sel) {
+    fd_fxp p;
+    p.p = 64, p.emin = FD_FX_EMIN, p.emax = 16383, p.q = 64, p.maxbits = 64;
+    if (sel == 1) p.p = 24, p.emin = -126, p.emax = 127, p.q = 24, p.maxbits = 24;
+    if (sel == 2) p.p = 53, p.emin = -1022, p.emax = 1023, p.q = 53, p.maxbits = 53;
+    return p;
+}
+/* `fsglmul` and `fsgldiv`: a 24-bit mantissa in the extended exponent range. */
+static inline fd_fxp fd_fxi_prec_sgl(void) {
+    fd_fxp p = fd_fxi_prec(0);
+    p.p = 24;
+    return p;
+}
+
+static inline fd_fxu fd_fxi_unpack(fd_u128 v) {
+    fd_fxu u;
+    uint64_t mant = (uint64_t)v;
+    unsigned e = (unsigned)(fd_hi(v) & 0x7fff);
+    u.raw = v & fd_wmask(80);
+    u.sign = (unsigned)((fd_hi(v) >> 15) & 1);
+    u.m = 0;
+    u.exp = 0;
+    if (e == 0x7fff) {
+        u.cls = (mant << 1) == 0 ? FD_FXC_INF : FD_FXC_NAN;
+    } else if (mant == 0) {
+        u.cls = FD_FXC_ZERO;
+    } else {
+        unsigned lz = fd_fxi_clz64(mant);
+        u.cls = FD_FXC_FINITE;
+        u.m = mant << lz;
+        u.exp = (int)e - FD_FX_BIAS - (int)lz;
+    }
+    return u;
+}
+static inline int fd_fxi_snan(fd_fxu u) { return u.cls == FD_FXC_NAN && !(((uint64_t)u.raw & FD_FX_QUIET) != 0); }
+static inline fd_u128 fd_fxi_quieted(fd_fxu u) { return u.raw | FD_W(0, FD_FX_QUIET); }
+
+/* `kept * 2^qexp` (`kept` not zero) as an extended number, denormalized when it is below 2^-16383. */
+static inline fd_u128 fd_fxi_pack_value(unsigned sign, uint64_t kept, int qexp) {
+    unsigned bits = 64 - fd_fxi_clz64(kept);
+    int top = qexp + (int)bits - 1;
+    if (top >= FD_FX_EMIN) return fd_fxi_sign(sign) | FD_W(top + FD_FX_BIAS, kept << (64 - bits));
+    return fd_fxi_sign(sign) | FD_W(0, kept << (qexp - (FD_FX_EMIN - 63)));
+}
+/* A finite operand back to its canonical bits (exact). */
+static inline fd_u128 fd_fxi_pack_exact(unsigned sign, uint64_t m, int exp) {
+    if (exp >= FD_FX_EMIN) return fd_fxi_sign(sign) | FD_W(exp + FD_FX_BIAS, m);
+    return fd_fxi_sign(sign) | FD_W(0, m >> (FD_FX_EMIN - exp));
+}
+
+/* Whether the directed or nearest rounding of a truncated value goes one unit away from zero. */
+static inline int fd_fxi_up(unsigned mode, unsigned sign, uint64_t kept, unsigned guard, unsigned sticky) {
+    switch (mode) {
+    case 0: return guard && (sticky || (kept & 1));
+    case 1: return 0;
+    case 2: return sign && (guard || sticky);
+    default: return !sign && (guard || sticky);
+    }
+}
+
+/* Rounds the magnitude `(sig / 2^127) * 2^exp` (bit 127 of `sig` set; `sticky`: more non-zero bits
+ * below its last) to `P` by `mode` (0 nearest even, 1 toward zero, 2 down, 3 up). The value is
+ * checked for underflow, rounded, then checked for overflow. */
+static inline fd_fxrd fd_fxi_round_core(unsigned sign, fd_u128 sig, unsigned sticky, int exp, unsigned mode,
+                                        fd_fxp P) {
+    fd_fxrd r;
+    int tiny = exp < P.emin;
+    int nbits = tiny ? exp - P.emin + (int)P.q : (int)P.p;
+    int qexp = tiny ? P.emin - ((int)P.q - 1) : exp - ((int)P.p - 1);
+    uint64_t kept;
+    unsigned guard, low, x = 0;
+    if (nbits >= 1) {
+        unsigned drop = 128 - (unsigned)nbits;
+        kept = (uint64_t)fd_shr128(sig, drop);
+        guard = (unsigned)fd_bit_w(sig, drop - 1);
+        low = (sig & (fd_shl128(1, drop - 1) - 1)) != 0;
+    } else if (nbits == 0) {
+        kept = 0, guard = 1, low = (sig << 1) != 0;
+    } else {
+        kept = 0, guard = 0, low = 1;
+    }
+    sticky = sticky || low;
+    if (guard || sticky) x |= FD_FX_INEX2;
+    if (tiny) x |= FD_FX_UNFL;
+    if (fd_fxi_up(mode, sign, kept, guard, sticky)) {
+        kept++;
+        if (!tiny && (P.p == 64 ? kept == 0 : kept == ((uint64_t)1 << P.p))) {
+            kept = (uint64_t)1 << (P.p - 1);
+            qexp++;
+        }
+    }
+    r.kept = kept, r.qexp = qexp, r.x = x, r.kind = FD_FXK_VALUE;
+    if (kept == 0) {
+        r.kind = FD_FXK_ZERO;
+    } else if (qexp + (int)(64 - fd_fxi_clz64(kept)) - 1 > P.emax) {
+        int to_inf = mode == 0 || (mode == 2 && sign) || (mode == 3 && !sign);
+        r.kind = to_inf ? FD_FXK_INF : FD_FXK_MAX;
+        r.x |= FD_FX_OVFL;
+    }
+    return r;
+}
+/* The same, as an extended number. */
+static inline fd_fxr fd_fxi_round_ext(unsigned sign, fd_u128 sig, unsigned sticky, int exp, unsigned mode,
+                                      fd_fxp P) {
+    fd_fxrd r = fd_fxi_round_core(sign, sig, sticky, exp, mode, P);
+    switch (r.kind) {
+    case FD_FXK_ZERO: return fd_fxi_res(fd_fxi_sign(sign), r.x);
+    case FD_FXK_INF: return fd_fxi_res(fd_fxi_inf(sign), r.x);
+    case FD_FXK_MAX:
+        return fd_fxi_res(fd_fxi_pack_value(sign, ~(uint64_t)0 << (64 - P.maxbits), P.emax - 63), r.x);
+    default: return fd_fxi_res(fd_fxi_pack_value(sign, r.kept, r.qexp), r.x);
+    }
+}
+static inline fd_fxr fd_fxi_round_unp(fd_fxu u, unsigned mode, fd_fxp P) {
+    return fd_fxi_round_ext(u.sign, fd_pack(u.m, 0), 0, u.exp, mode, P);
+}
+
+/* The result of a dyadic operation when an operand is a NaN: `a`'s (the destination register's) if
+ * both are, quieted; SNAN when either is signalling. */
+static inline int fd_fxi_dyadic_nan(fd_fxu a, fd_fxu b, fd_fxr *r) {
+    if (a.cls != FD_FXC_NAN && b.cls != FD_FXC_NAN) return 0;
+    *r = fd_fxi_res(fd_fxi_quieted(a.cls == FD_FXC_NAN ? a : b), (fd_fxi_snan(a) || fd_fxi_snan(b)) ? FD_FX_SNAN : 0);
+    return 1;
+}
+static inline fd_fxr fd_fxi_monadic_nan(fd_fxu a) {
+    return fd_fxi_res(fd_fxi_quieted(a), fd_fxi_snan(a) ? FD_FX_SNAN : 0);
+}
+
+static inline fd_fxr fd_fxi_add(fd_fxu a, fd_fxu b, unsigned subtract, unsigned mode, fd_fxp P) {
+    fd_fxr r;
+    unsigned bsign = b.sign ^ subtract;
+    if (fd_fxi_dyadic_nan(a, b, &r)) return r;
+    if (a.cls == FD_FXC_INF && b.cls == FD_FXC_INF)
+        return a.sign == bsign ? fd_fxi_res(fd_fxi_inf(a.sign), 0) : fd_fxi_invalid();
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(a.sign), 0);
+    if (b.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(bsign), 0);
+    if (a.cls == FD_FXC_ZERO && b.cls == FD_FXC_ZERO)
+        return fd_fxi_res(fd_fxi_sign(a.sign == bsign ? a.sign : mode == 2), 0);
+    b.sign = bsign;
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_round_unp(b, mode, P);
+    if (b.cls == FD_FXC_ZERO) return fd_fxi_round_unp(a, mode, P);
+    {
+        /* `x` is the operand of larger magnitude, `y` the other. */
+        int a_big = a.exp > b.exp || (a.exp == b.exp && a.m >= b.m);
+        fd_fxu x = a_big ? a : b, y = a_big ? b : a;
+        unsigned d = (unsigned)(x.exp - y.exp), sticky = 0, lz;
+        fd_u128 big = (fd_u128)x.m << 63, small = (fd_u128)y.m << 63, sum;
+        if (d >= 128) {
+            small = 0, sticky = 1;
+        } else {
+            if (d >= 64) sticky = (small & (fd_shl128(1, d) - 1)) != 0;
+            small = fd_shr128(small, d);
+        }
+        if (x.sign == y.sign) sum = big + small;
+        else if (sticky) sum = big - small - 1; /* the dropped fraction is subtracted: borrow one place */
+        else sum = big - small;
+        if (sum == 0) return fd_fxi_res(fd_fxi_sign(mode == 2), 0);
+        lz = fd_fxi_clz128(sum);
+        return fd_fxi_round_ext(x.sign, fd_shl128(sum, lz), sticky, x.exp + 1 - (int)lz, mode, P);
+    }
+}
+
+/* `u` with all but the top 24 bits of the mantissa cleared (`fsglmul`). */
+static inline fd_fxu fd_fxi_trunc24(fd_fxu u) {
+    u.m &= 0xffffff0000000000u;
+    return u;
+}
+
+static inline fd_fxr fd_fxi_mul(fd_fxu a, fd_fxu b, unsigned mode, fd_fxp P) {
+    fd_fxr r;
+    unsigned sign = a.sign ^ b.sign;
+    uint64_t hi, lo;
+    if (fd_fxi_dyadic_nan(a, b, &r)) return r;
+    if ((a.cls == FD_FXC_INF && b.cls == FD_FXC_ZERO) || (a.cls == FD_FXC_ZERO && b.cls == FD_FXC_INF))
+        return fd_fxi_invalid();
+    if (a.cls == FD_FXC_INF || b.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(sign), 0);
+    if (a.cls == FD_FXC_ZERO || b.cls == FD_FXC_ZERO) return fd_fxi_res(fd_fxi_sign(sign), 0);
+    fd_umul64(a.m, b.m, &hi, &lo);
+    if (hi >> 63) return fd_fxi_round_ext(sign, fd_pack(hi, lo), 0, a.exp + b.exp + 1, mode, P);
+    return fd_fxi_round_ext(sign, fd_shl128(fd_pack(hi, lo), 1), 0, a.exp + b.exp, mode, P);
+}
+
+/* `(hi:lo) / d` for `hi < d`: the 64-bit quotient, bit by bit, and the remainder. */
+static inline uint64_t fd_fxi_div128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem) {
+    uint64_t q = 0, r = hi;
+    unsigned i;
+    for (i = 0; i < 64; i++) {
+        uint64_t carry = r >> 63;
+        r = (r << 1) | (lo >> 63);
+        lo <<= 1;
+        q <<= 1;
+        if (carry || r >= d) r -= d, q |= 1;
+    }
+    *rem = r;
+    return q;
+}
+
+static inline fd_fxr fd_fxi_div(fd_fxu a, fd_fxu b, unsigned mode, fd_fxp P) {
+    fd_fxr r;
+    unsigned sign = a.sign ^ b.sign;
+    uint64_t q1, q2, r1, r2;
+    int adjust;
+    if (fd_fxi_dyadic_nan(a, b, &r)) return r;
+    if ((a.cls == FD_FXC_ZERO && b.cls == FD_FXC_ZERO) || (a.cls == FD_FXC_INF && b.cls == FD_FXC_INF))
+        return fd_fxi_invalid();
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(sign), 0);
+    if (a.cls == FD_FXC_ZERO || b.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_sign(sign), 0);
+    if (b.cls == FD_FXC_ZERO) return fd_fxi_res(fd_fxi_inf(sign), FD_FX_DZ);
+    /* The quotient of the mantissas, 128 bits in two steps; the last remainder is the sticky bit. */
+    if (a.m >= b.m) {
+        q1 = fd_fxi_div128(a.m >> 1, a.m << 63, b.m, &r1), adjust = 0;
+    } else {
+        q1 = fd_fxi_div128(a.m, 0, b.m, &r1), adjust = -1;
+    }
+    q2 = fd_fxi_div128(r1, 0, b.m, &r2);
+    return fd_fxi_round_ext(sign, fd_pack(q1, q2), r2 != 0, a.exp - b.exp + adjust, mode, P);
+}
+
+/* Bit `k` of the radicand of a square root, counted from the integer bit of `m / 2^63 * 2^odd`. */
+static inline unsigned fd_fxi_sqbit(uint64_t m, unsigned odd, unsigned k) {
+    if (odd) return k < 64 ? (unsigned)(m >> (63 - k)) & 1 : 0;
+    return (k >= 1 && k <= 64) ? (unsigned)(m >> (64 - k)) & 1 : 0;
+}
+static inline fd_fxr fd_fxi_sqrt(fd_fxu a, unsigned mode, fd_fxp P) {
+    fd_u128 rem = 0, root = 0;
+    unsigned i, odd;
+    if (a.cls == FD_FXC_NAN) return fd_fxi_monadic_nan(a);
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_res(fd_fxi_sign(a.sign), 0);
+    if (a.sign) return fd_fxi_invalid();
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(0), 0);
+    /* An odd exponent takes one more digit into the integer part; two radicand bits per root bit. */
+    odd = (unsigned)(a.exp & 1);
+    for (i = 0; i < 70; i++) {
+        fd_u128 trial = (root << 2) | 1;
+        rem = (rem << 2) | ((fd_u128)fd_fxi_sqbit(a.m, odd, 2 * i) << 1) | fd_fxi_sqbit(a.m, odd, 2 * i + 1);
+        if (rem >= trial) rem -= trial, root = (root << 1) | 1;
+        else root <<= 1;
+    }
+    /* floor(exp / 2): `exp - odd` is even, so the division is exact. */
+    return fd_fxi_round_ext(0, root << 58, rem != 0, (a.exp - (int)odd) / 2, mode, P);
+}
+
+/* The magnitude `a` rounds to as an integer by `mode`, and whether that changed it: for a finite
+ * non-zero `a` below 2^64; 0 from there up. */
+static inline int fd_fxi_intmag(fd_fxu a, unsigned mode, uint64_t *k, unsigned *inexact) {
+    unsigned drop, guard = 0, sticky = 0;
+    uint64_t kept = 0;
+    if (a.exp >= 64) return 0;
+    drop = a.exp >= 63 ? 0 : (unsigned)(63 - a.exp);
+    if (drop == 0) {
+        kept = a.m;
+    } else if (drop < 64) {
+        kept = a.m >> drop;
+        guard = (unsigned)(a.m >> (drop - 1)) & 1;
+        sticky = (a.m & (((uint64_t)1 << (drop - 1)) - 1)) != 0;
+    } else if (drop == 64) {
+        guard = 1;
+        sticky = (a.m << 1) != 0;
+    } else {
+        sticky = 1;
+    }
+    *k = kept + (uint64_t)fd_fxi_up(mode, a.sign, kept, guard, sticky);
+    *inexact = guard || sticky;
+    return 1;
+}
+static inline fd_fxr fd_fxi_int(fd_fxu a, unsigned mode) {
+    uint64_t k;
+    unsigned inexact;
+    if (a.cls == FD_FXC_NAN) return fd_fxi_monadic_nan(a);
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_res(fd_fxi_sign(a.sign), 0);
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(a.sign), 0);
+    if (!fd_fxi_intmag(a, mode, &k, &inexact)) return fd_fxi_res(fd_fxi_pack_exact(a.sign, a.m, a.exp), 0);
+    if (k == 0) return fd_fxi_res(fd_fxi_sign(a.sign), inexact ? FD_FX_INEX2 : 0);
+    return fd_fxi_res(fd_fxi_pack_value(a.sign, k, 0), inexact ? FD_FX_INEX2 : 0);
+}
+
+/* `fmove.b/.w/.l` of `a`. */
+static inline fd_fxr fd_fxi_toint(fd_fxu a, unsigned bits, unsigned mode) {
+    uint64_t max = ((uint64_t)1 << (bits - 1)) - 1, clamp = a.sign ? max + 1 : max, k;
+    unsigned inexact, x;
+    if (a.cls == FD_FXC_NAN)
+        return fd_fxi_res((fd_u128)(((uint64_t)a.raw | FD_FX_QUIET) >> (64 - bits)),
+                          fd_fxi_snan(a) ? FD_FX_SNAN : FD_FX_OPERR);
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_res(0, 0);
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(clamp, FD_FX_OPERR);
+    if (!fd_fxi_intmag(a, mode, &k, &inexact)) return fd_fxi_res(clamp, FD_FX_OPERR);
+    x = inexact ? FD_FX_INEX2 : 0;
+    if (k <= clamp) return fd_fxi_res(a.sign ? ((0 - k) & (((uint64_t)1 << bits) - 1)) : k, x);
+    return fd_fxi_res(clamp, x | FD_FX_OPERR);
+}
+
+/* The condition codes `N Z I NaN` (8 4 2 1) of `dest - src` (`fcmp src, dest`); I is never set. */
+static inline fd_fxr fd_fxi_cmp(fd_fxu src, fd_fxu dest) {
+    unsigned n_dest = dest.sign ? 8 : 0, n_src_not = src.sign ? 0 : 8;
+    unsigned x = (fd_fxi_snan(src) || fd_fxi_snan(dest)) ? FD_FX_SNAN : 0;
+    if (src.cls == FD_FXC_NAN || dest.cls == FD_FXC_NAN) return fd_fxi_res(1, x); /* unordered: NaN alone */
+    if (dest.cls == FD_FXC_INF && src.cls == FD_FXC_INF)
+        return fd_fxi_res(dest.sign == src.sign ? 4 | n_dest : n_dest, 0);
+    if (dest.cls == FD_FXC_INF) return fd_fxi_res(n_dest, 0);
+    if (src.cls == FD_FXC_INF) return fd_fxi_res(n_src_not, 0);
+    if (dest.cls == FD_FXC_ZERO && src.cls == FD_FXC_ZERO) return fd_fxi_res(4 | n_dest, 0);
+    if (dest.cls == FD_FXC_ZERO) return fd_fxi_res(n_src_not, 0);
+    if (src.cls == FD_FXC_ZERO) return fd_fxi_res(n_dest, 0);
+    if (dest.sign != src.sign) return fd_fxi_res(n_dest, 0);
+    if (dest.exp == src.exp && dest.m == src.m) return fd_fxi_res(4, 0);
+    if (dest.exp > src.exp || (dest.exp == src.exp && dest.m > src.m)) return fd_fxi_res(n_dest, 0);
+    return fd_fxi_res(dest.sign ? 0 : 8, 0);
+}
+
+static inline fd_fxr fd_fxi_fromi(uint64_t v) {
+    uint64_t mag = (v >> 63) ? 0 - v : v;
+    unsigned lz;
+    if (v == 0) return fd_fxi_res(0, 0);
+    lz = fd_fxi_clz64(mag);
+    return fd_fxi_res(fd_fxi_pack_exact((unsigned)(v >> 63), mag << lz, 63 - (int)lz), 0);
+}
+
+/* An IEEE binary32 (23 fraction bits, 8 exponent bits) or binary64 (52, 11) number as an extended one. */
+static inline fd_fxr fd_fxi_fromieee(uint64_t v, unsigned frac, unsigned expb) {
+    unsigned sign = (unsigned)(v >> (frac + expb)) & 1;
+    unsigned e = (unsigned)(v >> frac) & ((1u << expb) - 1), emax = (1u << expb) - 1;
+    int bias = (int)(emax >> 1);
+    uint64_t f = v & (((uint64_t)1 << frac) - 1);
+    if (e == emax) {
+        uint64_t mant = ((uint64_t)1 << 63) | (f << (63 - frac)) | FD_FX_QUIET;
+        if (f == 0) return fd_fxi_res(fd_fxi_inf(sign), 0);
+        return fd_fxi_res(fd_fxi_sign(sign) | FD_W(0x7fff, mant), ((f >> (frac - 1)) & 1) ? 0 : FD_FX_SNAN);
+    }
+    if (e == 0) {
+        unsigned lz;
+        if (f == 0) return fd_fxi_res(fd_fxi_sign(sign), 0);
+        lz = fd_fxi_clz64(f);
+        return fd_fxi_res(fd_fxi_pack_exact(sign, f << lz, 63 - (int)lz + 1 - bias - (int)frac), 0);
+    }
+    return fd_fxi_res(fd_fxi_pack_exact(sign, ((uint64_t)1 << 63) | (f << (63 - frac)), (int)e - bias), 0);
+}
+
+/* `a` as an IEEE binary32/binary64 number by `mode`, with the overflow and underflow of that format. */
+static inline fd_fxr fd_fxi_toieee(fd_fxu a, unsigned mode, unsigned frac, unsigned expb) {
+    uint64_t sign_bit = (uint64_t)a.sign << (frac + expb), emax = ((uint64_t)1 << expb) - 1;
+    fd_fxp P;
+    fd_fxrd r;
+    if (a.cls == FD_FXC_NAN) {
+        uint64_t mant = (uint64_t)a.raw | FD_FX_QUIET;
+        return fd_fxi_res(sign_bit | (emax << frac) | ((mant >> (63 - frac)) & (((uint64_t)1 << frac) - 1)),
+                          fd_fxi_snan(a) ? FD_FX_SNAN : 0);
+    }
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_res(sign_bit, 0);
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(sign_bit | (emax << frac), 0);
+    P.p = frac + 1, P.q = frac + 1, P.maxbits = frac + 1;
+    P.emax = (1 << (expb - 1)) - 1, P.emin = 1 - P.emax;
+    r = fd_fxi_round_core(a.sign, fd_pack(a.m, 0), 0, a.exp, mode, P);
+    switch (r.kind) {
+    case FD_FXK_ZERO: return fd_fxi_res(sign_bit, r.x);
+    case FD_FXK_INF: return fd_fxi_res(sign_bit | (emax << frac), r.x);
+    case FD_FXK_MAX: return fd_fxi_res(sign_bit | ((emax - 1) << frac) | (((uint64_t)1 << frac) - 1), r.x);
+    default:
+        /* A denormal is `kept` multiples of 2^(emin - frac); a normal number adds its biased exponent
+         * above the fraction (the integer bit of `kept` counts for one). */
+        return fd_fxi_res(sign_bit | (r.kept + ((uint64_t)(r.qexp - (P.emin - (int)frac)) << frac)), r.x);
+    }
+}
+
+/* `neg` and `abs`: the operand with sign `sign`, not rounded; UNFL for a denormalized operand. */
+static inline fd_fxr fd_fxi_signed(fd_fxu a, unsigned sign) {
+    if (a.cls == FD_FXC_NAN) return fd_fxi_monadic_nan(a);
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_res(fd_fxi_sign(sign), 0);
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(sign), 0);
+    return fd_fxi_res(fd_fxi_pack_exact(sign, a.m, a.exp), a.exp < FD_FX_EMIN ? FD_FX_UNFL : 0);
+}
+
+static inline fd_fxr fd_fxi_round_op(fd_fxu a, unsigned mode, fd_fxp P) {
+    if (a.cls == FD_FXC_NAN) return fd_fxi_monadic_nan(a);
+    if (a.cls == FD_FXC_ZERO) return fd_fxi_res(fd_fxi_sign(a.sign), 0);
+    if (a.cls == FD_FXC_INF) return fd_fxi_res(fd_fxi_inf(a.sign), 0);
+    return fd_fxi_round_unp(a, mode, P);
+}
+
+/* The result as `value | exc << vbits`, the value cut to `vbits`. */
+static inline fd_u128 fd_fxi_out(fd_fxr r, unsigned vbits) {
+    return (r.v & (fd_shl128(1, vbits) - 1)) | fd_shl128((fd_u128)r.x, vbits);
+}
+
+#define FD_FX_DEF(name, vbits, expr)                                                               \
+    static inline fd_u128 fd_fx_##name(fd_u128 a, fd_u128 b, uint64_t fpcr) {                      \
+        fd_fxu ua = fd_fxi_unpack(a), ub = fd_fxi_unpack(b);                                       \
+        unsigned mode = (unsigned)(fpcr >> 4) & 3;                                                 \
+        unsigned sel = (unsigned)(fpcr >> 6) & 3;                                                  \
+        fd_fxp P = fd_fxi_prec(sel), PS = fd_fxi_prec_sgl();                        \
+        (void)ua, (void)ub, (void)mode, (void)P, (void)PS;                                         \
+        return fd_fxi_out(expr, vbits);                                                            \
+    }
+FD_FX_DEF(round, 80, fd_fxi_round_op(ua, mode, P))
+FD_FX_DEF(add, 80, fd_fxi_add(ua, ub, 0, mode, P))
+FD_FX_DEF(sub, 80, fd_fxi_add(ua, ub, 1, mode, P))
+FD_FX_DEF(mul, 80, fd_fxi_mul(ua, ub, mode, P))
+FD_FX_DEF(div, 80, fd_fxi_div(ua, ub, mode, P))
+FD_FX_DEF(sglmul, 80, fd_fxi_mul(fd_fxi_trunc24(ua), fd_fxi_trunc24(ub), mode, PS))
+FD_FX_DEF(sgldiv, 80, fd_fxi_div(ua, ub, mode, PS)) /* the operands whole: only `fsglmul` truncates */
+FD_FX_DEF(sqrt, 80, fd_fxi_sqrt(ua, mode, P))
+FD_FX_DEF(neg, 80, fd_fxi_signed(ua, !ua.sign))
+FD_FX_DEF(abs, 80, fd_fxi_signed(ua, 0))
+FD_FX_DEF(int, 80, fd_fxi_int(ua, mode))
+FD_FX_DEF(intrz, 80, fd_fxi_int(ua, 1))
+FD_FX_DEF(cmp, 4, fd_fxi_cmp(ua, ub))
+FD_FX_DEF(fromi, 80, fd_fxi_fromi((uint64_t)a))
+FD_FX_DEF(toi8, 8, fd_fxi_toint(ua, 8, mode))
+FD_FX_DEF(toi16, 16, fd_fxi_toint(ua, 16, mode))
+FD_FX_DEF(toi32, 32, fd_fxi_toint(ua, 32, mode))
+FD_FX_DEF(fromf32, 80, fd_fxi_fromieee((uint32_t)a, 23, 8))
+FD_FX_DEF(fromf64, 80, fd_fxi_fromieee((uint64_t)a, 52, 11))
+FD_FX_DEF(tof32, 32, fd_fxi_toieee(ua, mode, 23, 8))
+FD_FX_DEF(tof64, 64, fd_fxi_toieee(ua, mode, 52, 11))
+
 static inline void fd_host_return(fd_state *s) {
     s->ra = fd_load(s, s->r[FD_SP], FD_PTR_BYTES);
     s->r[FD_SP] = (s->r[FD_SP] + FD_PTR_BYTES) & FD_MASK(8 * FD_PTR_BYTES);

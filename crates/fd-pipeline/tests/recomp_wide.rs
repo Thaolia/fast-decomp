@@ -20,10 +20,13 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use fd_ir::{
-    Effect, Endian, Function, Interp, IsaDesc, Memory, Oracle, RegClass, RegDesc, RegId, RegState, Trace, Ty,
-    UndefReason, Va, Value,
+    Effect, Endian, Function, FxFn, Interp, IsaDesc, Memory, Oracle, RegClass, RegDesc, RegId, RegState,
+    Trace, Ty, UndefReason, Va, Value,
 };
 use fd_testkit::Rng;
+
+#[path = "common/fx_operands.rs"]
+mod fx_operands;
 
 /// Widths of the registers of the test instruction set: the narrow ones are the sources and
 /// destinations of conversions, counts and flags.
@@ -93,6 +96,9 @@ struct Case {
     /// Worked out by hand: `(register, value)` of the input, and of what must come out. A register
     /// in neither is 0 on the way in and unchanged on the way out when it is an input.
     fixed: Option<(Fixed, Fixed)>,
+    /// A case of the `fx` op of this function: `g80_0` and `g80_1` are drawn as the operands of
+    /// that function (`common/fx_operands.rs`) and `g32_0` as a control word, not as bit patterns.
+    fx: Option<FxFn>,
 }
 
 fn function_text(body: &str) -> String {
@@ -104,12 +110,19 @@ fn case(name: impl Into<String>, regs: &[(u16, usize)], lines: &[String]) -> Cas
     for l in lines {
         let _ = writeln!(body, "  {l}");
     }
-    Case { name: name.into(), ir: function_text(&body), regs: regs.to_vec(), states: 24, fixed: None }
+    Case {
+        name: name.into(),
+        ir: function_text(&body),
+        regs: regs.to_vec(),
+        states: 24,
+        fixed: None,
+        fx: None,
+    }
 }
 
 /// A case whose IR is written out in full (several blocks).
 fn raw_case(name: &str, regs: &[(u16, usize)], ir: &str) -> Case {
-    Case { name: name.into(), ir: ir.to_string(), regs: regs.to_vec(), states: 24, fixed: None }
+    Case { name: name.into(), ir: ir.to_string(), regs: regs.to_vec(), states: 24, fixed: None, fx: None }
 }
 
 fn fixed(mut c: Case, inputs: &[(u16, usize, u128)], expect: &[(u16, usize, u128)]) -> Case {
@@ -394,6 +407,131 @@ fn all_cases() -> Vec<Case> {
         }
     }
     cases.extend(hand_worked());
+    cases
+}
+
+/// The `fx` op, through the emitter: every function on its own (the 80-bit operands and the control
+/// word are drawn as `fx_operands` draws them, the result with its exception byte is stored whole,
+/// then split), and a few functions together with the integer ops around them (the helpers' results
+/// used once, which the emitter writes inline, and used twice, which it does not).
+fn fx_cases() -> Vec<Case> {
+    const STATES: usize = 1200;
+    let mut cases = Vec::new();
+    let with = |mut c: Case, f: FxFn| {
+        c.fx = Some(f);
+        c.states = STATES;
+        c
+    };
+    let lines = |v: &[&str]| v.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    for &f in FxFn::ALL {
+        let name = f.name();
+        let vb = f.value_bits() as u16;
+        let rw = 8 + vb;
+        let mut body = lines(&["v0:80 = getreg g80_0", "v1:80 = getreg g80_1", "v2:32 = getreg g32_0"]);
+        body.push(format!("v3:{rw} = fx.{name} v0, v1, v2"));
+        // `cmp` gives 12 bits: the test machine has no register that wide.
+        let (out_w, out) = if rw == 12 { (16, "v4") } else { (rw, "v3") };
+        if rw == 12 {
+            body.push("v4:16 = zext v3".into());
+        }
+        body.push(format!("setreg g{out_w}_0, {out}"));
+        cases.push(with(case(format!("fx.{name}"), &[(80, 0), (80, 1), (32, 0), (out_w, 0)], &body), f));
+        // The value and the exception byte taken apart (a 4-bit value goes to an 8-bit register).
+        let mut body = lines(&["v0:80 = getreg g80_0", "v1:80 = getreg g80_1", "v2:32 = getreg g32_0"]);
+        body.push(format!("v3:{rw} = fx.{name} v0, v1, v2"));
+        body.push(format!("v4:{vb} = extract v3, 0"));
+        body.push(format!("v5:8 = extract v3, {vb}"));
+        let (val_w, val) = if vb == 4 { (8, "v6") } else { (vb, "v4") };
+        if vb == 4 {
+            body.push("v6:8 = zext v4".into());
+        }
+        body.push(format!("setreg g{val_w}_1, {val}"));
+        body.push("setreg g8_0, v5".into());
+        cases.push(with(
+            case(format!("fx.{name}.split"), &[(80, 0), (80, 1), (32, 0), (val_w, 1), (8, 0)], &body),
+            f,
+        ));
+    }
+    let chain = case(
+        "fx.chain",
+        &[(80, 0), (80, 1), (32, 0), (80, 2), (8, 0), (8, 1)],
+        &lines(&[
+            "v0:80 = getreg g80_0",
+            "v1:80 = getreg g80_1",
+            "v2:32 = getreg g32_0",
+            "v3:88 = fx.add v0, v1, v2",
+            "v4:80 = extract v3, 0",
+            "v5:88 = fx.mul v4, v1, v2",
+            "v6:80 = extract v5, 0",
+            "v7:8 = extract v5, 80",
+            "v8:8 = extract v3, 80",
+            "setreg g80_2, v6",
+            "setreg g8_0, v7",
+            "setreg g8_1, v8",
+        ]),
+    );
+    cases.push(with(chain, FxFn::Add));
+    let compare = case(
+        "fx.compare",
+        &[(80, 0), (80, 1), (32, 0), (80, 2), (8, 0), (8, 1)],
+        &lines(&[
+            "v0:80 = getreg g80_0",
+            "v1:80 = getreg g80_1",
+            "v2:32 = getreg g32_0",
+            "v3:12 = fx.cmp v0, v1, v2",
+            "v4:1 = extract v3, 2",
+            "v5:80 = select v4, v0, v1",
+            "setreg g80_2, v5",
+            "v6:8 = extract v3, 4",
+            "setreg g8_0, v6",
+            "v7:4 = extract v3, 0",
+            "v8:8 = zext v7",
+            "setreg g8_1, v8",
+        ]),
+    );
+    cases.push(with(compare, FxFn::Cmp));
+    // `fmove.l` under a rounding precision: the integer sign-extended to 64 bits, converted, rounded.
+    let from_long = case(
+        "fx.fromi_round",
+        &[(32, 1), (32, 0), (88, 0)],
+        &lines(&[
+            "v0:32 = getreg g32_1",
+            "v1:64 = sext v0",
+            "v2:80 = zext v1",
+            "v3:32 = getreg g32_0",
+            "v4:88 = fx.fromi v2, v2, v3",
+            "v5:80 = extract v4, 0",
+            "v6:88 = fx.round v5, v5, v3",
+            "setreg g88_0, v6",
+        ]),
+    );
+    cases.push(with(from_long, FxFn::FromI));
+    // Constant operands: 1.0 in extended precision, a control word for single, one for double and up.
+    let constants = case(
+        "fx.constants",
+        &[(80, 0), (88, 0), (88, 1)],
+        &lines(&[
+            "v0:80 = const 0x3fff8000000000000000",
+            "v1:80 = getreg g80_0",
+            "v2:32 = const 0x40",
+            "v3:88 = fx.add v0, v1, v2",
+            "setreg g88_0, v3",
+            "v4:32 = const 0xb0",
+            "v5:88 = fx.div v1, v0, v4",
+            "setreg g88_1, v5",
+        ]),
+    );
+    cases.push(with(constants, FxFn::Add));
+    // A result that lives across blocks.
+    let blocks = raw_case(
+        "fx.blocks",
+        &[(80, 0), (80, 1), (32, 0), (88, 0), (80, 2)],
+        "func @0x1000 isa=wide form=reg {\nb0:\n  v0:80 = getreg g80_0\n  v1:80 = getreg g80_1\n  \
+         v2:32 = getreg g32_0\n  v3:88 = fx.mul v0, v1, v2\n  v4:1 = extract v3, 84\n  branch v4, b1, b2\n\
+         b1:\n  setreg g88_0, v3\n  jump b3\nb2:\n  v5:80 = extract v3, 0\n  setreg g80_2, v5\n  jump b3\n\
+         b3:\n  return []\n}\n",
+    );
+    cases.push(with(blocks, FxFn::Mul));
     cases
 }
 
@@ -722,6 +860,18 @@ fn build(cases: &[Case]) -> Built {
                 .iter()
                 .map(|&(w, _)| if case.fixed.is_some() { 0 } else { sample(&mut rng, w, state) })
                 .collect();
+            if let Some(f) = case.fx {
+                let (a, b) = fx_operands::pair(f, &mut rng);
+                let fpcr = fx_operands::fpcr(&mut rng, state as u32);
+                for (at, &(w, k)) in case.regs.iter().enumerate() {
+                    match (w, k) {
+                        (80, 0) => ins[at] = a & ((1 << 80) - 1),
+                        (80, 1) => ins[at] = b & ((1 << 80) - 1),
+                        (32, 0) => ins[at] = u128::from(fpcr),
+                        _ => {}
+                    }
+                }
+            }
             let mut state_regs = RegState::zeroed(isa);
             if let Some((inputs, _)) = &case.fixed {
                 for &(w, k, v) in inputs {
@@ -1041,5 +1191,75 @@ fn the_wide_c_needs_no_compiler_runtime_routine_on_wasm32() {
     for opt in ["-O0", "-O1", "-O2", "-Os"] {
         let found = wasm32_runtime_routines(&c, "wide", opt).expect("wasm32 target");
         assert!(found.is_empty(), "{opt}: the object calls {found:?}");
+    }
+    // The `fx` helpers, all 21 of them called by the functions of the cases: the same.
+    let fx = fx_built();
+    assert_all_translated(fx);
+    let c = format!("{PRE}{}\n", fx.c);
+    for opt in ["-O0", "-O1", "-O2", "-Os"] {
+        let found = wasm32_runtime_routines(&c, "fx", opt).expect("wasm32 target");
+        assert!(found.is_empty(), "{opt}: the object of the fx helpers calls {found:?}");
+    }
+}
+
+fn fx_built() -> &'static Built {
+    static BUILT: OnceLock<Built> = OnceLock::new();
+    BUILT.get_or_init(|| build(&fx_cases()))
+}
+
+/// Every function of the `fx` op is translated, and the C the emitter writes for it (operands
+/// that are expressions, results used once or twice, constants, a result across blocks) gives the
+/// interpreter's bits, exception byte included, over operands of every class and all rounding
+/// modes and precisions.
+#[test]
+fn fx_operations_run_in_c_as_the_interpreter_runs_the_ir() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let built = fx_built();
+    assert_all_translated(built);
+    for &f in FxFn::ALL {
+        let name = format!("fd_fx_{}(", f.name());
+        assert!(built.c.contains(&name), "no case calls {name}");
+    }
+    for flags in [&["-O0", "-w"][..], &["-O1", "-w"], &["-O2", "-w"]] {
+        let outcome = execute(built, &|c| c.to_string(), flags);
+        eprintln!(
+            "{} fx functions, {} runs compared with {flags:?}: {} mismatches",
+            built.cases, outcome.records, outcome.mismatches
+        );
+        assert_eq!(outcome.records, built.records);
+        assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
+    }
+}
+
+/// The comparison of the emitted `fx` code is not vacuous: a call of the wrong helper, or a result
+/// cut to the wrong width, is reported.
+#[test]
+fn the_harness_sees_the_emitted_fx_calls_go_wrong() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let built = fx_built();
+    assert_all_translated(built);
+    let in_functions = |from: &'static str, to: &'static str| -> Mutation {
+        Box::new(move |c: &str| {
+            let (header, body) = c_functions(c);
+            assert!(body.contains(from), "nothing to mutate: {from}");
+            format!("{header}{}", body.replace(from, to))
+        })
+    };
+    let mutations: Vec<(&str, Mutation)> = vec![
+        ("add calls sub", in_functions("fd_fx_add(", "fd_fx_sub(")),
+        ("mul calls sglmul", in_functions("fd_fx_mul(", "fd_fx_sglmul(")),
+        ("toi8 calls toi16", in_functions("(uint64_t)fd_fx_toi8(", "(uint64_t)fd_fx_toi16(")),
+        ("cmp result cut to 8 bits", in_functions("(uint64_t)fd_fx_cmp(", "(uint8_t)fd_fx_cmp(")),
+    ];
+    for (name, broken) in &mutations {
+        let outcome = execute(built, &**broken, &["-O1", "-w"]);
+        eprintln!("mutation `{name}`: {} mismatching runs", outcome.mismatches);
+        assert!(outcome.mismatches > 0, "the harness did not see: {name}");
     }
 }

@@ -262,9 +262,6 @@ impl Emitter<'_> {
         if matches!(op, Op::Call | Op::Return | Op::TailCall | Op::IndirectJump | Op::Unknown) {
             return None;
         }
-        if op == Op::FExt {
-            return Some("fx not translated yet".to_string());
-        }
         let args = func.args(inst);
         let bits = data.ty.bits();
         let widest = args.iter().map(|&x| func.ty(x).bits()).fold(bits, u32::max);
@@ -332,6 +329,7 @@ impl Emitter<'_> {
                 | Op::Insert
                 | Op::Concat
                 | Op::Select
+                | Op::FExt
         )
     }
 
@@ -380,6 +378,7 @@ impl Emitter<'_> {
                 | Op::Insert
                 | Op::Concat
                 | Op::Select
+                | Op::FExt
         ) && !self.gives_up(inst)
     }
 
@@ -932,6 +931,12 @@ impl Emitter<'_> {
             }
             Op::Concat => format!("({} << {tb}) | {}", widen(&a), widen(&b)),
             Op::Select => format!("({a} & 1) ? {b} : {c}"),
+            // The helper gives `value | exception byte << value bits`; a result of 64 bits or fewer
+            // (`cmp`, `toi8` to `toi32`, `tof32`) is the low half of it.
+            Op::FExt => {
+                let call = format!("fd_fx_{}({a}, {b}, {c})", data.fx_fn().name());
+                if bits > 64 { call } else { format!("(uint64_t){call}") }
+            }
             _ => return None,
         })
     }
