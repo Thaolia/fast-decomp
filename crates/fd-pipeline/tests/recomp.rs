@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use fd_pipeline::{Options, RecompOptions, Session};
+use fd_pipeline::{CpuModel, Options, RecompOptions, Session};
 
 fn open(name: &str) -> Session {
     let path = format!("{}/../fd-image/tests/fixtures/amiga/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -744,4 +744,147 @@ fn an_fmovem_of_fpu_registers_to_memory_and_back_runs_in_c() {
          fp3 bfff_8000000000000001\n\
          layout 1\n"
     );
+}
+
+// ---- the CPU model: a 68020 program read as a 68000 ----
+
+fn open_for(name: &str, cpu_model: CpuModel) -> Session {
+    let path = format!("{}/../fd-image/tests/fixtures/amiga/{name}", env!("CARGO_MANIFEST_DIR"));
+    fd_pipeline::open(Path::new(&path), &Options { jobs: 2, cpu_model, ..Options::default() }).expect("open")
+}
+
+/// The address of the symbol `name`.
+fn symbol(session: &Session, name: &str) -> u64 {
+    session.image().symbols().find(|s| s.name == name).unwrap_or_else(|| panic!("symbol {name}")).va
+}
+
+/// [`run`] that lets the program end with a trap (exit status 3): its output and status.
+fn run_status(c: &str, main: &str) -> Option<(i32, String)> {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return None;
+    }
+    let source = format!("{c}\n{HARNESS}\nint main(void) {{ reset();\n{main}\nreturn 0; }}\n");
+    let exe = fd_testkit::cc::compile_c(&source, &["-O1", "-w"]).unwrap_or_else(|e| panic!("{e}"));
+    let out = Command::new(exe).output().expect("run");
+    Some((out.status.code().expect("an exit status"), String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// The addresses of the `fd_trap(.., "illegal")` calls of `c`, in order.
+fn illegal_traps(c: &str) -> Vec<u64> {
+    c.lines()
+        .filter_map(|l| l.trim().strip_prefix("fd_trap(s, 0x")?.strip_suffix("ull, \"illegal\");"))
+        .map(|hex| u64::from_str_radix(hex, 16).expect("an address"))
+        .collect()
+}
+
+/// `cpumodel` holds words of the 68020 and later in functions with code before and after them.
+/// Read as a 68000, each of them is one trap of kind `illegal` at its operation word, and the
+/// rest of the function runs; read as the family, they are the instructions they are.
+#[test]
+fn a_68000_traps_on_the_words_it_lacks_and_runs_the_rest() {
+    let session = open_for("cpumodel", CpuModel::M68000);
+    let c = session.recompile().expect("recompile").c;
+    let at = |name: &str| symbol(&session, name);
+    // `unpk` in `mid`, `bfextu` in `head`, `cas` of `entry`, and one for each of the eight paths of
+    // `many`: extb, mul.l, div.l, bkpt, tst.w a0, cmpi to the program counter, link.l, an FPU word.
+    let expected = [at("_mid") + 8, at("_head") + 10, at("_entry")];
+    let found = illegal_traps(&c);
+    for want in &expected {
+        assert_eq!(found.iter().filter(|&&va| va == *want).count(), 1, "{want:#x} in {found:x?}");
+    }
+    // Eight traps in `many`, one for each path, each at the first word of its path.
+    let many = at("_many");
+    let in_many: Vec<u64> = found.iter().copied().filter(|&va| (many..many + 0x80).contains(&va)).collect();
+    assert_eq!(in_many.len(), 8, "{found:x?}");
+    assert_eq!(found.len(), 11, "one trap for each of the words: {found:x?}");
+    assert!(!c.contains("\"ud\"") && !c.contains("fd_unknown(s, 0x"), "no other kind of trap");
+
+    let Some((status, text)) = run_status(
+        &c,
+        &format!(
+            r#"
+        printf("mid0 %d\n", (int)CALL({mid:#x}, 0));
+        printf("head %d\n", (int)CALL({head:#x}, 3));
+        printf("many %d\n", (int)CALL({many:#x}, 77));
+        printf("plain %d\n", (int)CALL({plain:#x}, 7));
+        printf("wide %d\n", (int)CALL({wide:#x}, 5));
+        CALL({mid:#x}, 5);
+        printf("not reached\n");
+        "#,
+            mid = at("_mid"),
+            head = at("_head"),
+            many = at("_many"),
+            plain = at("_plain"),
+            wide = at("_wide"),
+        ),
+    ) else {
+        return;
+    };
+    assert_eq!(status, 3, "{text}");
+    assert_eq!(
+        text,
+        format!("mid0 1\nhead 4\nmany 99\nplain 21\nwide 14\ntrap illegal at {:x}\n", at("_mid") + 8)
+    );
+    // The negative path of `head` and each path of `many` traps at its own word.
+    for (function, argument) in [("_head", -1i64), ("_entry", 0), ("_many", 1), ("_many", 4), ("_many", 8)] {
+        let Some((status, text)) =
+            run_status(&c, &format!("CALL({:#x}, {});", at(function), argument as i32))
+        else {
+            return;
+        };
+        assert_eq!(status, 3, "{function}({argument}): {text}");
+        let va: u64 = text
+            .trim()
+            .strip_prefix("trap illegal at ")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .unwrap_or_else(|| panic!("{function}({argument}): {text}"));
+        assert!(found.contains(&va), "{function}({argument}): {va:#x} is not among {found:x?}");
+    }
+
+    // `beq` with the displacement byte $FF is a branch by -1: taken it is an address error (a trap
+    // of kind `other`, at the branch), not taken the 68000 goes on at the next word, which is
+    // `ori.b #8,d0` there, not the tail of a 32-bit branch.
+    let Some((status, text)) = run_status(&c, &format!("CALL({:#x}, 0);", at("_wide"))) else { return };
+    assert_eq!((status, text.trim()), (3, format!("trap other at {:x}", at("_wide") + 4).as_str()));
+
+    // The family reads the same bytes as instructions: no trap of kind `illegal`, `unpk` lifted.
+    let family = open_for("cpumodel", CpuModel::M68020Plus).recompile().expect("recompile").c;
+    assert!(illegal_traps(&family).is_empty() && !family.contains("\"illegal\""));
+    let Some((_, text)) = run_status(
+        &family,
+        &format!(
+            r#"printf("mid5 %d\n", (int)CALL({:#x}, 5)); printf("head -1 %d\n", (int)CALL({:#x}, -1));
+               printf("wide %d %d\n", (int)CALL({:#x}, 5), (int)CALL({:#x}, 0));"#,
+            at("_mid"),
+            at("_head"),
+            at("_wide"),
+            at("_wide")
+        ),
+    ) else {
+        return;
+    };
+    // mid: 5 + 5 = 10, unpk leaves d0, + 7. head(-1): bfextu d0{4:8} of 0xffffffff = 0xff.
+    assert_eq!(text, "mid5 17\nhead -1 255\nwide 6 0\n");
+}
+
+/// The 68000 ignores the scale of an index: `move.l (a0,d1.l*4),d0` loads from `a0 + d1`.
+#[test]
+fn a_68000_reads_a_scaled_index_unscaled() {
+    let main = |session: &Session| {
+        format!(
+            r#"
+        fd_store(&st, 0x201004, 4, 5); fd_store(&st, 0x201008, 4, 7);
+        fd_store(&st, 0x201010, 4, 100); fd_store(&st, 0x201014, 4, 200);
+        printf("scaled %d\n", (int)CALL({:#x}, 0x201000, 4));
+        "#,
+            symbol(session, "_scaled")
+        )
+    };
+    for (model, want) in [(CpuModel::M68000, "scaled 12\n"), (CpuModel::M68020Plus, "scaled 300\n")] {
+        let session = open_for("cpumodel", model);
+        let c = session.recompile().expect("recompile").c;
+        let Some((status, text)) = run_status(&c, &main(&session)) else { return };
+        assert_eq!((status, text.as_str()), (0, want), "{model}");
+    }
 }

@@ -1,9 +1,16 @@
 //! Decodes one instruction per input line: `ADDRESS HEXBYTES` (hexadecimal, no prefix); prints
-//! `LEN<TAB>TEXT`, or `invalid` / `truncated`. Used by `scripts/m68k_oracle.py`.
+//! `LEN<TAB>TEXT`, or `invalid` / `truncated`. Used by `scripts/m68k_oracle.py`, which compares the
+//! family's decoder: the CPU model is the family's unless the first argument is `68000`.
 
 use std::io::{BufRead, Write};
 
 fn main() {
+    let model: fd_m68k::Model = std::env::args().nth(1).map_or(fd_m68k::Model::default(), |text| {
+        text.parse().unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+    });
     let stdin = std::io::stdin();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut text = String::new();
@@ -15,7 +22,7 @@ fn main() {
         let bytes: Vec<u8> = (0..hex.len() / 2)
             .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
             .collect();
-        match fd_m68k::decode(&bytes, pc) {
+        match fd_m68k::decode_for(model, &bytes, pc) {
             Ok(insn) => {
                 text.clear();
                 fd_m68k::write_insn(&mut text, &insn);

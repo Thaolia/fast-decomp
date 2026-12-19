@@ -12,7 +12,12 @@
 //! undefined are found by running it twice, undefined values as all zeros then all ones), every
 //! byte either side wrote, the next PC, and which exception was raised. Cases r68k ends with an
 //! address error are skipped (the IR does not model alignment), as are encodings the 68000 reads
-//! differently from the 68020 the decoder follows (`is_68000`).
+//! differently from the 68020 the decoder follows (`not_68000`).
+//!
+//! A second sweep runs the same cases with the 68000 model (`Model::M68000`): the decoder and the
+//! lifter then read what the 68000 reads, so the scaled index words and the full-format words
+//! are checked by execution too; the words the model lacks are lifted as a trap of kind
+//! `illegal` and r68k must raise an exception on them (illegal instruction, line A or line F).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,8 +29,8 @@ use fd_ir::{
 };
 use fd_ir::{EventKind, Interp};
 use fd_m68k::{
-    Base, CodeSlice, Ea, Flow, ISA, Insn, LiftOptions, LiftScratch, Op, Operand, Size, decode, lift, op_name,
-    write_insn,
+    Base, CodeSlice, Ea, Flow, ISA, Insn, LiftOptions, LiftScratch, Model, Op, Operand, Size, decode,
+    decode_for, lacks, lift, op_name, write_insn,
 };
 use r68k::{
     AddressBus, AddressSpace, AutoInterruptController, Callbacks, ConfiguredCore, Core, Cycles, Exception,
@@ -308,6 +313,9 @@ struct Case {
 }
 
 struct V1 {
+    model: Model,
+    /// The case being lifted is an instruction of the family the model lacks.
+    reserved: bool,
     graph: FuncGraph,
     builder: FuncGraphBuilder,
     func: Function,
@@ -328,13 +336,15 @@ const PAGE_LEN: u32 = 0x1_0000;
 const PC_OFFSET: u32 = 0x8000;
 
 impl V1 {
-    fn new() -> V1 {
+    fn new(model: Model) -> V1 {
         let bus = Bus { mem: RefCell::new(Memory::new(0)), written: BTreeSet::new() };
         let mut page = vec![0u8; PAGE_LEN as usize];
         for pair in page.chunks_mut(2) {
             pair.copy_from_slice(&[0x4a, 0xfc]);
         }
         V1 {
+            model,
+            reserved: false,
             graph: FuncGraph::new(),
             builder: FuncGraphBuilder::new(),
             func: Function::new(&ISA),
@@ -413,18 +423,31 @@ impl V1 {
         b.finish(&mut self.graph).map_err(|e| format!("graph: {e:?}"))
     }
 
+    /// The one-block graph of an instruction the model lacks: discovery ends the block there as a
+    /// trap, and the lifter turns the stop into the trap of kind `illegal`.
+    fn build_reserved_graph(&mut self, insn: &Insn) -> Result<(), String> {
+        let va = |a: u32| Va(u64::from(a));
+        self.builder.begin(va(insn.pc));
+        self.builder.block(va(insn.pc), va(insn.pc + u32::from(insn.len)), BlockEnd::Trap);
+        self.builder.finish(&mut self.graph).map_err(|e| format!("graph: {e:?}"))
+    }
+
     /// Lifts `case`; `Ok(false)`: the lift is not exact (an `Unknown` effect).
     fn lift(&mut self, case: &Case, base: u32) -> Result<bool, String> {
         let at = (case.insn.pc - base) as usize;
         self.page[at..at + case.bytes.len()].copy_from_slice(&case.bytes);
-        let built = self.build_graph(&case.insn, base);
+        let built = if self.reserved {
+            self.build_reserved_graph(&case.insn)
+        } else {
+            self.build_graph(&case.insn, base)
+        };
         let code = CodeSlice { base: Va(u64::from(base)), bytes: &self.page };
         if built.is_ok() {
             lift(
                 &self.graph,
                 &code,
                 &TRANSPARENT,
-                &LiftOptions::default(),
+                &LiftOptions { model: self.model, ..LiftOptions::default() },
                 &mut self.func,
                 &mut self.scratch,
             );
@@ -441,7 +464,12 @@ impl V1 {
                 print_ir(&self.func)
             ));
         }
-        if !self.scratch.diagnostics.is_empty() {
+        if self.reserved {
+            // The one diagnostic of an instruction the model lacks.
+            if self.scratch.diagnostics.len() != 1 {
+                return Err(format!("diagnostics: {:?}", self.scratch.diagnostics));
+            }
+        } else if !self.scratch.diagnostics.is_empty() {
             return Err(format!("diagnostics: {:?}", self.scratch.diagnostics));
         }
         for block in self.func.blocks() {
@@ -643,16 +671,39 @@ struct Tally {
     address_error: u32,
     not_68000: u32,
     not_exact: u32,
+    /// Words the model lacks that lifted as an `illegal` trap where r68k took an exception.
+    trapped: u32,
     wraps: u32,
     defects: BTreeMap<&'static str, u32>,
 }
 
 #[test]
 fn every_68000_opword_against_r68k() {
+    sweep(Model::M68020Plus);
+}
+
+#[test]
+fn every_68000_opword_against_r68k_with_the_68000_model() {
+    sweep(Model::M68000);
+}
+
+/// What the 68000 does with a branch to an odd address, which r68k does not model: the model gives
+/// it the flow of an address error (a trap of kind `other` where the branch is taken), r68k takes
+/// the branch and faults at the next fetch, after the instruction. `Bcc`, `BRA` and `BSR` with the
+/// 8-bit displacement `$FF` are the main case: a branch by -1 for the model, and an illegal
+/// instruction for r68k, a port of Musashi.
+fn not_modelled_by_r68k(insn: &Insn, opword: u16) -> Option<&'static str> {
+    let odd = matches!(insn.op, Op::Bra | Op::Bsr | Op::Bcc)
+        && matches!(insn.ops[0], Operand::Target(t) if t & 1 != 0);
+    (odd || matches!(insn.op, Op::Bra | Op::Bsr | Op::Bcc) && opword & 0xff == 0xff)
+        .then_some("an odd branch target (r68k faults at the next fetch, or raises an illegal instruction)")
+}
+
+fn sweep(model: Model) {
     let variants: u32 = std::env::var("FD_V1_VARIANTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let filter = std::env::var("FD_V1_FILTER").ok();
     let show: usize = std::env::var("FD_V1_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut v1 = V1::new();
+    let mut v1 = V1::new(model);
     let mut rng = Rng(0x68000);
     let mut tally: BTreeMap<&'static str, Tally> = BTreeMap::new();
     let mut errors: Vec<String> = Vec::new();
@@ -667,14 +718,25 @@ fn every_68000_opword_against_r68k() {
             for _ in 0..10 {
                 bytes.extend(rng.ext().to_be_bytes());
             }
-            let Ok(insn) = decode(&bytes, pc) else { continue };
+            let reserved = match decode_for(model, &bytes, pc) {
+                Ok(_) => false,
+                Err(_) if lacks(model, &bytes, pc) => true,
+                Err(_) => continue,
+            };
+            let Ok(insn) = (if reserved { decode(&bytes, pc) } else { decode_for(model, &bytes, pc) }) else {
+                continue;
+            };
             bytes.truncate(usize::from(insn.len));
             let name = op_name(insn.op);
             if filter.as_deref().is_some_and(|f| f != name) {
                 break;
             }
             let entry = tally.entry(name).or_default();
-            if not_68000(&insn, opword).is_some() {
+            let skipped = match model {
+                Model::M68020Plus => not_68000(&insn, opword),
+                Model::M68000 => not_modelled_by_r68k(&insn, opword),
+            };
+            if !reserved && skipped.is_some() {
                 entry.not_68000 += 1;
                 continue;
             }
@@ -684,6 +746,33 @@ fn every_68000_opword_against_r68k() {
             }
             regs[15] &= !1;
             let case = Case { insn, bytes, regs, ccr: rng.u32() as u8 & 0x1f, seed: rng.next() };
+            if reserved {
+                // The model lacks the word: the lifted IR traps with `illegal` and r68k takes an
+                // exception on it (illegal instruction, line A or line F).
+                v1.reserved = true;
+                let lifted = v1.lift(&case, base);
+                v1.reserved = false;
+                let cpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v1.run_cpu(&case)));
+                let ir = v1.run_ir(&case, false);
+                let verdict = match (lifted, cpu, ir) {
+                    (Ok(_), Ok(CpuEnd::Done(cpu)), Ok(ir)) => (cpu.trap == Some(TrapKind::InvalidOpcode)
+                        && ir.trap == Some(TrapKind::Illegal))
+                    .then_some(())
+                    .ok_or(format!("cpu {:?}, ir {:?}", cpu.trap, ir.trap)),
+                    (Err(e), ..) | (_, _, Err(e)) => Err(e),
+                    (_, other, _) => Err(format!("the oracle did not take an exception: {}", other.is_ok())),
+                };
+                match verdict {
+                    Ok(()) => entry.trapped += 1,
+                    Err(why) => {
+                        *error_ops.entry(name).or_default() += 1;
+                        if error_ops[name] <= 2 {
+                            errors.push(format!("{opword:04x} {name} ({:02x?}): {why}", case.bytes));
+                        }
+                    }
+                }
+                continue;
+            }
             let describe = |why: &str| {
                 format!(
                     "{:04x} {} ({:02x?}) regs {:08x?} ccr {:05b}: {why}",
@@ -796,17 +885,18 @@ fn every_68000_opword_against_r68k() {
     }
     std::panic::set_hook(hook);
     println!(
-        "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
-        "op", "checked", "addrerr", "wraps", "not68000", "unknown", "errors"
+        "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "op", "checked", "addrerr", "wraps", "not68000", "unknown", "trapped", "errors"
     );
     for (name, t) in &tally {
         println!(
-            "{name:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "{name:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
             t.checked,
             t.address_error,
             t.wraps,
             t.not_68000,
             t.not_exact,
+            t.trapped,
             error_ops.get(name).copied().unwrap_or(0)
         );
         for (defect, n) in &t.defects {
@@ -817,7 +907,11 @@ fn every_68000_opword_against_r68k() {
     let unchecked: Vec<&str> = tally
         .iter()
         .filter(|(name, t)| {
-            t.checked == 0 && t.not_exact == 0 && t.not_68000 == 0 && !error_ops.contains_key(*name)
+            t.checked == 0
+                && t.not_exact == 0
+                && t.not_68000 == 0
+                && t.trapped == 0
+                && !error_ops.contains_key(*name)
         })
         .map(|(name, _)| *name)
         .collect();

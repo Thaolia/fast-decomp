@@ -112,13 +112,28 @@ tells the activation apart when the function is entered again by a deeper call. 
 coroutines, which are `setjmp`/`longjmp`, run this way. Limit: values the IR keeps in C variables
 across a call are not restored, and the lifted code keeps none between machine instructions.
 
+## The CPU model
+
+`recomp --cpu 68000` (`Options::cpu_model`) recompiles the image as the program of a 68000 machine (an
+A500): [M68K.md](M68K.md) (*The 68000 model*) says what the 68000 lacks and reads differently. Every
+instruction of the family that the 68000 does not have (`unpk`, a bit field, `extb.l`, a long multiply,
+`bkpt`, a coprocessor word, ...) that a path reaches is one `fd_trap(s, <address>, "illegal");`, the
+address being that of the operation word (a 68000 faults at the first word, whatever follows it), and the
+function goes on being translated on the other paths. The hook does not return in the tests'
+embedder; a host that wants the exception of the 68000 (vector 4, or 11 for a coprocessor word) takes it
+there. The kind is not `"ud"`, which is the instruction defined to fault (`illegal`, `$4AFC`). Under the
+default model, `--cpu 68020`, the C is what it was before the option existed. The instruction costs
+(`FD_TICK`) count a word the model lacks as one fetched word. `crates/fd-pipeline/tests/recomp.rs` runs the
+fixture `cpumodel` both ways; `recomp_diff.rs` compares C and IR for the fixtures, the single
+instructions and the sequences with the 68000 model too (the harness compares the kind of every trap).
+
 ## What the embedder provides
 
 | Hook | Called for |
 |---|---|
 | `fd_load(s, addr, bytes)`, `fd_store(s, addr, bytes, value)` | every memory access, in the instruction set's byte order |
 | `fd_unknown(s, va, what)` | an operation the emitter cannot translate (counted, see below) |
-| `fd_trap(s, va, kind)` | the IR's `trap`/`trapif`, unreachable code |
+| `fd_trap(s, va, kind)` | the IR's `trap`/`trapif`, unreachable code; `kind` is the trap's kind (`"ud"`, `"de"`, `"bp"`, ..., `"unreachable"`), and `"illegal"` for a word the CPU does not have (see *The CPU model*) |
 | `fd_unresolved(s, va, target)` | a call or jump to an address no recompiled function starts at; it may return, standing for the callee (a host function: it ends with `fd_host_return(s)`, which pops the return address and records it) |
 | `fd_system(s, va, next, kind, operand)` | an instruction the machine performs and the IR cannot say: see *A host that is a machine* |
 | `fd_hook(s, addr)` | with `--hooks`, a function the host stands for; the same contract as `fd_unresolved` |

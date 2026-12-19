@@ -4,7 +4,7 @@
 
 use fd_ir::{Inst, IntCC, MemEffect, RegId, SiteData, TrapKind, Ty, UndefReason, UnknownReason};
 
-use crate::insn::{Base, BfValue, Cond, Ea, Index, Indexed, Insn, Op, Operand, Size};
+use crate::insn::{Base, BfValue, Cond, Ea, Flow, Index, Indexed, Insn, Op, Operand, Size};
 use crate::lift::Lifter;
 use crate::regs::{self, CCR_SET, FPU_SET, GPR_SET, SYSTEM_SET, gpr};
 
@@ -434,6 +434,13 @@ impl Lifter<'_, '_, '_> {
         let size = i.size;
         match i.op {
             Op::Nop => {}
+            // The 68000 model's branch to an odd address, which the decoder leaves with the flow
+            // of an instruction that goes on: the address error when the condition holds is a trap
+            // of kind `other` (the IR has no alignment).
+            Op::Bcc if i.flow == Flow::Next => {
+                let holds = self.cond(i.cond);
+                self.b.trap_if(holds, TrapKind::Other);
+            }
             // One FPU control register, from or to an effective address; the moves of several
             // (`fmovem`) stay unknown.
             Op::FmoveCtl => match (a, b) {

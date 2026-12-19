@@ -406,7 +406,9 @@ one decode of each affected caller. godot: 503 noreturn functions, 4 inference r
 
 ### Jump tables
 
-(The m68k's prover is a separate, much smaller one, for one table shape: [M68K.md](M68K.md).)
+(The m68k's prover is a separate, much smaller one, for one table shape: [M68K.md](M68K.md). The m68k
+cursor follows the CPU model, `Options::m68k_model`: with the 68000 a word of the family that the 68000 lacks is a
+`Trap` of the family instruction's length that is `suspicious`, [M68K.md](M68K.md), "The 68000 model".)
 
 At an indirect jump the explorer takes the jump's block and the chain of *sole predecessors* above it
 (at most 16 blocks / 2 KiB; the function entry ends a chain because the caller precedes it) and replays

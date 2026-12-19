@@ -31,7 +31,7 @@ use fd_core::{FgBlock, FuncGraph, FuncGraphBuilder, Va};
 use fd_discover::Program;
 use fd_image::Image;
 use fd_libdata::fd::{self, FdFile, Func};
-use fd_m68k::{Base, Ea, Indexed, Insn, Op, Operand, decode};
+use fd_m68k::{Base, Ea, Indexed, Insn, Model, Op, Operand, decode_for};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The `.fd` files of a directory.
@@ -126,9 +126,9 @@ impl FdSet {
     }
 
     /// The calls of `image`'s functions whose library and function are known.
-    pub(crate) fn find_calls(&self, image: &Image, program: &Program) -> Vec<Named<'_>> {
+    pub(crate) fn find_calls(&self, image: &Image, program: &Program, model: Model) -> Vec<Named<'_>> {
         let mut known = Known::default();
-        let mut scan = scan_blocks(image, program, &known);
+        let mut scan = scan_blocks(image, program, &known, model);
         // A global that holds exec's base lets `OpenLibrary` be recognised through it, the
         // libraries it opens name more globals, and what a function returns or is called with
         // reaches the functions around it one call further each time.
@@ -138,7 +138,7 @@ impl FdSet {
                 break;
             }
             known = next;
-            scan = scan_blocks(image, program, &known);
+            scan = scan_blocks(image, program, &known, model);
         }
         let mut out = Vec::new();
         for (&site, call) in &scan.sites {
@@ -304,10 +304,10 @@ struct Scan {
 
 /// Runs the abstract interpreter over every function, to a fixpoint per function: the state at
 /// the start of a block is what all its predecessors leave in common.
-fn scan_blocks(image: &Image, program: &Program, known: &Known) -> Scan {
+fn scan_blocks(image: &Image, program: &Program, known: &Known, model: Model) -> Scan {
     let mut out = Scan::default();
     let (mut builder, mut graph) = (FuncGraphBuilder::new(), FuncGraph::new());
-    let mut machine = Machine { image, known, out: &mut out, record: false, function: 0 };
+    let mut machine = Machine { image, known, model, out: &mut out, record: false, function: 0 };
     for function in program.functions() {
         if function.graph(&mut builder, &mut graph).is_err() {
             continue;
@@ -372,6 +372,8 @@ fn scan_blocks(image: &Image, program: &Program, known: &Known) -> Scan {
 struct Machine<'a> {
     image: &'a Image,
     known: &'a Known,
+    /// The CPU model the instructions are decoded with (the session's).
+    model: Model,
     out: &'a mut Scan,
     /// Whether calls and stores are written to `out`: the last pass over a block, with the state
     /// the fixpoint settled on.
@@ -385,7 +387,7 @@ impl Machine<'_> {
         let mut pc = start;
         while pc < end {
             let Some(bytes) = self.image.bytes_from(pc) else { break };
-            let Ok(insn) = decode(&bytes[..bytes.len().min(22)], pc as u32) else { break };
+            let Ok(insn) = decode_for(self.model, &bytes[..bytes.len().min(22)], pc as u32) else { break };
             self.step(&insn, regs);
             pc += u64::from(insn.len);
         }

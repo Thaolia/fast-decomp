@@ -421,7 +421,9 @@ Memory has no types and no SSA: loads, stores, calls and unknown effects stay in
 values of the address type; address arithmetic is ordinary `add`/`mul`.
 
 Trap kinds: `de` (divide error), `bp` (breakpoint), `ud` (invalid opcode), `of` (overflow), `br` (bound
-range), `abort` (deliberate abort, e.g. fast-fail), `hlt`, `other`. A wider-than-result x86 division is a
+range), `abort` (deliberate abort, e.g. fast-fail), `hlt`, `other`, `illegal` (an instruction the
+target CPU does not have: the m68k lifter emits it for a word a 68000 lacks, [M68K.md](M68K.md), "The
+68000 model"; `ud` stays for an instruction defined to fault). A wider-than-result x86 division is a
 128-bit `udiv` followed by `trapif.de` on the quotient not fitting; an ISA whose division does not trap
 guards the divisor with `select`.
 

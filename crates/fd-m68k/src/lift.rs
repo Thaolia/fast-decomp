@@ -9,9 +9,10 @@ use fd_ir::{
     TrapKind, Ty, UndefReason,
 };
 
-use crate::decode::decode;
+use crate::decode::{decode_for, lacks};
 use crate::idiom::{ReturnCall, return_call};
 use crate::insn::{Base, Ea, Flow, Index, Indexed, Insn, Op, Operand, Size};
+use crate::model::Model;
 use crate::regs::{self, CCR_SET, ISA};
 
 /// Lifting options.
@@ -22,11 +23,40 @@ pub struct LiftOptions<'r> {
     /// The bytes of the image the program rewrites while it runs, as sorted `(address, size)`:
     /// an operand that holds one is read from memory when its instruction runs (`fields.rs`).
     pub volatile: &'r [(u64, u64)],
+    /// The CPU the code is for. It is the model the graph was discovered with: with
+    /// [`Model::M68000`], a word the 68000 lacks but the family has (`unpk`, a bit field, an FPU
+    /// word...) where the graph stops, or where it ends `Invalid`, is lifted as a trap of kind
+    /// `illegal` at the address of its operation word; the default decodes the union of the family.
+    pub model: Model,
 }
 
 /// The decoded instructions of one graph block: first index into `insts`, count, and where and
 /// why decoding stopped short.
-type DecodedBlock = (u32, u32, Option<(Va, DiagCode)>);
+#[derive(Clone, Copy)]
+struct DecodedBlock {
+    first: u32,
+    count: u32,
+    stop: Option<(Va, DiagCode)>,
+    /// Where the CPU model lacks the instruction the family has: at the stop, or, for a block
+    /// the graph ends `Invalid`, at its end.
+    illegal: Option<Va>,
+}
+
+/// The longest instruction: two operands with full-format index extensions (2 + 2 * (2 + 4 + 4)).
+const MAX_INSN_LEN: usize = 22;
+
+/// Whether `model` lacks the instruction at `va` (`decode::lacks`).
+fn lacks_at<'c>(code: &impl CodeSource<'c>, va: Va, model: Model) -> bool {
+    if model == Model::M68020Plus {
+        return false;
+    }
+    // The bytes available may end inside the longest instruction.
+    (2..=MAX_INSN_LEN)
+        .rev()
+        .step_by(2)
+        .find_map(|len| code.code(va, len))
+        .is_some_and(|bytes| lacks(model, bytes, va.0 as u32))
+}
 
 /// Reusable state of the lifter, one per thread.
 #[derive(Default)]
@@ -115,7 +145,7 @@ pub fn lift<'c>(
     out.reset(&ISA);
     out.va = graph.entry();
     scratch.diagnostics.clear();
-    decode_blocks(graph, code, scratch);
+    decode_blocks(graph, code, options.model, scratch);
     abi.call_reads(&mut scratch.call_reads);
     abi.return_reads(&mut scratch.return_reads);
     abi.tail_call_reads(&mut scratch.tail_reads);
@@ -146,20 +176,21 @@ pub fn lift<'c>(
     stats
 }
 
-fn decode_blocks<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftScratch) {
+fn decode_blocks<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, model: Model, scratch: &mut LiftScratch) {
     scratch.insts.clear();
     scratch.blocks.clear();
     for block in graph.blocks().iter() {
         let first = scratch.insts.len() as u32;
         let len = usize::try_from(block.end.0.saturating_sub(block.start.0)).unwrap_or(usize::MAX);
         let mut stop = None;
+        let mut illegal = None;
         match code.code(block.start, len) {
             None => stop = Some((block.start, DiagCode::Truncated)),
             Some(bytes) => {
                 let mut at = 0usize;
                 while at < bytes.len() {
                     let va = block.start.0.wrapping_add(at as u64);
-                    match decode(&bytes[at..], va as u32) {
+                    match decode_for(model, &bytes[at..], va as u32) {
                         Ok(insn) => {
                             scratch.insts.push(insn);
                             at += usize::from(insn.len);
@@ -168,13 +199,19 @@ fn decode_blocks<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mu
                         // graph knows.
                         Err(_) => {
                             stop = Some((Va(va), DiagCode::InvalidInstruction));
+                            if lacks_at(code, Va(va), model) {
+                                illegal = Some(Va(va));
+                            }
                             break;
                         }
                     }
                 }
+                if stop.is_none() && block.end_kind == BlockEnd::Invalid && lacks_at(code, block.end, model) {
+                    illegal = Some(block.end);
+                }
             }
         }
-        scratch.blocks.push((first, scratch.insts.len() as u32 - first, stop));
+        scratch.blocks.push(DecodedBlock { first, count: scratch.insts.len() as u32 - first, stop, illegal });
     }
 }
 
@@ -201,7 +238,7 @@ enum Outcome {
 
 fn lift_block(lifter: &mut Lifter<'_, '_, '_>, graph: &FuncGraph, id: FgBlock, stats: &mut LiftStats) {
     let data = *graph.block(id);
-    let (first, count, stop) = lifter.scratch.blocks[id.index()];
+    let DecodedBlock { first, count, stop, illegal } = lifter.scratch.blocks[id.index()];
     lifter.b.switch_to(ir_block(id));
     lifter.selector = None;
     let table = match data.end_kind {
@@ -254,6 +291,10 @@ fn lift_block(lifter: &mut Lifter<'_, '_, '_>, graph: &FuncGraph, id: FgBlock, s
             }
             return;
         }
+    }
+    if let Some(at) = illegal {
+        lifter.illegal_trap(at);
+        return;
     }
     if let Some((at, code)) = stop {
         if data.end_kind != BlockEnd::Invalid || code != DiagCode::InvalidInstruction {
@@ -413,6 +454,11 @@ fn lift_last(
             lifter.b.trap(TrapKind::InvalidOpcode);
             Outcome::Terminated
         }
+        // `bra` and `bsr` to an odd address (the 68000 model): the address error.
+        BlockEnd::Trap if matches!(insn.op, Op::Bra | Op::Bsr) && insn.flow == Flow::Undefined => {
+            lifter.b.trap(TrapKind::Other);
+            Outcome::Terminated
+        }
         BlockEnd::Trap if insn.op == Op::Bkpt => {
             lifter.b.trap(TrapKind::Breakpoint);
             Outcome::Terminated
@@ -551,6 +597,17 @@ impl Lifter<'_, '_, '_> {
 
     pub(crate) fn c32(&mut self, value: u32) -> Inst {
         self.b.iconst(Ty::I32, u64::from(value))
+    }
+
+    /// A trap of kind `illegal` at `at`, the operation word of an instruction the CPU model
+    /// lacks.
+    fn illegal_trap(&mut self, at: Va) {
+        self.diag(
+            Diagnostic::warning(DiagCode::InvalidInstruction, Some(at))
+                .with_message("not a 68000 instruction: lifted as an illegal-instruction trap"),
+        );
+        self.b.set_va(at);
+        self.b.trap(TrapKind::Illegal);
     }
 
     fn unresolved_jump_to(&mut self, target: u64) {

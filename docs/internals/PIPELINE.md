@@ -42,7 +42,9 @@ the image's GUID and age). `load_image` loads without discovering (the `info` co
 Opening reads the debug information first (`debuginfo.rs`, [NAMES.md](NAMES.md) section 4): the
 PDB of a PE (`Options::pdb`, else the CodeView record's path, else its file name next to the
 image; a mismatch is an error for `Options::pdb` and a message in `debug_messages()` otherwise),
-the DWARF of an ELF; `Options::no_debug` skips it.
+the DWARF of an ELF; `Options::no_debug` skips it. `Options::cpu_model` is the CPU an m68k image is read for (the
+family by default, or the 68000: [M68K.md](M68K.md), "The 68000 model"); it is one for the life of the
+session and reaches discovery, the lifter, the disassembly, `recomp` and the Amiga scans through `Session::cpu_model`.
 
 `Session` gives `image()`, `program()`, `abi()`, `library()`, `names()`, `functions()` (id,
 entry, size, instructions, name), `flags(id)`, `select(Selector::Name | Address)` (a name in any

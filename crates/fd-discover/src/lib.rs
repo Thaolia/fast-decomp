@@ -56,6 +56,9 @@ pub struct Options<'a> {
     pub pointer_scan: bool,
     /// Stage 3: make functions of unclaimed executable bytes that decode cleanly.
     pub gap_scan: bool,
+    /// m68k images: the CPU whose instruction set discovery decodes (the lifter must be given
+    /// the same one). The default is the union of the 68000 family.
+    pub m68k_model: fd_m68k::Model,
 }
 
 impl Default for Options<'_> {
@@ -69,6 +72,7 @@ impl Default for Options<'_> {
             unproven_tables: true,
             pointer_scan: true,
             gap_scan: true,
+            m68k_model: fd_m68k::Model::default(),
         }
     }
 }
@@ -161,11 +165,18 @@ pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, 
             driver.run(options);
             Ok(driver.finish())
         }
-        Arch::M68k => {
-            let mut driver = driver::Driver::<m68k::M68k>::new(image, options);
-            driver.run(options);
-            Ok(driver.finish())
-        }
+        Arch::M68k => match options.m68k_model {
+            fd_m68k::Model::M68020Plus => {
+                let mut driver = driver::Driver::<m68k::M68k<false>>::new(image, options);
+                driver.run(options);
+                Ok(driver.finish())
+            }
+            fd_m68k::Model::M68000 => {
+                let mut driver = driver::Driver::<m68k::M68k<true>>::new(image, options);
+                driver.run(options);
+                Ok(driver.finish())
+            }
+        },
         arch => Err(DiscoverError::UnsupportedArch(arch)),
     }
 }

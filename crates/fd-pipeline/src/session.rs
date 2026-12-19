@@ -70,6 +70,12 @@ pub struct Options {
     /// calls `jsr -n(a6)` of an Amiga image get the names and register arguments they give
     /// (docs/internals/M68K.md, "Library calls"). Other images ignore it.
     pub fd_dir: Option<PathBuf>,
+    /// m68k images: the CPU whose instruction set the image is read with (docs/internals/M68K.md,
+    /// "The 68000 model"). The default is the union of the 68000 family. With `M68000` a word the
+    /// 68000 lacks ends discovery's flow and is lifted as a trap of kind `illegal`. One model for
+    /// the life of a session, at every decode: discovery, the lifter, the disassembly, the
+    /// recompiler, the scans of the Amiga hardware registers. Other images ignore it.
+    pub cpu_model: fd_m68k::Model,
 }
 
 /// Per-function processing options shared by `decompile_one` and `run`.
@@ -280,6 +286,7 @@ impl Session {
         let discover_options = fd_discover::Options {
             noreturn_import: &noreturn,
             debug_entries: &debug_entries,
+            m68k_model: options.cpu_model,
             ..fd_discover::Options::default()
         };
         let program =
@@ -305,7 +312,7 @@ impl Session {
         if let Some(dir) = options.fd_dir.as_deref().filter(|_| image.abi() == Abi::AmigaOs) {
             let (set, messages) = crate::amiga::FdSet::load(dir).map_err(Error::FdDir)?;
             debug_messages.extend(messages);
-            imports.add_library_calls(&set.find_calls(&image, &program), abi);
+            imports.add_library_calls(&set.find_calls(&image, &program, options.cpu_model), abi);
         }
         let own_protos = imports.own_prototypes(&program, &image, library, abi, libsig.as_ref());
         let through_rax: Vec<Va> = program
@@ -418,6 +425,11 @@ impl Session {
 
     pub fn image(&self) -> &Image {
         &self.image
+    }
+
+    /// The CPU model the session was opened with (`Options::cpu_model`).
+    pub fn cpu_model(&self) -> fd_m68k::Model {
+        self.options.cpu_model
     }
 
     /// The project the session shows, bound to its program.

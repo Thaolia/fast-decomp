@@ -7,6 +7,7 @@
 //! the instruction does not allow, so that data is not taken for code.
 
 use crate::insn::*;
+use crate::model::{Model, lacks_68000};
 
 /// Why bytes do not decode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,9 +64,18 @@ const fn class(mode: u16, reg: u16) -> u16 {
 
 type R<T> = Result<T, Error>;
 
-/// Decodes the instruction at the start of `bytes`, whose first byte is at address `pc`.
+/// Decodes the instruction at the start of `bytes`, whose first byte is at address `pc`, with
+/// the union of the family ([`Model::M68020Plus`]).
 pub fn decode(bytes: &[u8], pc: u32) -> Result<Insn, Error> {
-    let mut d = Decoder { bytes, pc, pos: 0 };
+    decode_for(Model::M68020Plus, bytes, pc)
+}
+
+/// [`decode`] for CPU `model`. With [`Model::M68000`] a word the 68000 lacks is
+/// `Err(Error::Invalid)`, and what it reads differently from the family is read its way: an
+/// index extension word is always the brief format (the 68000 ignores bit 8 and the scale),
+/// and a branch whose 8-bit displacement is `$FF` has the displacement -1.
+pub fn decode_for(model: Model, bytes: &[u8], pc: u32) -> Result<Insn, Error> {
+    let mut d = Decoder { bytes, pc, pos: 0, model };
     let word = d.word()?;
     let mut insn = Insn {
         pc,
@@ -79,13 +89,26 @@ pub fn decode(bytes: &[u8], pc: u32) -> Result<Insn, Error> {
     };
     d.instruction(word, &mut insn)?;
     insn.len = d.pos as u8;
+    if model == Model::M68000 && lacks_68000(&insn, word) {
+        return Err(Error::Invalid);
+    }
     Ok(insn)
+}
+
+/// Whether `model` lacks the instruction at the start of `bytes` (at address `pc`): the union of
+/// the family decodes it and the model does not. For [`Model::M68000`], a word a 68000 takes its
+/// illegal-instruction exception on, which the lifter turns into a trap of kind `illegal`; it
+/// is never so for the default model. A word invalid in the family too is not "lacked": it is
+/// not an instruction on any model.
+pub fn lacks(model: Model, bytes: &[u8], pc: u32) -> bool {
+    model != Model::M68020Plus && decode(bytes, pc).is_ok() && decode_for(model, bytes, pc).is_err()
 }
 
 struct Decoder<'a> {
     bytes: &'a [u8],
     pc: u32,
     pos: usize,
+    model: Model,
 }
 
 const fn size2(bits: u16) -> Option<Size> {
@@ -168,8 +191,10 @@ impl Decoder<'_> {
     fn indexed(&mut self, base: Base) -> R<Indexed> {
         let ext = self.word()?;
         let index_reg = ((ext >> 12) & 15) as u8;
-        let index = Index { reg: index_reg, long: ext & 0x0800 != 0, scale: 1 << ((ext >> 9) & 3) };
-        if ext & 0x0100 == 0 {
+        let m68000 = self.model == Model::M68000;
+        let scale = if m68000 { 1 } else { 1 << ((ext >> 9) & 3) };
+        let index = Index { reg: index_reg, long: ext & 0x0800 != 0, scale };
+        if ext & 0x0100 == 0 || m68000 {
             return Ok(Indexed {
                 base,
                 index: Some(index),
@@ -813,26 +838,31 @@ impl Decoder<'_> {
         let base = self.here();
         let (disp, size) = match w as u8 {
             0x00 => (i32::from(self.word()? as i16), Size::Word),
-            0xff => (self.long()? as i32, Size::Long),
+            0xff if self.model == Model::M68020Plus => (self.long()? as i32, Size::Long),
             d => (i32::from(d as i8), Size::Byte),
         };
         let target = base.wrapping_add(disp as u32);
         let cond = Cond::from_bits(w >> 8);
         i.size = size;
         i.ops[0] = Operand::Target(target);
+        // The 68000 takes an address error when it branches to an odd address: control does not
+        // go there. `bra` and `bsr` never continue (`Undefined`); `bcc` goes on with the next
+        // instruction when its condition fails and faults when it holds, which the lifter says
+        // with a conditional trap (`Next`: the graph has no edge to the odd target).
+        let faults = self.model == Model::M68000 && target & 1 != 0;
         match cond {
             Cond::T => {
                 i.op = Op::Bra;
-                i.flow = Flow::Jump(target);
+                i.flow = if faults { Flow::Undefined } else { Flow::Jump(target) };
             }
             Cond::F => {
                 i.op = Op::Bsr;
-                i.flow = Flow::Call(target);
+                i.flow = if faults { Flow::Undefined } else { Flow::Call(target) };
             }
             _ => {
                 i.op = Op::Bcc;
                 i.cond = cond;
-                i.flow = Flow::CondJump(target);
+                i.flow = if faults { Flow::Next } else { Flow::CondJump(target) };
             }
         }
         Ok(())

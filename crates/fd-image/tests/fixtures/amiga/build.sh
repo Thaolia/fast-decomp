@@ -8,6 +8,8 @@ for name in prog lib calc switch filler skip tail bits libjmp pair strcode share
 done
 # The 68020 form (d32,a4) of a small-data access needs the full extension word.
 vasmm68k_mot -quiet -no-opt -m68020 -Fhunk -o smalldata.o smalldata.s
+# Words of the 68020 inside functions: the 68000 model reads them as the 68000 does (cpumodel.s).
+vasmm68k_mot -quiet -no-opt -m68020 -m68881 -Fhunk -o cpumodel.o cpumodel.s
 vlink -bamigahunk -o prog prog.o
 vlink -bamigahunk -Rshort -o prog-short prog.o
 vlink -bamigahunk -s -o lib lib.o
@@ -53,4 +55,5 @@ vlink -bamigahunk -o patchself patchself.o
 vlink -bamigahunk -o hwaccess hwaccess.o
 vlink -bamigahunk -o patchstep patchstep.o
 vlink -bamigahunk -o hwflow hwflow.o
-rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o
+vlink -bamigahunk -o cpumodel cpumodel.o
+rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o cpumodel.o

@@ -76,18 +76,27 @@ impl Session {
         }
         let hooks: std::collections::HashSet<u64> = hooks.iter().copied().collect();
         let hooked = |va: u64| hooks.contains(&va);
+        let model = self.cpu_model();
         let decode = |va: u64| {
             // An instruction starts at an even address.
             let bytes = image.bytes_from(va).filter(|_| va & 1 == 0)?;
-            fd_m68k::decode(bytes, va as u32).ok()
+            fd_m68k::decode_for(model, bytes, va as u32).ok()
         };
         // Four clock cycles for each word of the instruction: what the 68000 spends fetching it.
         // The data accesses are the host's to count, in its memory hooks.
-        let insn_cost = |va: u64| decode(va).map(|i| 2 * u32::from(i.len));
+        let insn_cost = |va: u64| match decode(va) {
+            Some(i) => Some(2 * u32::from(i.len)),
+            // A word the model lacks is fetched like any other (one word); the exception that
+            // follows is the host's.
+            None => image
+                .bytes_from(va)
+                .filter(|bytes| va & 1 == 0 && fd_m68k::lacks(model, bytes, va as u32))
+                .map(|_| 4),
+        };
         let system_op = |va: u64| decode(va).and_then(|i| system_op(&i));
         let insn_len = |va: u64| {
             let bytes = image.bytes_from(va)?;
-            fd_m68k::decode(bytes, va as u32).ok().map(|i| u32::from(i.len))
+            fd_m68k::decode_for(model, bytes, va as u32).ok().map(|i| u32::from(i.len))
         };
         let has_function = |va: u64| known.contains(&va);
         // libnix and libc name their `setjmp` like this: the call returns again when a `longjmp` comes
@@ -156,6 +165,7 @@ impl Session {
 /// instruction, which is not what runs.
 fn dynamic_spans(session: &Session) -> (Vec<(u64, u64)>, Vec<u64>) {
     let image = session.image();
+    let model = session.cpu_model();
     let volatile = image.volatile();
     let (mut spans, mut leftover) = (Vec::new(), Vec::new());
     if volatile.is_empty() {
@@ -168,7 +178,9 @@ fn dynamic_spans(session: &Session) -> (Vec<(u64, u64)>, Vec<u64>) {
             }
             let mut va = start.0;
             while va < end.0 {
-                let Some(insn) = image.bytes_from(va).and_then(|b| fd_m68k::decode(b, va as u32).ok()) else {
+                let Some(insn) =
+                    image.bytes_from(va).and_then(|b| fd_m68k::decode_for(model, b, va as u32).ok())
+                else {
                     break;
                 };
                 let (fields, left) = fd_m68k::dynamic_fields(&insn, volatile);

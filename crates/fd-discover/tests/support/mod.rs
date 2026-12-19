@@ -53,6 +53,7 @@ pub fn run_setup(image: &Image, setup: Setup<'_>) -> Program {
         unproven_tables: setup.unproven_tables,
         pointer_scan: setup.pointers,
         gap_scan: setup.gaps,
+        ..Options::default()
     };
     discover(image, &options).expect("x86-64 image")
 }

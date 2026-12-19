@@ -551,10 +551,15 @@ impl Server {
         }
         fd_pipeline::release_free_memory();
         eprintln!(
-            "fast-decomp: {}: ready: {} functions in {:.2} s{}",
+            "fast-decomp: {}: ready: {} functions in {:.2} s{}{}",
             args.file,
             resident.session().program().num_functions(),
             clock.elapsed().as_secs_f64(),
+            // The model is the session's for its whole life: say it when it is not the default.
+            match resident.session().cpu_model() {
+                fd_pipeline::CpuModel::M68020Plus => String::new(),
+                model => format!(", CPU model {model}"),
+            },
             resident
                 .session()
                 .project()

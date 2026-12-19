@@ -47,6 +47,7 @@ const PROFILE: (&str, bool) = ("--profile", false);
 const PROJECT: (&str, bool) = ("--project", true);
 const NO_PROJECT: (&str, bool) = ("--no-project", false);
 const FORCE: (&str, bool) = ("--force", false);
+const CPU: (&str, bool) = ("--cpu", true);
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -54,12 +55,12 @@ const COMMANDS: &[Command] = &[
         usage: "info FILE",
         about: "Format, architecture, sections, imports, function hints, debug pointers; and the\n\
                 discovery counters when the image is x86-64.",
-        flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, FD_DIR, NO_CLASS_METADATA],
+        flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, FD_DIR, NO_CLASS_METADATA, CPU],
         run: cmd_info,
     },
     Command {
         name: "functions",
-        usage: "functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json] [--jobs N]",
+        usage: "functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json] [--cpu 68000|68020] [--jobs N]",
         about: "Lists the discovered functions: address, size in bytes, instructions, name, flags, the\n\
                 name's source and the source file the function's reporter calls name (likely).\n\
                 --name keeps the functions whose name contains SUBSTR (case-insensitive); --source\n\
@@ -79,6 +80,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -87,7 +89,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "disasm",
-        usage: "disasm FILE (--function NAME | --address VA) [--jobs N]",
+        usage: "disasm FILE (--function NAME | --address VA) [--cpu 68000|68020] [--jobs N]",
         about: "Disassembly of one function, block by block, with each block's end and edges.",
         flags: &[
             ("--function", true),
@@ -100,6 +102,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -125,6 +128,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -133,7 +137,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "decompile",
-        usage: "decompile FILE (--function NAME | --address VA) [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread] [--jobs N]",
+        usage: "decompile FILE (--function NAME | --address VA) [--cpu 68000|68020] [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread] [--jobs N]",
         about: "Decompiles one function to C on standard output (the types and helpers it uses are\n\
                 in fd_prelude.h, which export writes). --exact prints the text a full export writes\n\
                 (the whole program is analysed first: about the time of an export); --local analyses\n\
@@ -163,6 +167,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -171,7 +176,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export",
-        usage: "export FILE --out PATH [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
+        usage: "export FILE --out PATH [--cpu 68000|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
         about: "Decompiles every function. PATH is a directory receiving functions/<bucket>/<address>_<name>.c,\n\
                 index.tsv, diagnostics.tsv and fd_prelude.h; with --single-file PATH is one .c file\n\
                 holding every function in address order (fd_prelude.h is written next to it).\n\
@@ -199,6 +204,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -207,7 +213,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "recomp",
-        usage: "recomp FILE --out PATH.c [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]",
+        usage: "recomp FILE --out PATH.c [--cpu 68000|68020] [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]",
         about: "Recompiles every function to C that does what the register-form IR does (m68k images\n\
                 only): one C function per function, a dispatcher, and the runtime header inlined. The\n\
                 hooks the file declares (fd_load, fd_store, fd_trap, fd_unknown, fd_unresolved) are the\n\
@@ -221,7 +227,10 @@ const COMMANDS: &[Command] = &[
                 may define. --function-table also writes, for each function, the runs of bytes it\n\
                 was translated from and their hash (fd_functions, fd_code_ranges, fd_num_functions),\n\
                 for a program whose memory holds code that changes. Prints what was not translated on\n\
-                standard error.",
+                standard error. --cpu 68000 reads the image as a 68000 binary (the default, 68020, is the\n\
+                union of the 68000 family): a word a 68000 does not have (`unpk`, a bit field, a\n\
+                coprocessor word...) becomes fd_trap(s, address, \"illegal\") at its operation word, and\n\
+                the bits it ignores are ignored (docs/internals/M68K.md, \"The 68000 model\").",
         flags: &[
             ("--out", true),
             ("--embed-image", false),
@@ -230,6 +239,7 @@ const COMMANDS: &[Command] = &[
             JOBS,
             NO_DEBUG,
             FD_DIR,
+            CPU,
             PROJECT,
             NO_PROJECT,
         ],
@@ -251,6 +261,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -278,6 +289,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -303,6 +315,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -326,6 +339,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -347,6 +361,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -377,6 +392,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -385,7 +401,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "selfcheck",
-        usage: "selfcheck FILE [--sample N] [--seeds N] [--no-unthread] [--jobs N] [--profile]",
+        usage: "selfcheck FILE [--cpu 68000|68020] [--sample N] [--seeds N] [--no-unthread] [--jobs N] [--profile]",
         about: "Runs every checker (IR verifier after lift, SSA, simplification and analysis;\n\
                 equivalence of lifted and optimized IR, frame-aware equivalence of optimized and\n\
                 analyzed IR, AST against IR, each on --seeds random states, default 4; region\n\
@@ -404,6 +420,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -428,6 +445,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -448,6 +466,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
             PROJECT,
             NO_PROJECT,
             FORCE,
@@ -471,6 +490,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
         ],
         run: project::cmd_init,
     },
@@ -493,6 +513,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
         ],
         run: project::cmd_check,
     },
@@ -513,6 +534,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
         ],
         run: project::cmd_status,
     },
@@ -522,7 +544,19 @@ const COMMANDS: &[Command] = &[
         about: "Rewrites annotations.jsonl with one line per subject (the current value of each\n\
                 property), in a stable order, without retracted and replaced records. Refuses while\n\
                 a line does not read (it would be lost) unless --force.",
-        flags: &[PROJECT, FORCE, JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, FD_DIR, NO_CLASS_METADATA],
+        flags: &[
+            PROJECT,
+            FORCE,
+            JOBS,
+            PDB,
+            NO_DEBUG,
+            NO_LIBSIG,
+            COMPILER,
+            LIBSIG,
+            FD_DIR,
+            NO_CLASS_METADATA,
+            CPU,
+        ],
         run: project::cmd_compact,
     },
     Command {
@@ -560,6 +594,7 @@ const COMMANDS: &[Command] = &[
             LIBSIG,
             FD_DIR,
             NO_CLASS_METADATA,
+            CPU,
         ],
         run: project::cmd_annotate,
     },
@@ -626,6 +661,12 @@ impl Args {
                 only_files: false,
             },
             fd_dir: self.value("--fd-dir").map(std::path::PathBuf::from),
+            cpu_model: match self.value("--cpu") {
+                None => fd_pipeline::CpuModel::default(),
+                Some(text) => {
+                    text.parse().map_err(|e: fd_pipeline::UnknownCpuModel| usage_error(e.to_string()))?
+                }
+            },
             ..Options::default()
         })
     }

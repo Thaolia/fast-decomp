@@ -38,7 +38,7 @@ use fd_ir::{
     Effect, EventKind, Function, Interp, IsaDesc, Memory, Op, Oracle, RegClass, RegId, RegState, Trace, Ty,
     UndefReason, Va, Value,
 };
-use fd_pipeline::{Options, Session};
+use fd_pipeline::{CpuModel, Options, Session};
 use fd_testkit::Rng;
 
 /// Basic blocks the C may run before a run is given up as a loop.
@@ -665,7 +665,7 @@ fn prepare(session: &Session, label: &str, states: usize) -> Prepared {
                     let insn = session
                         .image()
                         .bytes_from(at)
-                        .and_then(|b| fd_m68k::decode(b, at as u32).ok())
+                        .and_then(|b| fd_m68k::decode_for(session.cpu_model(), b, at as u32).ok())
                         .expect("a call is a decodable instruction");
                     output[sp] = output[sp].wrapping_sub(u128::from(bytes)) & 0xffff_ffff;
                     stores.push((output[sp] as u64, bytes, at + u64::from(insn.len)));
@@ -821,8 +821,12 @@ fn fixtures_dir() -> String {
 }
 
 fn open(name: &str) -> Option<Session> {
+    open_for(name, CpuModel::default())
+}
+
+fn open_for(name: &str, cpu_model: CpuModel) -> Option<Session> {
     let path = format!("{}/{name}", fixtures_dir());
-    fd_pipeline::open(Path::new(&path), &Options { jobs: 2, ..Options::default() }).ok()
+    fd_pipeline::open(Path::new(&path), &Options { jobs: 2, cpu_model, ..Options::default() }).ok()
 }
 
 /// The names of the Hunk programs of the fixtures directory (every file with no extension).
@@ -841,6 +845,17 @@ fn fixture_names() -> Vec<String> {
 /// sides: registers, flags, the way each run ends, and every store are the same.
 #[test]
 fn fixture_functions_run_in_c_as_the_interpreter_runs_the_ir() {
+    fixtures_run_alike(CpuModel::default());
+}
+
+/// The same with the 68000 model: the words it lacks end in a trap of kind `illegal` on both sides,
+/// and the index words it reads differently are read the same way by the C and the IR.
+#[test]
+fn fixture_functions_run_in_c_as_the_interpreter_runs_the_ir_with_the_68000_model() {
+    fixtures_run_alike(CpuModel::M68000);
+}
+
+fn fixtures_run_alike(model: CpuModel) {
     if !fd_testkit::cc::cc_available() {
         eprintln!("skipped: no host cc");
         return;
@@ -849,7 +864,7 @@ fn fixture_functions_run_in_c_as_the_interpreter_runs_the_ir() {
     let mut programs = 0;
     let mut unopened = Vec::new();
     for name in fixture_names() {
-        let Some(session) = open(&name) else {
+        let Some(session) = open_for(&name, model) else {
             unopened.push(name);
             continue;
         };
@@ -865,7 +880,8 @@ fn fixture_functions_run_in_c_as_the_interpreter_runs_the_ir() {
             unopened.push(format!("{name} (no comparable function)"));
             continue;
         }
-        let outcome = check(&session, &format!("fixture-{name}"), 96, &|va| format!("{name} @ {va:#x}"));
+        let outcome =
+            check(&session, &format!("fixture-{name}-{model}"), 96, &|va| format!("{name} @ {va:#x}"));
         programs += 1;
         total.states = 96;
         total.add(outcome);
@@ -932,7 +948,7 @@ fn the_harness_sees_a_wrong_c() {
 // ---- single instructions --------------------------------------------------------------------
 
 /// A memory snapshot (`fd-image`, `amigamem.rs`) of one run of bytes, opened.
-fn snapshot(name: &str, base: u32, code: &[u8], entries: &[u32]) -> Session {
+fn snapshot(model: CpuModel, name: &str, base: u32, code: &[u8], entries: &[u32]) -> Session {
     let mut file = b"FDMEM68K".to_vec();
     for word in [1, 1, entries.len() as u32, 0, base, code.len() as u32] {
         file.extend_from_slice(&word.to_be_bytes());
@@ -948,7 +964,8 @@ fn snapshot(name: &str, base: u32, code: &[u8], entries: &[u32]) -> Session {
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("recomp-diff-{name}-{}-{n}.fdmem", std::process::id()));
     std::fs::write(&path, file).expect("write");
-    let session = fd_pipeline::open(&path, &Options { jobs: 2, ..Options::default() }).expect("open");
+    let session =
+        fd_pipeline::open(&path, &Options { jobs: 2, cpu_model: model, ..Options::default() }).expect("open");
     let _ = std::fs::remove_file(&path);
     session
 }
@@ -1088,6 +1105,7 @@ fn candidates(keep: &dyn Fn(u16) -> bool) -> Vec<Candidate> {
 
 /// Functions `step` bytes apart, each made of some bytes and an `rts`; the map gives each its text.
 fn functions_session(
+    model: CpuModel,
     name: &str,
     functions: &[(Vec<u8>, String)],
     step: usize,
@@ -1103,19 +1121,19 @@ fn functions_session(
         code.extend(0x4e75u16.to_be_bytes());
         code.resize((va - BASE) as usize + step, 0);
     }
-    (snapshot(name, BASE, &code, &entries), texts)
+    (snapshot(model, name, BASE, &code, &entries), texts)
 }
 
 /// One function per candidate instruction.
-fn instruction_session(keep: &dyn Fn(u16) -> bool) -> (Session, HashMap<u64, String>) {
+fn instruction_session(model: CpuModel, keep: &dyn Fn(u16) -> bool) -> (Session, HashMap<u64, String>) {
     let functions: Vec<(Vec<u8>, String)> = candidates(keep).into_iter().map(|c| (c.bytes, c.text)).collect();
-    functions_session("instructions", &functions, 32)
+    functions_session(model, "instructions", &functions, 32)
 }
 
 /// `count` functions of two to six instructions drawn at random from the candidates: what an
 /// instruction leaves in a register or a flag and the next one reads is the emitter's business
 /// (dead writes, values read once), and a lone instruction does not show it.
-fn sequence_session(count: usize) -> (Session, HashMap<u64, String>) {
+fn sequence_session(model: CpuModel, count: usize) -> (Session, HashMap<u64, String>) {
     let all = candidates(&|_| true);
     let pool: Vec<&Candidate> = all.iter().filter(|c| c.straight).collect();
     let enders: Vec<&Candidate> = all.iter().filter(|c| c.ender).collect();
@@ -1132,7 +1150,7 @@ fn sequence_session(count: usize) -> (Session, HashMap<u64, String>) {
             (bytes, picked.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n      "))
         })
         .collect();
-    functions_session("sequences", &functions, 224)
+    functions_session(model, "sequences", &functions, 224)
 }
 
 fn hexbytes(bytes: &[u8]) -> String {
@@ -1147,7 +1165,7 @@ fn single_instructions_run_in_c_as_the_interpreter_runs_the_ir() {
         eprintln!("skipped: no host cc");
         return;
     }
-    let (session, texts) = instruction_session(&|_| true);
+    let (session, texts) = instruction_session(CpuModel::default(), &|_| true);
     let outcome = check(&session, "instructions", 32, &|va| texts.get(&va).cloned().unwrap_or_default());
     report(&outcome, "single instructions");
     assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
@@ -1157,6 +1175,24 @@ fn single_instructions_run_in_c_as_the_interpreter_runs_the_ir() {
         "the FPU's 80-bit registers are compared: {}",
         outcome.summary("instructions")
     );
+}
+
+/// Every instruction shape alone in a function, the session read as a 68000: the words it lacks are
+/// a trap of kind `illegal` in the IR and in the C (the harness compares the kind), the rest runs
+/// the same on both sides, with the index words and the displacement `$FF` the 68000's way.
+#[test]
+fn single_instructions_run_in_c_as_the_interpreter_runs_the_ir_with_the_68000_model() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let (session, texts) = instruction_session(CpuModel::M68000, &|_| true);
+    let outcome =
+        check(&session, "instructions-68000", 32, &|va| texts.get(&va).cloned().unwrap_or_default());
+    report(&outcome, "single instructions, 68000 model");
+    assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
+    assert!(outcome.functions >= 800, "{}", outcome.summary("instructions"));
+    assert!(outcome.ends.get("trap").copied().unwrap_or(0) > 0, "{}", outcome.summary("instructions"));
 }
 
 /// The same for the operations a wrong C would get wrong: each mutation of the emitted C (a
@@ -1169,7 +1205,7 @@ fn the_harness_sees_each_operation_go_wrong() {
     }
     // Shifts and rotates, add, sub, cmp, and, or, the long multiply and divide, and word and long moves.
     let keep = |w: u16| matches!(w >> 12, 0x2 | 0x8 | 0x9 | 0xb | 0xc | 0xd | 0xe) || (w & 0xff80) == 0x4c00;
-    let (session, texts) = instruction_session(&keep);
+    let (session, texts) = instruction_session(CpuModel::default(), &keep);
     let prepared = prepare(&session, "mutations", 24);
     let mutations: [(&str, &str, &str); 8] = [
         ("rotate left done as right", "fd_rol(", "fd_ror("),
@@ -1215,7 +1251,7 @@ fn the_harness_sees_a_wrong_wide_register() {
         eprintln!("skipped: no host cc");
         return;
     }
-    let (session, texts) = instruction_session(&|w| w >> 12 == 0xf);
+    let (session, texts) = instruction_session(CpuModel::default(), &|w| w >> 12 == 0xf);
     let prepared = prepare(&session, "wide-mutations", 24);
     assert!(prepared.outcome.wide_functions >= 50, "{}", prepared.outcome.summary("wide"));
     let mutations: [(&str, &str, &str); 3] = [
@@ -1244,11 +1280,25 @@ fn instruction_sequences_run_in_c_as_the_interpreter_runs_the_ir() {
         eprintln!("skipped: no host cc");
         return;
     }
-    let (session, texts) = sequence_session(6000);
+    let (session, texts) = sequence_session(CpuModel::default(), 6000);
     let outcome = check(&session, "sequences", 24, &|va| texts.get(&va).cloned().unwrap_or_default());
     report(&outcome, "instruction sequences");
     assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
     assert!(outcome.functions >= 1000, "{}", outcome.summary("sequences"));
+}
+
+/// The sequences, read as a 68000.
+#[test]
+fn instruction_sequences_run_in_c_as_the_interpreter_runs_the_ir_with_the_68000_model() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let (session, texts) = sequence_session(CpuModel::M68000, 3000);
+    let outcome = check(&session, "sequences-68000", 24, &|va| texts.get(&va).cloned().unwrap_or_default());
+    report(&outcome, "instruction sequences, 68000 model");
+    assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
+    assert!(outcome.functions >= 500, "{}", outcome.summary("sequences"));
 }
 
 /// The stop at a call or a jump is compared as closely as the rest: a wrong return address pushed,
@@ -1261,7 +1311,8 @@ fn the_harness_sees_a_wrong_call() {
         return;
     }
     // `jsr`, `jmp` (every mode) and `bsr` of the decoder.
-    let (session, texts) = instruction_session(&|w| w >> 8 == 0x61 || (w & 0xff80) == 0x4e80);
+    let (session, texts) =
+        instruction_session(CpuModel::default(), &|w| w >> 8 == 0x61 || (w & 0xff80) == 0x4e80);
     let prepared = prepare(&session, "call-mutations", 24);
     let mutations: [(&str, &str, &str); 4] = [
         ("return address pushed wrong", "fd_store(s, s->r[15], 4, ", "fd_store(s, s->r[15], 4, 2 + "),

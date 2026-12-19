@@ -1520,6 +1520,7 @@ impl Worker {
             resolver: &resolver,
             through_rax: &session.through_rax,
             volatile: session.image().volatile(),
+            model: session.cpu_model(),
         };
         self.stats.lift = crate::cpu::lift(&self.graph, &code, &input, &mut self.func, &mut self.lift);
         self.written = written_registers(&self.func);

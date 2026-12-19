@@ -7,7 +7,7 @@
 
 use fd_core::{EntryEncoding, Va};
 use fd_image::{FuncHint, Image};
-use fd_m68k::{Base, Cond, Ea, Flow as MFlow, Insn, Op, Operand, Size};
+use fd_m68k::{Base, Cond, Ea, Flow as MFlow, Insn, Model, Op, Operand, Size, decode_for};
 
 use crate::isa::{
     ChainBlock, ChainExit, Cursor, Flow, Isa, JumpProof, RegEffect, RegFact, StackOp, Step, TableProof,
@@ -15,7 +15,15 @@ use crate::isa::{
 };
 use crate::program::Thunk;
 
-pub(crate) struct M68k;
+/// The m68k for one CPU model: `false` the family union (the default), `true` the 68000
+/// ([`Model::M68000`]). The model is a parameter of the type because the instruction-set
+/// interface is made of functions with no state: every decode of discovery follows it, and the
+/// lifter must follow the same one.
+pub(crate) struct M68k<const M68000: bool>;
+
+impl<const M68000: bool> M68k<M68000> {
+    const MODEL: Model = if M68000 { Model::M68000 } else { Model::M68020Plus };
+}
 
 /// The register number of `a5`, which compilers for the Amiga use as the frame pointer, and of
 /// `a7`, the stack pointer, in the decoder's numbering (`An` is `8 + n`).
@@ -23,6 +31,7 @@ const A5: u8 = 13;
 const SP: u8 = 15;
 
 pub(crate) struct M68kCursor<'a> {
+    model: Model,
     bytes: &'a [u8],
     va: u64,
     pos: usize,
@@ -31,6 +40,8 @@ pub(crate) struct M68kCursor<'a> {
     before: [Option<Insn>; 2],
     /// The `rts` just decoded ends a [`fd_m68k::ReturnCall`].
     return_call: bool,
+    /// The word just stepped over is one the CPU model lacks (see [`M68kCursor::reserved`]).
+    reserved: bool,
 }
 
 impl Cursor for M68kCursor<'_> {
@@ -41,7 +52,8 @@ impl Cursor for M68kCursor<'_> {
 
     fn step(&mut self) -> Step {
         let at = self.pos;
-        let Some(rest) = self.bytes.get(at..) else { return self.invalid() };
+        self.reserved = false;
+        let Some(rest) = self.bytes.get(at..) else { return self.invalid(&[], 0) };
         let pc = self.va.wrapping_add(at as u64) as u32;
         if let Some(len) = alignment_filler(rest, pc) {
             // What a compiler puts between a function that ends in a call that does not return
@@ -53,7 +65,7 @@ impl Cursor for M68kCursor<'_> {
             self.before = [None, None];
             return Step { len: len as u32, flow: Flow::Trap(Trap::Break) };
         }
-        let Ok(insn) = fd_m68k::decode(rest, pc) else { return self.invalid() };
+        let Ok(insn) = decode_for(self.model, rest, pc) else { return self.invalid(rest, pc) };
         self.pos = at + usize::from(insn.len);
         // `pea cont(pc) ; move.l callee,-(a7) ; rts` calls the callee and goes on at `cont`: the
         // `rts` is a jump there.
@@ -113,6 +125,9 @@ impl Cursor for M68kCursor<'_> {
     }
 
     fn suspicious(&self, _relaxed: bool, supervisor: bool) -> bool {
+        if self.reserved {
+            return true;
+        }
         let Some(insn) = self.insn.as_ref() else { return false };
         match insn.op {
             // `rte` is not here: a program installs handlers of its own (an interrupt, a trap), and
@@ -140,12 +155,34 @@ impl Cursor for M68kCursor<'_> {
 }
 
 impl M68kCursor<'_> {
-    fn invalid(&mut self) -> Step {
+    /// What stands where the model's decoder refuses `rest`. An instruction of the family that the
+    /// model lacks (a 68000 and `unpk`, a bit field, an FPU word...) is a trap: a 68000 takes its
+    /// illegal-instruction exception at that word and nothing after it runs. Flow stops there and
+    /// the instruction's extension words stay with it, but the code before it is still code: the
+    /// function is found, and the lifter turns the stop into a trap of kind `illegal`. It is
+    /// `Break` and not `Undefined` (premise: no noreturn evidence from a CPU the program may not
+    /// have been written for), and a candidate that holds one is rejected (`suspicious`): data
+    /// decodes to the family's words by chance. Any other refusal is invalid on every model.
+    fn invalid(&mut self, rest: &[u8], pc: u32) -> Step {
         self.insn = None;
         self.return_call = false;
         self.before = [None, None];
+        if let Some(len) = reserved_len(self.model, rest, pc) {
+            self.pos += len;
+            self.reserved = true;
+            return Step { len: len as u32, flow: Flow::Trap(Trap::Break) };
+        }
         Step { len: 0, flow: Flow::Invalid }
     }
+}
+
+/// The length of the family's instruction at the start of `bytes` when `model` lacks it.
+fn reserved_len(model: Model, bytes: &[u8], pc: u32) -> Option<usize> {
+    if !fd_m68k::lacks(model, bytes, pc) {
+        return None;
+    }
+    // The family's decoder on purpose: the word is one the model refuses.
+    fd_m68k::decode(bytes, pc).ok().map(|insn| usize::from(insn.len))
 }
 
 /// Bytes a push or pop of `size` moves the stack pointer by: a byte takes a whole word.
@@ -240,7 +277,7 @@ fn written_a5(insn: &Insn) -> Option<StackOp> {
         .then_some(StackOp::ClobberFrame)
 }
 
-impl Isa for M68k {
+impl<const M68000: bool> Isa for M68k<M68000> {
     type Cursor<'a> = M68kCursor<'a>;
     const OVERLAPPING_ENTRIES: bool = true;
     const DETACHED_CODE_IS_CODE: bool = true;
@@ -261,7 +298,16 @@ impl Isa for M68k {
     }
 
     fn cursor<'a>(bytes: &'a [u8], va: u64) -> M68kCursor<'a> {
-        M68kCursor { bytes, va, pos: 0, insn: None, before: [None, None], return_call: false }
+        M68kCursor {
+            model: Self::MODEL,
+            bytes,
+            va,
+            pos: 0,
+            insn: None,
+            before: [None, None],
+            return_call: false,
+            reserved: false,
+        }
     }
 
     /// Words of `nop`, `$0000` and `$FFFF`: what assemblers and ROM builders pad with.
@@ -293,7 +339,7 @@ impl Isa for M68k {
         facts: &dyn Fn(u8) -> RegFact,
         check: &mut dyn TargetCheck,
     ) -> JumpProof {
-        match prove_table(image, code, chain, facts, check) {
+        match prove_table(Self::MODEL, image, code, chain, facts, check) {
             Ok(table) => JumpProof::Table(table),
             // The shape of a table's jump, but the guard that bounds it may be in an earlier
             // block of the chain than the one tried first, or the register that holds the table's
@@ -305,14 +351,14 @@ impl Isa for M68k {
                 table_like: false,
                 needs: 0,
                 settled: true,
-                pointer: pointer_jump(code, chain),
+                pointer: pointer_jump(Self::MODEL, code, chain),
             },
         }
     }
 
     fn block_effect(bytes: &[u8], va: u64, reg: u8, _win64: bool) -> RegEffect {
         let reg = usize::from(reg & 15);
-        let insns = decode_block(bytes, va);
+        let insns = decode_block(Self::MODEL, bytes, va);
         let decoded: usize = insns.iter().map(|i| usize::from(i.len)).sum();
         if decoded != bytes.len() {
             return RegEffect::Set(RegFact::Unknown);
@@ -334,7 +380,7 @@ impl Isa for M68k {
 
     /// A function of one `bra` or `jmp` forwards to its target.
     fn thunk_shape(bytes: &[u8], va: u64) -> Option<Thunk> {
-        let insn = fd_m68k::decode(bytes, va as u32).ok()?;
+        let insn = decode_for(Self::MODEL, bytes, va as u32).ok()?;
         match insn.flow {
             MFlow::Jump(target) if usize::from(insn.len) == bytes.len() => {
                 Some(Thunk::Jump { target: Va(u64::from(target)) })
@@ -366,11 +412,11 @@ fn alignment_filler(bytes: &[u8], pc: u32) -> Option<usize> {
 
 /// The instructions of the straight-line `bytes`, loaded at `va`, up to the first that does not
 /// decode.
-fn decode_block(bytes: &[u8], va: u64) -> Vec<Insn> {
+fn decode_block(model: Model, bytes: &[u8], va: u64) -> Vec<Insn> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(rest) = bytes.get(at..).filter(|r| !r.is_empty()) {
-        let Ok(insn) = fd_m68k::decode(rest, va.wrapping_add(at as u64) as u32) else { break };
+        let Ok(insn) = decode_for(model, rest, va.wrapping_add(at as u64) as u32) else { break };
         at += usize::from(insn.len);
         out.push(insn);
     }
@@ -382,10 +428,14 @@ fn decode_block(bytes: &[u8], va: u64) -> Vec<Insn> {
 /// of a table. With the stack as the function found it, the routine runs another one in place of
 /// its own return: a tail call, through the routine's address or through the library base held in
 /// `an`.
-fn pointer_jump<'a>(code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>, chain: &[ChainBlock]) -> bool {
+fn pointer_jump<'a>(
+    model: Model,
+    code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
+    chain: &[ChainBlock],
+) -> bool {
     let Some(last) = chain.last() else { return false };
     let Some((bytes, va)) = code(last.start, last.end) else { return false };
-    let Some(jmp) = decode_block(bytes, va).pop() else { return false };
+    let Some(jmp) = decode_block(model, bytes, va).pop() else { return false };
     matches!(
         (jmp.op, jmp.ops[0]),
         (Op::Jmp, Operand::Ea(Ea::Disp(_, d))) if d <= -6 && d % 6 == 0
@@ -427,6 +477,7 @@ enum Miss {
 const UNPROVEN: Miss = Miss::Unproven { needs: 0 };
 
 fn prove_table<'a>(
+    model: Model,
     image: &Image,
     code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
     chain: &[ChainBlock],
@@ -435,9 +486,9 @@ fn prove_table<'a>(
 ) -> Result<TableProof, Miss> {
     let (last, earlier) = chain.split_last().ok_or(Miss::NoShape)?;
     let (bytes, va) = code(last.start, last.end).ok_or(Miss::NoShape)?;
-    let tail = decode_block(bytes, va);
+    let tail = decode_block(model, bytes, va);
     let shape = table_shape(&tail).ok_or(Miss::NoShape)?;
-    prove_shaped(image, code, earlier, &tail, shape, facts, check)
+    prove_shaped(model, image, code, earlier, &tail, shape, facts, check)
 }
 
 /// Where the table is, and what indexes it.
@@ -492,6 +543,7 @@ fn table_shape(tail: &[Insn]) -> Option<Shape> {
 }
 
 fn prove_shaped<'a>(
+    model: Model,
     image: &Image,
     code: &dyn Fn(u32, u32) -> Option<(&'a [u8], u64)>,
     earlier: &[ChainBlock],
@@ -506,7 +558,7 @@ fn prove_shaped<'a>(
     let mut before: Vec<(Insn, Option<ChainExit>)> = Vec::new();
     for block in earlier {
         let (bytes, va) = code(block.start, block.end).ok_or(UNPROVEN)?;
-        let insns = decode_block(bytes, va);
+        let insns = decode_block(model, bytes, va);
         let n = insns.len();
         before.extend(
             insns.into_iter().enumerate().map(|(i, insn)| (insn, (i + 1 == n).then_some(block.exit))),
@@ -1136,6 +1188,9 @@ fn constant_in(before: &[(Insn, Option<ChainExit>)], reg: usize) -> Option<u32> 
 mod tests {
     use super::*;
 
+    type M68k = super::M68k<false>;
+    type M68000 = super::M68k<true>;
+
     /// The flow of every instruction of `bytes`, loaded at `va`.
     fn flows(bytes: &[u8], va: u64) -> Vec<(u32, Flow)> {
         let mut cursor = M68k::cursor(bytes, va);
@@ -1247,7 +1302,7 @@ mod tests {
     }
 
     fn path(bytes: &[u8]) -> Vec<(Insn, Option<ChainExit>)> {
-        decode_block(bytes, 0x1000).into_iter().map(|i| (i, None)).collect()
+        decode_block(Model::M68020Plus, bytes, 0x1000).into_iter().map(|i| (i, None)).collect()
     }
 
     #[test]
@@ -1408,5 +1463,34 @@ mod tests {
         assert_eq!(effect(&[0xde, 0x81], 7), RegEffect::Set(RegFact::Unknown));
         // bytes that do not decode to the end of the block say nothing
         assert_eq!(effect(&[0x2e, 0x3c, 0x00], 6), RegEffect::Set(RegFact::Unknown));
+    }
+
+    /// A word the 68000 lacks is a trap that keeps the length of the family's instruction (its
+    /// extension words stay with it) and is suspicious, so that data is not taken for code; the
+    /// family decodes it as the instruction it is, and a word nothing decodes stays invalid.
+    #[test]
+    fn a_word_the_68000_lacks_is_a_trap() {
+        // unpk d0,d1,#$3030 ; rts ; line A
+        let code = [0x83, 0x80, 0x30, 0x30, 0x4E, 0x75, 0xA0, 0x00];
+        let mut cursor = M68000::cursor(&code, 0x1000);
+        let step = cursor.step();
+        assert_eq!((step.len, step.flow), (4, Flow::Trap(Trap::Break)));
+        assert!(cursor.suspicious(false, false));
+        let step = cursor.step();
+        assert_eq!((step.len, step.flow), (2, Flow::Return));
+        assert!(!cursor.suspicious(false, false), "the flag does not outlive the word");
+        let step = cursor.step();
+        assert_eq!((step.len, step.flow), (0, Flow::Invalid));
+        assert!(!cursor.suspicious(false, false));
+
+        let mut cursor = M68k::cursor(&code, 0x1000);
+        let step = cursor.step();
+        assert_eq!((step.len, step.flow), (4, Flow::Next));
+        assert_eq!(cursor.step().flow, Flow::Return);
+        assert_eq!(cursor.step().flow, Flow::Invalid);
+
+        // A table's `jmp` and the instructions around it are the same in both models.
+        let mut cursor = M68000::cursor(&[0x4E, 0xF9, 0x00, 0x00, 0x20, 0x00], 0);
+        assert_eq!(cursor.step().flow, Flow::Jump(0x2000));
     }
 }

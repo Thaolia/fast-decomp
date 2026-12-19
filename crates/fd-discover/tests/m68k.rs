@@ -11,7 +11,13 @@ fn fixture(name: &str) -> Image {
 }
 
 fn run(image: &Image) -> Program {
+    run_for(image, fd_m68k::Model::default())
+}
+
+/// Discovery of an m68k image for CPU `model`.
+fn run_for(image: &Image, model: fd_m68k::Model) -> Program {
     let options = Options {
+        m68k_model: model,
         noreturn_import: &|_, _| false,
         noreturn_symbol: None,
         extra_entries: &[],
@@ -69,4 +75,41 @@ fn resident_tag_data_is_not_code() {
         ]
     );
     assert!(program.functions().all(|f| !f.has_invalid_code() && !f.has_unknown_flow()));
+}
+
+/// `cpumodel` holds words of the 68020 inside functions. The family decodes them: eight functions,
+/// each whole. A 68000 does not: a path that reaches one ends there in a trap block (its
+/// function is still found, even the one that starts with one), the other paths of the function
+/// are explored, and the `beq` with the displacement byte `$FF` is the branch by -1 the 68000
+/// reads: its odd target is not followed and the path where it is not taken is.
+#[test]
+fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
+    use fd_m68k::Model;
+    let image = fixture("cpumodel");
+    let symbol = |name: &str| image.symbols().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}")).va;
+    let names = ["_mid", "_head", "_entry", "_many", "_scaled", "_wide", "_plain", "_start"];
+    let family = run_for(&image, Model::M68020Plus);
+    for name in names {
+        let f = family.function(family.function_at(Va(symbol(name))).expect(name));
+        assert!(!f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
+    }
+    assert_eq!(family.num_functions(), names.len());
+
+    let program = run_for(&image, Model::M68000);
+    for name in names {
+        let id = program.function_at(Va(symbol(name))).unwrap_or_else(|| panic!("{name} is a function"));
+        let f = program.function(id);
+        assert!(!f.has_invalid_code(), "{name}: a lacked word is a trap, not invalid code");
+        assert!(!f.has_unknown_flow(), "{name}");
+    }
+    // `entry` is one trap block of the length of the `cas` it starts with.
+    let entry = program.function(program.function_at(Va(symbol("_entry"))).unwrap());
+    assert_eq!((entry.num_instructions(), entry.code_size()), (1, 4));
+    // `mid` explores both paths of its `beq`: the block before `unpk`, and `.zero`.
+    let mid = program.function(program.function_at(Va(symbol("_mid"))).unwrap());
+    assert_eq!(mid.code_size(), 12 + 4);
+    // `wide` keeps its not-taken path in the function: `beq.s`, `ori.b #8,d0` (what the 68000
+    // reads after the two bytes of the branch), `addq.l #1,d0`, `rts`.
+    let wide = program.function(program.function_at(Va(symbol("_wide"))).unwrap());
+    assert_eq!(wide.num_instructions(), 2 + 1 + 1 + 1, "move, beq, ori, addq, rts");
 }

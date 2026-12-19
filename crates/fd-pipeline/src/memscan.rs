@@ -44,6 +44,7 @@ pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access
         return;
     }
     let program = session.program();
+    let model = session.cpu_model();
     for f in session.functions() {
         let mut ranges: Vec<(u64, u64)> =
             program.function(f.id).block_ranges().map(|(start, end)| (start.0, end.0)).collect();
@@ -55,7 +56,9 @@ pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access
                 let mut insns = Vec::new();
                 let mut at = 0;
                 while let Some(rest) = bytes.get(at..).filter(|r| !r.is_empty()) {
-                    let Ok(insn) = fd_m68k::decode(rest, (start + at as u64) as u32) else { break };
+                    let Ok(insn) = fd_m68k::decode_for(model, rest, (start + at as u64) as u32) else {
+                        break;
+                    };
                     at += usize::from(insn.len);
                     insns.push(insn);
                 }

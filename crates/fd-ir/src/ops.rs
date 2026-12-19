@@ -497,6 +497,10 @@ kind_enum! {
         Abort = "abort",
         Halt = "hlt",
         Other = "other",
+        /// An instruction the target CPU does not have (the m68k's 68000 model: a word of a later
+        /// family member), which takes its illegal-instruction exception. Not `InvalidOpcode`:
+        /// that is an instruction defined to fault.
+        Illegal = "illegal",
     }
 }
 

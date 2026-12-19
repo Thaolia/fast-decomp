@@ -180,6 +180,8 @@ pub(crate) struct LiftInput<'a> {
     pub through_rax: &'a [Va],
     /// m68k: the bytes the program rewrites (`Image::volatile`).
     pub volatile: &'a [(u64, u64)],
+    /// m68k: the CPU model of the session, the one discovery decoded with.
+    pub model: fd_m68k::Model,
 }
 
 /// Lifts `graph` to register-form IR in `out` with the lifter of the convention's instruction set.
@@ -194,7 +196,11 @@ pub(crate) fn lift<'c>(
     scratch.last = cpu;
     match cpu {
         Cpu::M68k => {
-            let options = fd_m68k::LiftOptions { resolver: Some(input.resolver), volatile: input.volatile };
+            let options = fd_m68k::LiftOptions {
+                resolver: Some(input.resolver),
+                volatile: input.volatile,
+                model: input.model,
+            };
             fd_m68k::lift(graph, code, input.abi, &options, out, &mut scratch.m68k)
         }
         Cpu::X86_64 => {

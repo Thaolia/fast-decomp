@@ -558,6 +558,7 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
     let names = session.names();
     let image = session.image();
     let m68k = image.arch() == fd_image::Arch::M68k;
+    let model = session.cpu_model();
     let mut formatter = IntelFormatter::new();
     formatter.options_mut().set_first_operand_char_index(8);
     let mut instruction = Instruction::default();
@@ -581,15 +582,12 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
                 let Some(rest) = bytes.get(at..).filter(|r| !r.is_empty()) else { break };
                 let ip = block.start.0 + at as u64;
                 line.clear();
-                let len = match fd_m68k::decode(rest, ip as u32) {
+                let len = match fd_m68k::decode_for(model, rest, ip as u32) {
                     Ok(insn) => {
                         fd_m68k::write_insn(&mut line, &insn);
                         usize::from(insn.len)
                     }
-                    Err(_) => {
-                        line.push_str("(bad)");
-                        2.min(rest.len())
-                    }
+                    Err(_) => write_unusable(&mut line, model, rest, ip),
                 };
                 (ip, len)
             } else {
@@ -621,6 +619,20 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
                 let _ = write!(out, "    ; {name}");
             }
             out.push('\n');
+        }
+        // A block that ends `Invalid` stops before the word of an instruction the CPU model lacks:
+        // the lifter turns it into a trap, so the listing shows it.
+        if m68k && block.end_kind == BlockEnd::Invalid {
+            let head = image.bytes_from(block.end.0).map(|rest| &rest[..rest.len().min(22)]);
+            if let Some(head) = head.filter(|h| fd_m68k::lacks(model, h, block.end.0 as u32)) {
+                line.clear();
+                let len = write_unusable(&mut line, model, head, block.end.0);
+                let _ = write!(out, "  {:#x}  ", block.end.0);
+                for b in &head[..len] {
+                    let _ = write!(out, "{b:02x}");
+                }
+                let _ = writeln!(out, "{:pad$}{line}", "", pad = 24usize.saturating_sub(len * 2));
+            }
         }
         let block_id = fd_core::FgBlock::from_u32(index as u32);
         let _ = write!(out, "  end: {}", end_name(&block.end_kind));
@@ -657,6 +669,26 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
         }
     }
     Ok(())
+}
+
+/// The text of bytes that are no instruction of `model`, and how many bytes it takes: `(bad)` for
+/// a word (2 bytes), or, for an instruction of the family that a 68000 lacks, a data word that
+/// says so, with the extension words of the family's instruction after it in the bytes column (a
+/// 68000 takes its illegal-instruction exception at the operation word; `illegal` is the one
+/// instruction of that name).
+fn write_unusable(line: &mut String, model: fd_m68k::Model, bytes: &[u8], pc: u64) -> usize {
+    // The family's decoder on purpose: the length of the instruction the model lacks.
+    match (bytes, fd_m68k::decode(bytes, pc as u32)) {
+        ([a, b, ..], Ok(insn)) if fd_m68k::lacks(model, bytes, pc as u32) => {
+            let _ =
+                write!(line, ".word ${a:02x}{b:02x} ; not a {model} instruction (illegal-instruction trap)");
+            usize::from(insn.len)
+        }
+        _ => {
+            line.push_str("(bad)");
+            2.min(bytes.len())
+        }
+    }
 }
 
 fn end_name(end: &BlockEnd) -> &'static str {

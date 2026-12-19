@@ -11,15 +11,17 @@ mod fpu;
 mod idiom;
 mod insn;
 mod lift;
+mod model;
 pub mod regs;
 mod sem;
 
 pub use abi::{AMIGAOS, call_sets};
-pub use decode::{Error, ctrl_name, decode};
+pub use decode::{Error, ctrl_name, decode, decode_for, lacks};
 pub use fd_ir::lift::{CallResolver, CallSpec, CodeSlice, CodeSource, LiftStats};
 pub use fields::{Field, dynamic_fields, is_volatile, operand_fields};
 pub use fmt::{op_name, write_insn};
 pub use idiom::{ReturnCall, return_call};
 pub use insn::*;
 pub use lift::{LiftOptions, LiftScratch, lift};
+pub use model::{Model, UnknownModel};
 pub use regs::ISA;
