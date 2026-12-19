@@ -501,6 +501,15 @@ kind_enum! {
         /// family member), which takes its illegal-instruction exception. Not `InvalidOpcode`:
         /// that is an instruction defined to fault.
         Illegal = "illegal",
+        /// A line A operation word (`$Axxx`, vector 10 of the 68000): reserved for emulation, not an
+        /// instruction.
+        LineA = "line_a",
+        /// A line F operation word (`$Fxxx`, vector 11 of the 68000): the coprocessor and cache
+        /// words the 68000 does not have.
+        LineF = "line_f",
+        /// An address error (vector 3 of the 68000): the processor fetches or accesses a word at an
+        /// odd address. The m68k's branch to an odd address.
+        Address = "address",
     }
 }
 
@@ -588,6 +597,16 @@ mod tests {
         assert_eq!(IntCC::from_raw(10), None);
         assert_eq!(TrapKind::from_name("de"), Some(TrapKind::DivideError));
         assert_eq!(TrapKind::from_name("nope"), None);
+        // The numbers and names of the kinds never move: the new ones come after `illegal`.
+        let names: Vec<_> = TrapKind::ALL.iter().map(|k| k.name()).collect();
+        assert_eq!(
+            names,
+            ["de", "bp", "ud", "of", "br", "abort", "hlt", "other", "illegal", "line_a", "line_f", "address"]
+        );
+        for (raw, &kind) in TrapKind::ALL.iter().enumerate() {
+            assert_eq!((kind as usize, TrapKind::from_raw(raw as u8)), (raw, Some(kind)));
+            assert_eq!(TrapKind::from_name(kind.name()), Some(kind));
+        }
         assert_eq!(MemEffect::ReadWrite.to_string(), "rw");
         for raw in 0..10 {
             let mode = FToIMode::from_raw(raw).unwrap();

@@ -228,9 +228,11 @@ const COMMANDS: &[Command] = &[
                 was translated from and their hash (fd_functions, fd_code_ranges, fd_num_functions),\n\
                 for a program whose memory holds code that changes. Prints what was not translated on\n\
                 standard error. --cpu 68000 reads the image as a 68000 binary (the default, 68020, is the\n\
-                union of the 68000 family): a word a 68000 does not have (`unpk`, a bit field, a\n\
-                coprocessor word...) becomes fd_trap(s, address, \"illegal\") at its operation word, and\n\
-                the bits it ignores are ignored (docs/internals/M68K.md, \"The 68000 model\").",
+                union of the 68000 family): a word a 68000 does not have (`unpk`, a bit field...) becomes\n\
+                fd_trap(s, address, \"illegal\") at its operation word, a line F word (coprocessor\n\
+                words too) \"line_f\", a line A word \"line_a\", a branch to an odd address \"address\"\n\
+                where it is taken, and the bits it ignores are ignored (docs/internals/M68K.md, \"The\n\
+                68000 model\").",
         flags: &[
             ("--out", true),
             ("--embed-image", false),

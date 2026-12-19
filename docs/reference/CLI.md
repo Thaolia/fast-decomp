@@ -40,9 +40,12 @@ stay `likely` and a call whose library cannot be told stays indirect ([M68K.md](
 CPU an m68k image is for. `68020` (the default; also `68020+`, `family`, `68030`, `68040`) is the union of
 the 68000 family, which is what every output was before the option existed; `68000` reads the image
 as a 68000 binary: a word the 68000 does not have (`unpk`, a bit field, a coprocessor word, `extb.l`, ...)
-ends its path in a trap of kind `illegal` at its operation word (`fd_trap(s, address, "illegal")` in
-`recomp`'s C, `__trap("illegal")` in the decompiled text, listed by `disasm` as `.word $xxxx ; not a
-68000 instruction`), and what the 68000 ignores or reads differently (an index word's scale and its
+ends its path in a trap at its operation word, of the kind of the exception the processor takes:
+`illegal` for an instruction it lacks (`fd_trap(s, address, "illegal")` in `recomp`'s C,
+`__trap("illegal")` in the decompiled text, listed by `disasm` as `.word $xxxx ; not a 68000
+instruction`), `line_f` for every line F word (`$Fxxx`: the coprocessor, MMU and cache words too) and
+`line_a` for every line A word (`$Axxx`), and a branch to an odd address is a trap of kind `address`
+where it is taken; what the 68000 ignores or reads differently (an index word's scale and its
 full-format bit, a branch with the displacement byte `$FF`) is read as it does
 ([M68K.md](../internals/M68K.md), *The 68000 model*). Any other value is exit code 2 with the list. The
 model is a property of the session: `serve` and `mcp` read the image with the `--cpu` they were
@@ -634,9 +637,11 @@ memory holds code that changes (RECOMP.md, *A host that is a machine*). `FILE` m
 memory snapshot (IMAGE.md). Prints the number of
 functions and bytes, and each operation not translated (`fd_unknown` in the C) on stderr. Other
 instruction sets are refused. `--cpu 68000` is for the binaries of a 68000 machine (an A500): a word
-the 68000 does not have becomes `fd_trap(s, address, "illegal")` at the address of its operation word,
-once for each such word a path reaches, and the rest of the function is translated; the default,
-`--cpu 68020`, keeps every such word as the instruction it is.
+the 68000 does not have becomes `fd_trap(s, address, "illegal")` at the address of its operation word
+(`"line_f"` for a line F word, `"line_a"` for a line A word), once for each such word a path reaches,
+and the rest of the function is translated; a branch to an odd address is `fd_trap(.., "address")`
+where it is taken. The default, `--cpu 68020`, keeps every such word as the instruction it is (a line A
+word stays an unresolved jump).
 
 ## selfcheck
 

@@ -620,11 +620,12 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
             }
             out.push('\n');
         }
-        // A block that ends `Invalid` stops before the word of an instruction the CPU model lacks:
-        // the lifter turns it into a trap, so the listing shows it.
+        // A block that ends `Invalid` stops before a word the CPU model takes an exception at (an
+        // instruction it lacks, line A or line F): the lifter turns it into a trap, so the listing
+        // shows it.
         if m68k && block.end_kind == BlockEnd::Invalid {
             let head = image.bytes_from(block.end.0).map(|rest| &rest[..rest.len().min(22)]);
-            if let Some(head) = head.filter(|h| fd_m68k::lacks(model, h, block.end.0 as u32)) {
+            if let Some(head) = head.filter(|h| fd_m68k::fault(model, h, block.end.0 as u32).is_some()) {
                 line.clear();
                 let len = write_unusable(&mut line, model, head, block.end.0);
                 let _ = write!(out, "  {:#x}  ", block.end.0);
@@ -672,23 +673,24 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
 }
 
 /// The text of bytes that are no instruction of `model`, and how many bytes it takes: `(bad)` for
-/// a word (2 bytes), or, for an instruction of the family that a 68000 lacks, a data word that
-/// says so, with the extension words of the family's instruction after it in the bytes column (a
-/// 68000 takes its illegal-instruction exception at the operation word; `illegal` is the one
-/// instruction of that name).
+/// a word (2 bytes), or, for a word `model` takes an exception at, a data word that says which
+/// (`fd_m68k::fault`: a 68000 takes it at the operation word, whatever follows; `illegal` is the
+/// one instruction of that name). For an instruction of the family that a 68000 lacks, the
+/// extension words of the family's instruction go after it in the bytes column.
 fn write_unusable(line: &mut String, model: fd_m68k::Model, bytes: &[u8], pc: u64) -> usize {
+    use fd_m68k::Fault;
+    let ([a, b, ..], Some(fault)) = (bytes, fd_m68k::fault(model, bytes, pc as u32)) else {
+        line.push_str("(bad)");
+        return 2.min(bytes.len());
+    };
+    let what = match fault {
+        Fault::Illegal => format!("not a {model} instruction (illegal-instruction trap)"),
+        Fault::LineA => "line A (trap, vector 10)".to_string(),
+        Fault::LineF => "line F (trap, vector 11)".to_string(),
+    };
+    let _ = write!(line, ".word ${a:02x}{b:02x} ; {what}");
     // The family's decoder on purpose: the length of the instruction the model lacks.
-    match (bytes, fd_m68k::decode(bytes, pc as u32)) {
-        ([a, b, ..], Ok(insn)) if fd_m68k::lacks(model, bytes, pc as u32) => {
-            let _ =
-                write!(line, ".word ${a:02x}{b:02x} ; not a {model} instruction (illegal-instruction trap)");
-            usize::from(insn.len)
-        }
-        _ => {
-            line.push_str("(bad)");
-            2.min(bytes.len())
-        }
-    }
+    fd_m68k::decode(bytes, pc as u32).map_or(2, |insn| usize::from(insn.len))
 }
 
 fn end_name(end: &BlockEnd) -> &'static str {

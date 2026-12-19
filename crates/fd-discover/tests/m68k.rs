@@ -2,7 +2,7 @@
 //! vasm and vlink from the sources next to them).
 
 use fd_core::Va;
-use fd_discover::{Options, Program, Source, discover};
+use fd_discover::{Function, Options, Program, Source, discover};
 use fd_image::Image;
 
 fn fixture(name: &str) -> Image {
@@ -81,7 +81,8 @@ fn resident_tag_data_is_not_code() {
 /// each whole. A 68000 does not: a path that reaches one ends there in a trap block (its
 /// function is still found, even the one that starts with one), the other paths of the function
 /// are explored, and the `beq` with the displacement byte `$FF` is the branch by -1 the 68000
-/// reads: its odd target is not followed and the path where it is not taken is.
+/// reads: its odd target is not followed and the path where it is not taken is. `odd` has branches
+/// to odd addresses of its own, a line A word and a line F word follow.
 #[test]
 fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
     use fd_m68k::Model;
@@ -93,9 +94,21 @@ fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
         let f = family.function(family.function_at(Va(symbol(name))).expect(name));
         assert!(!f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
     }
-    assert_eq!(family.num_functions(), names.len());
+    // The family has no use for the branches to odd addresses of `odd` (it follows them: the
+    // function has an unknown flow), and a line A or line F word is invalid code in every model.
+    fn symbol_function<'p>(p: &'p Program, va: u64, name: &str) -> Function<'p> {
+        p.function(p.function_at(Va(va)).expect(name))
+    }
+    assert!(symbol_function(&family, symbol("_odd"), "_odd").has_unknown_flow());
+    for name in ["_linea", "_linef"] {
+        assert!(symbol_function(&family, symbol(name), name).has_invalid_code(), "{name}");
+    }
 
+    // The family finds 18 functions; the model 30: the straight line behind each word it lacks, or
+    // takes an exception at, is code nothing reaches, which the scan of the gaps finds as a function.
+    assert_eq!(family.num_functions(), 18);
     let program = run_for(&image, Model::M68000);
+    assert_eq!(program.num_functions(), 30);
     for name in names {
         let id = program.function_at(Va(symbol(name))).unwrap_or_else(|| panic!("{name} is a function"));
         let f = program.function(id);
@@ -112,4 +125,60 @@ fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
     // reads after the two bytes of the branch), `addq.l #1,d0`, `rts`.
     let wide = program.function(program.function_at(Va(symbol("_wide"))).unwrap());
     assert_eq!(wide.num_instructions(), 2 + 1 + 1 + 1, "move, beq, ori, addq, rts");
+    // `odd` holds a `bne.s` over a `bra.s` to an odd address and a `beq.s` to an odd address, and
+    // is found: it is called, a function that a candidate reaches is not rejected for what it holds.
+    // Its blocks: the `bne`, the `bra` (a trap block of its own), the compare and the `beq`, and the
+    // path where it is not taken (`addq`, `rts`); nothing follows the odd targets.
+    let odd = symbol_function(&program, symbol("_odd"), "_odd");
+    assert!(!odd.has_unknown_flow() && !odd.has_invalid_code());
+    assert_eq!(odd.num_instructions(), 2 + 1 + 2 + 2, "move, bne ; bra ; cmp, beq ; addq, rts");
+    // A line A word, and a line F word the family refuses too, that starts a path or a function is
+    // a trap block of two bytes for the model, as a word it lacks is (the lifter gives it its kind);
+    // after other instructions the block ends `Invalid` just before it, as in every model, and
+    // the lifter makes the trap there.
+    for (name, insns) in [("_firsta", 1), ("_firstf", 1)] {
+        let f = symbol_function(&program, symbol(name), name);
+        assert!(!f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
+        assert_eq!(f.num_instructions(), insns, "{name}");
+    }
+    for name in ["_linea", "_linef"] {
+        let f = symbol_function(&program, symbol(name), name);
+        assert!(f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
+        assert_eq!(f.num_instructions(), 2, "{name}: the move and the addq before the word");
+    }
+    // `lines`: `beq` to a path that starts with a line A word, `beq` to one that starts with a line F word,
+    // `moveq #7` and `rts` for the rest.
+    let lines = symbol_function(&program, symbol("_lines"), "_lines");
+    assert!(!lines.has_invalid_code() && !lines.has_unknown_flow());
+    assert_eq!(
+        (lines.num_instructions(), lines.code_size()),
+        (2 + 2 + 2 + 1 + 1, 4 + 2 + 2 + 2 + 2 + 2 + 2 + 2)
+    );
+    // In the family they are invalid code and the path is cut: the model is the one that knows them.
+    for name in ["_linea", "_linef", "_firsta", "_firstf"] {
+        let id = family.function_at(Va(symbol(name)));
+        assert!(id.is_none_or(|id| family.function(id).has_invalid_code()), "{name}");
+    }
+}
+
+/// `oddtext` keeps text and odd bytes between its functions. Read as code, they are branches whose
+/// target is odd; a 68000 takes an address error on one that is taken, so for the model they are
+/// `bcc` that goes on, and no longer ends a candidate as the family does (a jump to an odd address). The scan
+/// of the gaps must still not take them for functions: with the model, the same functions as with the
+/// family, each of them at the same address and as long.
+#[test]
+fn a_68000_does_not_find_functions_in_text_that_decodes_to_odd_branches() {
+    use fd_m68k::Model;
+    let image = fixture("oddtext");
+    let family = run_for(&image, Model::M68020Plus);
+    let model = run_for(&image, Model::M68000);
+    let shape = |program: &Program| -> Vec<(u64, u64, u32)> {
+        program.functions().map(|f| (f.entry().0, f.code_size(), f.num_instructions())).collect()
+    };
+    // The five functions of the source: the entry, `first`, `second`, `third` and `fourth`.
+    for entry in [0x20_0008, 0x20_001e, 0x20_0106, 0x20_017a, 0x20_01d4] {
+        assert!(family.function_at(Va(entry)).is_some(), "{entry:#x}: the family finds it");
+        assert!(model.function_at(Va(entry)).is_some(), "{entry:#x}: the 68000 model finds it");
+    }
+    assert_eq!(shape(&model), shape(&family), "no function of the model starts in the data or slides");
 }

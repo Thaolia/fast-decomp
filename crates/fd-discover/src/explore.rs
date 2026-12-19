@@ -14,7 +14,7 @@ use crate::ctx::{ByArgument, Ctx};
 use crate::data::{Block, Call, Diag, FuncData, IMPORT_TAG, Kind, MAX_BLOCK_LEN, TableRec, flag, unresolved};
 use crate::depth::Depths;
 use crate::isa::{
-    ChainBlock, ChainExit, Cursor, FUNCTION_ALIGN, Flow, Isa, JumpProof, RegEffect, RegFact, StackOp,
+    ChainBlock, ChainExit, Cursor, FUNCTION_ALIGN, Flow, Isa, JumpProof, RegEffect, RegFact, StackOp, Step,
     TableProof, TargetCheck, Trap,
 };
 
@@ -456,7 +456,13 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                 self.stack.push(ip);
                 break (Kind::Fallthrough, NONE);
             }
-            let step = self.cursors[range_index].step();
+            let mut step = self.cursors[range_index].step();
+            if step.flow == Flow::Invalid && ip == start && !self.probing {
+                // A word the CPU takes an exception at that starts a path: a block of its own.
+                if let Some(len) = self.cursors[range_index].step_over_exception() {
+                    step = Step { len, flow: Flow::Trap(Trap::Break) };
+                }
+            }
             if step.flow == Flow::Invalid {
                 self.diag(DiagCode::InvalidInstruction, ip, "");
                 break (Kind::Invalid, NONE);
@@ -488,7 +494,16 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                 self.stack_ops.push((ip, op));
             }
             match step.flow {
-                Flow::Next => {}
+                Flow::Next => {
+                    if self.probing && cursor.odd_branch() {
+                        // A probe stops as it does at a jump to an odd address (`direct_jump`):
+                        // what follows is not part of a function the probe rejects, and the
+                        // scan goes on right behind the branch.
+                        self.diag(DiagCode::FunctionBoundary, ip, "a jump to an odd address");
+                        ip = next;
+                        break (Kind::Unknown, NONE);
+                    }
+                }
                 Flow::Call(target) => {
                     // `call next` only pushes the address: it is not a call of a function.
                     let callee = ctx.space.rva(target).filter(|&rva| rva != next).unwrap_or(NONE);

@@ -86,11 +86,11 @@ impl Session {
         // The data accesses are the host's to count, in its memory hooks.
         let insn_cost = |va: u64| match decode(va) {
             Some(i) => Some(2 * u32::from(i.len)),
-            // A word the model lacks is fetched like any other (one word); the exception that
-            // follows is the host's.
+            // A word the model takes an exception at (an instruction it lacks, line A, line F) is
+            // fetched like any other (one word); the exception that follows is the host's.
             None => image
                 .bytes_from(va)
-                .filter(|bytes| va & 1 == 0 && fd_m68k::lacks(model, bytes, va as u32))
+                .filter(|bytes| va & 1 == 0 && fd_m68k::fault(model, bytes, va as u32).is_some())
                 .map(|_| 4),
         };
         let system_op = |va: u64| decode(va).and_then(|i| system_op(&i));

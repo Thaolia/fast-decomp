@@ -423,7 +423,11 @@ values of the address type; address arithmetic is ordinary `add`/`mul`.
 Trap kinds: `de` (divide error), `bp` (breakpoint), `ud` (invalid opcode), `of` (overflow), `br` (bound
 range), `abort` (deliberate abort, e.g. fast-fail), `hlt`, `other`, `illegal` (an instruction the
 target CPU does not have: the m68k lifter emits it for a word a 68000 lacks, [M68K.md](M68K.md), "The
-68000 model"; `ud` stays for an instruction defined to fault). A wider-than-result x86 division is a
+68000 model"; `ud` stays for an instruction defined to fault), `line_a` and `line_f` (a line A word,
+`$Axxx`, and a line F word, `$Fxxx`: vectors 10 and 11 of the 68000, emitted by the m68k lifter under the
+68000 model) and `address` (an address error, vector 3: the m68k's branch to an odd address under the
+68000 model). The kinds are numbered in this order and the new ones come last, so no number or name
+that existed moves. A wider-than-result x86 division is a
 128-bit `udiv` followed by `trapif.de` on the quotient not fitting; an ISA whose division does not trap
 guards the divisor with `select`.
 

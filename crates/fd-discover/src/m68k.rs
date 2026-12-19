@@ -40,7 +40,8 @@ pub(crate) struct M68kCursor<'a> {
     before: [Option<Insn>; 2],
     /// The `rts` just decoded ends a [`fd_m68k::ReturnCall`].
     return_call: bool,
-    /// The word just stepped over is one the CPU model lacks (see [`M68kCursor::reserved`]).
+    /// The word just stepped over is one the CPU model lacks, or takes an exception at (see
+    /// [`M68kCursor::invalid`]).
     reserved: bool,
 }
 
@@ -129,6 +130,9 @@ impl Cursor for M68kCursor<'_> {
             return true;
         }
         let Some(insn) = self.insn.as_ref() else { return false };
+        if self.odd_branch() {
+            return true;
+        }
         match insn.op {
             // `rte` is not here: a program installs handlers of its own (an interrupt, a trap), and
             // they end with it; the other privileged instructions are what data decodes to.
@@ -143,6 +147,19 @@ impl Cursor for M68kCursor<'_> {
             ),
             _ => insn.flow == MFlow::Undefined,
         }
+    }
+
+    fn odd_branch(&self) -> bool {
+        self.model == Model::M68000 && self.insn.as_ref().is_some_and(odd_branch)
+    }
+
+    fn step_over_exception(&mut self) -> Option<u32> {
+        let at = self.pos;
+        let pc = self.va.wrapping_add(at as u64) as u32;
+        let len = exception_len(self.model, self.bytes.get(at..)?, pc)?;
+        self.pos = at + len;
+        self.reserved = true;
+        Some(len as u32)
     }
 
     fn stack_op(&mut self) -> Option<StackOp> {
@@ -162,7 +179,8 @@ impl M68kCursor<'_> {
     /// function is found, and the lifter turns the stop into a trap of kind `illegal`. It is
     /// `Break` and not `Undefined` (premise: no noreturn evidence from a CPU the program may not
     /// have been written for), and a candidate that holds one is rejected (`suspicious`): data
-    /// decodes to the family's words by chance. Any other refusal is invalid on every model.
+    /// decodes to the family's words by chance. Any other refusal is invalid on every model (a line A
+    /// word and a line F word the family refuses too are, for the explorer: [`Cursor::step_over_exception`]).
     fn invalid(&mut self, rest: &[u8], pc: u32) -> Step {
         self.insn = None;
         self.return_call = false;
@@ -174,6 +192,23 @@ impl M68kCursor<'_> {
         }
         Step { len: 0, flow: Flow::Invalid }
     }
+}
+
+/// A `bra`, `bsr` or `bcc` whose target is an odd address. The 68000 model decodes it as what the
+/// processor does (an address error where it is taken, so `bcc` goes on and no edge leads to the
+/// target): with the edge gone, discovery no longer sees the jump to an odd address that rejects a
+/// candidate, so the instruction itself says it is data (text decodes to many of them).
+fn odd_branch(insn: &Insn) -> bool {
+    matches!(insn.op, Op::Bra | Op::Bsr | Op::Bcc)
+        && matches!(insn.ops[0], Operand::Target(target) if target & 1 != 0)
+}
+
+/// The length of the word at the start of `bytes` when `model` takes an exception at it that the
+/// family's decoder has no instruction for: line A, and line F words the family refuses (a word
+/// of the family that `model` lacks is [`reserved_len`], a trap that the cursor steps over as
+/// any other instruction).
+fn exception_len(model: Model, bytes: &[u8], pc: u32) -> Option<usize> {
+    fd_m68k::fault(model, bytes, pc).map(|_| 2)
 }
 
 /// The length of the family's instruction at the start of `bytes` when `model` lacks it.
@@ -1479,18 +1514,69 @@ mod tests {
         let step = cursor.step();
         assert_eq!((step.len, step.flow), (2, Flow::Return));
         assert!(!cursor.suspicious(false, false), "the flag does not outlive the word");
+        // A line A word is invalid for the scans (a probe stops there as ever), and the explorer, at
+        // the start of a path or of a function, steps over it as a trap of two bytes (the exception of
+        // the 68000, vector 10): suspicious like the words it lacks. A line F word the family
+        // refuses too, the same.
         let step = cursor.step();
         assert_eq!((step.len, step.flow), (0, Flow::Invalid));
+        assert_eq!(cursor.step_over_exception(), Some(2));
+        assert!(cursor.suspicious(false, false));
+        assert_eq!(cursor.step().flow, Flow::Invalid, "the end of the bytes");
+        for word in [[0xFF, 0xFF], [0xF0, 0x00]] {
+            let mut cursor = M68000::cursor(&word, 0x1000);
+            assert_eq!(cursor.step().flow, Flow::Invalid, "{word:x?}");
+            assert_eq!(cursor.step_over_exception(), Some(2), "{word:x?}");
+            assert!(cursor.suspicious(false, false), "{word:x?}");
+        }
+        // Another word nothing decodes stays invalid, as on every model.
+        let mut cursor = M68000::cursor(&[0x4E, 0x7F], 0x1000);
+        assert_eq!(cursor.step().flow, Flow::Invalid);
+        assert_eq!(cursor.step_over_exception(), None);
         assert!(!cursor.suspicious(false, false));
 
         let mut cursor = M68k::cursor(&code, 0x1000);
         let step = cursor.step();
         assert_eq!((step.len, step.flow), (4, Flow::Next));
         assert_eq!(cursor.step().flow, Flow::Return);
+        // In the default model, line A and line F words nothing decodes are invalid as ever.
         assert_eq!(cursor.step().flow, Flow::Invalid);
+        let mut cursor = M68k::cursor(&[0xFF, 0xFF], 0x1000);
+        assert_eq!(cursor.step().flow, Flow::Invalid);
+        assert_eq!(cursor.step_over_exception(), None);
 
         // A table's `jmp` and the instructions around it are the same in both models.
         let mut cursor = M68000::cursor(&[0x4E, 0xF9, 0x00, 0x00, 0x20, 0x00], 0);
         assert_eq!(cursor.step().flow, Flow::Jump(0x2000));
+    }
+
+    /// A branch whose target is odd is, for the 68000 model, an address error where it is taken: it
+    /// is decoded as one that goes on (`bcc`) or that never does (`bra`, `bsr`), and it is
+    /// suspicious, as data decodes to many of them. The family keeps its jump to the odd address
+    /// (which `direct_jump` rejects for a candidate), and an even target is nothing of it.
+    #[test]
+    fn a_branch_to_an_odd_address_is_suspicious_for_a_68000() {
+        // bne.s +3 (odd) ; bne.s +4 (even) ; bra.s +3 (odd) ; bsr.s +1 (odd) ; bne.s -1 (the $FF byte)
+        let code = [0x66, 0x03, 0x66, 0x04, 0x60, 0x03, 0x61, 0x01, 0x66, 0xFF];
+        let expected = [
+            (true, Flow::Next),
+            (false, Flow::CondJump(0x1008)),
+            (true, Flow::Trap(Trap::Undefined)),
+            (true, Flow::Trap(Trap::Undefined)),
+            (true, Flow::Next),
+        ];
+        let mut cursor = M68000::cursor(&code, 0x1000);
+        for (n, (odd, flow)) in expected.into_iter().enumerate() {
+            let step = cursor.step();
+            assert_eq!((step.len, step.flow), (2, flow), "branch {n}");
+            assert_eq!(cursor.suspicious(false, false), odd, "branch {n}");
+            assert_eq!(cursor.odd_branch(), odd, "branch {n}");
+        }
+        // The family: the same bytes are jumps to odd addresses, or a long branch, nothing flagged.
+        let mut cursor = M68k::cursor(&code, 0x1000);
+        for _ in 0..3 {
+            cursor.step();
+            assert!(!cursor.suspicious(false, false) && !cursor.odd_branch());
+        }
     }
 }

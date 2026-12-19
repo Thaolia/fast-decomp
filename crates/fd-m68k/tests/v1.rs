@@ -17,7 +17,8 @@
 //! A second sweep runs the same cases with the 68000 model (`Model::M68000`): the decoder and the
 //! lifter then read what the 68000 reads, so the scaled index words and the full-format words
 //! are checked by execution too; the words the model lacks are lifted as a trap of kind
-//! `illegal` and r68k must raise an exception on them (illegal instruction, line A or line F).
+//! `illegal` (`line_f` for a line F word) and r68k must raise an exception on them (illegal
+//! instruction or line F; line A and the line F words the family refuses are in `model68000.rs`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -424,7 +425,7 @@ impl V1 {
     }
 
     /// The one-block graph of an instruction the model lacks: discovery ends the block there as a
-    /// trap, and the lifter turns the stop into the trap of kind `illegal`.
+    /// trap, and the lifter turns the stop into the trap of kind `illegal` (`line_f` for line F).
     fn build_reserved_graph(&mut self, insn: &Insn) -> Result<(), String> {
         let va = |a: u32| Va(u64::from(a));
         self.builder.begin(va(insn.pc));
@@ -671,7 +672,7 @@ struct Tally {
     address_error: u32,
     not_68000: u32,
     not_exact: u32,
-    /// Words the model lacks that lifted as an `illegal` trap where r68k took an exception.
+    /// Words the model lacks that lifted as an `illegal` or `line_f` trap where r68k took an exception.
     trapped: u32,
     wraps: u32,
     defects: BTreeMap<&'static str, u32>,
@@ -747,18 +748,21 @@ fn sweep(model: Model) {
             regs[15] &= !1;
             let case = Case { insn, bytes, regs, ccr: rng.u32() as u8 & 0x1f, seed: rng.next() };
             if reserved {
-                // The model lacks the word: the lifted IR traps with `illegal` and r68k takes an
-                // exception on it (illegal instruction, line A or line F).
+                // The model lacks the word: the lifted IR traps with `illegal` (`line_f` for line F) and
+                // r68k takes an exception on it (illegal instruction or line F).
                 v1.reserved = true;
                 let lifted = v1.lift(&case, base);
                 v1.reserved = false;
                 let cpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v1.run_cpu(&case)));
                 let ir = v1.run_ir(&case, false);
+                // A line F word is a trap of its own kind; the other words the model lacks are
+                // illegal instructions.
+                let kind = if opword >> 12 == 0xf { TrapKind::LineF } else { TrapKind::Illegal };
                 let verdict = match (lifted, cpu, ir) {
                     (Ok(_), Ok(CpuEnd::Done(cpu)), Ok(ir)) => (cpu.trap == Some(TrapKind::InvalidOpcode)
-                        && ir.trap == Some(TrapKind::Illegal))
+                        && ir.trap == Some(kind))
                     .then_some(())
-                    .ok_or(format!("cpu {:?}, ir {:?}", cpu.trap, ir.trap)),
+                    .ok_or(format!("cpu {:?}, ir {:?}, expected {kind}", cpu.trap, ir.trap)),
                     (Err(e), ..) | (_, _, Err(e)) => Err(e),
                     (_, other, _) => Err(format!("the oracle did not take an exception: {}", other.is_ok())),
                 };

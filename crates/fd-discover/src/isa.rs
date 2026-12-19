@@ -71,6 +71,23 @@ pub(crate) trait Cursor {
     /// instructions are what exception handlers and the dispatcher are made of (m68k: `rte`,
     /// `stop`, `move to sr`).
     fn suspicious(&self, relaxed: bool, supervisor: bool) -> bool;
+    /// Whether the instruction just decoded is a branch to an odd address that the decoder does
+    /// not follow (the m68k's 68000 model: the address error is all the taken edge does, so the
+    /// graph has none, and a `bcc` has the flow of an instruction that goes on). A probe stops
+    /// there as it does at a jump to an odd address, so that the code after the branch is not
+    /// swept into the candidate it rejects.
+    fn odd_branch(&self) -> bool {
+        false
+    }
+    /// After [`step`](Cursor::step) returned [`Flow::Invalid`]: when the CPU takes an exception at
+    /// the word (the m68k's 68000 model: line A, and the line F words nothing decodes), steps over
+    /// it as a two-byte trap, marks it suspicious, and returns its length. The explorer uses it
+    /// for the word that starts a path or a function, which would otherwise have no block; the
+    /// scans of the gaps and pointers do not (their candidates stop at the word as at any invalid
+    /// word, and where they resume is what it always was).
+    fn step_over_exception(&mut self) -> Option<u32> {
+        None
+    }
     /// What the instruction just decoded does to the stack pointer, the frame register and the
     /// epilogue's scratch register; `None` when it changes none of them. Calls are `None`
     /// (premise P4: a call returns with the stack pointer where it was) unless they clobber the

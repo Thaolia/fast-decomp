@@ -23,5 +23,5 @@ pub use fmt::{op_name, write_insn};
 pub use idiom::{ReturnCall, return_call};
 pub use insn::*;
 pub use lift::{LiftOptions, LiftScratch, lift};
-pub use model::{Model, UnknownModel};
+pub use model::{Fault, Model, UnknownModel, fault};
 pub use regs::ISA;

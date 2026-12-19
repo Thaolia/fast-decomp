@@ -12,10 +12,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use fd_core::{BlockEnd, FuncGraph, FuncGraphBuilder, Va};
-use fd_ir::{Function, Memory};
+use fd_ir::{Function, Memory, TrapKind};
 use fd_m68k::{
-    AMIGAOS, CodeSlice, Error, Flow, ISA, LiftOptions, LiftScratch, Model, Op, Size, decode, decode_for,
-    lacks, lift,
+    AMIGAOS, CodeSlice, Error, Fault, Flow, ISA, LiftOptions, LiftScratch, Model, Op, Size, decode,
+    decode_for, fault, lacks, lift,
 };
 use r68k::{
     AddressBus, AddressSpace, AutoInterruptController, Callbacks, ConfiguredCore, Core, Cycles, Exception,
@@ -175,6 +175,8 @@ fn the_model_agrees_with_the_oracle() {
     let mut table: BTreeMap<(&str, &str, Verdict), u32> = BTreeMap::new();
     let mut bad: Vec<String> = Vec::new();
     let mut compared = 0u32;
+    let mut lifted = 0u32;
+    let mut kinds: BTreeMap<(Option<Fault>, Verdict), u32> = BTreeMap::new();
     for opword in 0..=0xffffu16 {
         for (n, fill) in FILLS.iter().enumerate() {
             let mut bytes = opword.to_be_bytes().to_vec();
@@ -231,6 +233,54 @@ fn the_model_agrees_with_the_oracle() {
             if opword >> 12 == 0xf && (model.is_ok() || !matches!(verdict, Verdict::LineF)) {
                 note("line F is not refused as line F");
             }
+            // The kind of the exception the model takes, both ways: line A, line F, and the
+            // instructions of the family it lacks (an illegal instruction); the default model has none.
+            let kind = fault(Model::M68000, &bytes, 0x1000);
+            *kinds.entry((kind, verdict)).or_default() += 1;
+            if fault(Model::M68020Plus, &bytes, 0x1000).is_some() {
+                note("the default model takes an exception");
+            }
+            if (verdict == Verdict::LineA) != (kind == Some(Fault::LineA)) {
+                note("line A is not the model's line A");
+            }
+            if (verdict == Verdict::LineF) != (kind == Some(Fault::LineF)) {
+                note("line F is not the model's line F");
+            }
+            if kind == Some(Fault::Illegal) && verdict != Verdict::Illegal {
+                note("the model says illegal instruction, the oracle does not");
+            }
+            if verdict == Verdict::Illegal && union.is_ok() && model.is_err() && kind != Some(Fault::Illegal)
+            {
+                note("the oracle says illegal instruction on a word of the family the model lacks");
+            }
+            // The lifter's trap, from a graph that ends just before the word, has that kind.
+            if n == 0 && (kind.is_some() || verdict != Verdict::Runs) {
+                let mut code = vec![0x4e, 0x71];
+                code.extend(&bytes);
+                let (_, func, _) = lift_block(Model::M68000, &code, 2, BlockEnd::Invalid);
+                let expected = match verdict {
+                    Verdict::LineA => Some(TrapKind::LineA),
+                    Verdict::LineF => Some(TrapKind::LineF),
+                    Verdict::Illegal if kind.is_some() => Some(TrapKind::Illegal),
+                    _ => None,
+                };
+                let found = traps(&func);
+                match (expected, kind) {
+                    (Some(kind), _) => {
+                        lifted += 1;
+                        if found != [(0x1002, kind)] {
+                            note(&format!("lifted to {found:x?}, expected a {kind} trap at the word"));
+                        }
+                    }
+                    // A reserved encoding the oracle refuses: no kind of ours, as before.
+                    (None, None) if verdict == Verdict::Illegal => {
+                        if !found.is_empty() {
+                            note("a reserved encoding became a trap");
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     std::panic::set_hook(hook);
@@ -239,8 +289,17 @@ fn the_model_agrees_with_the_oracle() {
             println!("{:>14} {:>13} {:?}: {n}", key.0, key.1, key.2);
         }
         println!("lengths compared on {compared} executed straight-line instructions");
+        for (key, n) in &kinds {
+            println!("model {:?} oracle {:?}: {n}", key.0, key.1);
+        }
+        println!("lifted kinds compared on {lifted} words");
     }
     assert!(compared > 500_000, "{compared}");
+    // Every line A and line F word with every extension sequence, and the lacked words.
+    assert_eq!(kinds[&(Some(Fault::LineA), Verdict::LineA)], 4096 * 14);
+    assert_eq!(kinds[&(Some(Fault::LineF), Verdict::LineF)], 4096 * 14);
+    assert!(kinds[&(Some(Fault::Illegal), Verdict::Illegal)] > 10_000);
+    assert!(lifted > 8192, "{lifted}");
     assert!(bad.is_empty(), "{} disagreements, the first ones:\n{}", bad.len(), bad.join("\n"));
 }
 
@@ -434,17 +493,22 @@ fn lift_block(model: Model, bytes: &[u8], len: u64, end: BlockEnd) -> (String, F
     (text, func, scratch)
 }
 
-/// The traps of kind `illegal` of `func`, with their addresses.
-fn illegal_traps(func: &Function) -> Vec<u64> {
+/// The traps of `func` (not the conditional ones), with their addresses and kinds.
+fn traps(func: &Function) -> Vec<(u64, TrapKind)> {
     let mut out = Vec::new();
     for block in func.blocks() {
         for inst in func.block_insts(block) {
-            if func.op(inst) == fd_ir::Op::Trap && func.inst(inst).trap_kind() == fd_ir::TrapKind::Illegal {
-                out.push(func.inst_va(inst).0);
+            if func.op(inst) == fd_ir::Op::Trap {
+                out.push((func.inst_va(inst).0, func.inst(inst).trap_kind()));
             }
         }
     }
     out
+}
+
+/// The traps of kind `illegal` of `func`, with their addresses.
+fn illegal_traps(func: &Function) -> Vec<u64> {
+    traps(func).into_iter().filter(|t| t.1 == TrapKind::Illegal).map(|t| t.0).collect()
 }
 
 /// `addq.l #5,d0` then `unpk d0,d1,#$3030` then `addq.l #7,d0`.
@@ -463,13 +527,35 @@ fn a_block_that_ends_invalid_before_a_reserved_word_traps() {
     let (_, family, scratch) = lift_block(Model::M68020Plus, &CODE, 2, BlockEnd::Invalid);
     assert!(illegal_traps(&family).is_empty());
     assert_eq!(scratch.diagnostics.len(), 1, "{:?}", scratch.diagnostics);
-    // A word invalid on every model: line A.
+    // A line A word is a trap of its own kind for the 68000 model, at the address of the word, and
+    // an unresolved jump for the family (the line A words are no instruction there).
     let line_a = [0x5a, 0x80, 0xa0, 0x00];
+    let (text, func, scratch) = lift_block(Model::M68000, &line_a, 2, BlockEnd::Invalid);
+    assert_eq!(traps(&func), [(0x1002, TrapKind::LineA)], "{text}");
+    assert!(text.contains("trap.line_a") && !text.contains("ijump"), "{text}");
+    assert_eq!(scratch.diagnostics.len(), 1, "{:?}", scratch.diagnostics);
+    let (text, func, scratch) = lift_block(Model::M68020Plus, &line_a, 2, BlockEnd::Invalid);
+    assert!(traps(&func).is_empty() && text.contains("ijump"), "{text}");
+    assert_eq!(scratch.diagnostics.len(), 1);
+    // A line F word, whether or not the family decodes it (an FPU word, then one it refuses):
+    // `line_f` for the model, and for the family the unresolved jump in both cases (the family
+    // reads the FPU word as an instruction, which the lifter does not reach after an `Invalid` block).
+    for word in [[0xf2, 0x00], [0xf0, 0x00], [0xff, 0xff]] {
+        let mut code = vec![0x5a, 0x80];
+        code.extend(word);
+        code.extend([0u8; 12]);
+        let (text, func, scratch) = lift_block(Model::M68000, &code, 2, BlockEnd::Invalid);
+        assert_eq!(traps(&func), [(0x1002, TrapKind::LineF)], "{word:x?}: {text}");
+        assert_eq!(scratch.diagnostics.len(), 1, "{word:x?}");
+        let (text, func, _) = lift_block(Model::M68020Plus, &code, 2, BlockEnd::Invalid);
+        assert!(traps(&func).is_empty() && text.contains("ijump"), "{word:x?}: {text}");
+    }
+    // A reserved encoding that is neither line A nor line F (`ori` to a byte of a wrong shape): as before.
+    let reserved = [0x5a, 0x80, 0x4e, 0x7f, 0, 0];
     for m in Model::ALL {
-        let (text, func, scratch) = lift_block(m, &line_a, 2, BlockEnd::Invalid);
-        assert!(illegal_traps(&func).is_empty(), "{m}: {text}");
+        let (text, func, scratch) = lift_block(m, &reserved, 2, BlockEnd::Invalid);
+        assert!(traps(&func).is_empty() && text.contains("ijump"), "{m}: {text}");
         assert_eq!(scratch.diagnostics.len(), 1, "{m}");
-        assert!(text.contains("ijump"), "{m}: {text}");
     }
 }
 
@@ -500,17 +586,23 @@ fn the_illegal_instruction_keeps_its_kind() {
     }
 }
 
-/// A branch to an odd address is an address error on a 68000: a trap of kind `other` where the
-/// condition holds, and what follows runs where it does not. No unresolved jump, no mismatch.
+/// A branch to an odd address is an address error on a 68000 (vector 3): a trap of kind `address`
+/// where the condition holds, and what follows runs where it does not. No unresolved jump, no mismatch.
 #[test]
 fn a_branch_to_an_odd_address_is_a_conditional_trap_on_a_68000() {
     // beq.s with displacement $FF ; addq.l #1,d0 ; rts
     let code = [0x67, 0xff, 0x52, 0x80, 0x4e, 0x75];
     let (text, _, scratch) = lift_block(Model::M68000, &code, 6, BlockEnd::Return);
-    assert!(text.contains("trapif.other") && !text.contains("ijump"), "{text}");
+    assert!(text.contains("trapif.address") && !text.contains("ijump") && !text.contains(".other"), "{text}");
     assert!(scratch.diagnostics.is_empty() && scratch.unlifted().is_empty(), "{:?}", scratch.diagnostics);
-    // bra.s with displacement $FF never goes on.
-    let (text, _, scratch) = lift_block(Model::M68000, &[0x60, 0xff], 2, BlockEnd::Trap);
-    assert!(text.contains("trap.other") && !text.contains("ijump"), "{text}");
-    assert!(scratch.diagnostics.is_empty() && scratch.unlifted().is_empty(), "{:?}", scratch.diagnostics);
+    // bra.s with displacement $FF never goes on; bsr.s likewise.
+    for code in [[0x60, 0xff], [0x61, 0xff]] {
+        let (text, func, scratch) = lift_block(Model::M68000, &code, 2, BlockEnd::Trap);
+        assert_eq!(traps(&func), [(0x1000, TrapKind::Address)], "{text}");
+        assert!(text.contains("trap.address") && !text.contains("ijump"), "{text}");
+        assert!(scratch.diagnostics.is_empty() && scratch.unlifted().is_empty(), "{:?}", scratch.diagnostics);
+    }
+    // An odd target by an ordinary displacement is the same: bne.s +3.
+    let (text, _, _) = lift_block(Model::M68000, &[0x66, 0x03, 0x4e, 0x75], 4, BlockEnd::Return);
+    assert!(text.contains("trapif.address"), "{text}");
 }

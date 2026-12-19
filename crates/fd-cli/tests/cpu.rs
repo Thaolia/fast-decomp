@@ -62,7 +62,7 @@ fn disasm_names_the_word_a_68000_lacks() {
 }
 
 #[test]
-fn recomp_gives_one_illegal_trap_for_each_word_and_the_default_none() {
+fn recomp_gives_one_trap_of_its_kind_for_each_word_and_the_default_none() {
     let file = fixture();
     let dir = scratch("recomp");
     let (c68000, c68020) = (dir.join("a.c"), dir.join("b.c"));
@@ -72,15 +72,41 @@ fn recomp_gives_one_illegal_trap_for_each_word_and_the_default_none() {
     let family = std::fs::read_to_string(&c68020).unwrap();
     assert_eq!(
         model.matches("\"illegal\");").count(),
-        11,
-        "unpk, bfextu, cas, and the eight paths of `many`"
+        10,
+        "unpk, bfextu, cas, and seven of the eight paths of `many`"
     );
-    assert!(!family.contains("\"illegal\""));
+    // The kinds of the other exceptions: the line F words (the FPU word of `many`, `linef`, `lines`,
+    // `firstf`), the line A words (`linea`, `lines`, `firsta`), and the branches to odd addresses of
+    // `wide` and `odd` (an address error).
+    assert_eq!(model.matches("\"line_f\");").count(), 4, "many, linef, a path of lines, firstf");
+    assert_eq!(model.matches("\"line_a\");").count(), 3, "linea, a path of lines, firsta");
+    assert_eq!(model.matches("\"address\");").count(), 3, "wide, and the two of odd");
+    assert!(!model.contains("\"other\""));
+    for kind in ["illegal", "line_a", "line_f", "address"] {
+        assert!(!family.contains(&format!("\"{kind}\"")), "{kind}");
+    }
     // Without the flag: the family, byte for byte.
     let plain = dir.join("c.c");
     ok(&["recomp", &file, "--out", plain.to_str().unwrap()]);
     assert_eq!(std::fs::read_to_string(&plain).unwrap(), family);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disasm_names_line_a_and_line_f_words() {
+    let file = fixture();
+    let linea = ok(&["disasm", &file, "--cpu", "68000", "--function", "_linea"]);
+    assert!(linea.contains(".word $a123 ; line A (trap, vector 10)"), "{linea}");
+    let linef = ok(&["disasm", &file, "--cpu", "68000", "--function", "_linef"]);
+    assert!(linef.contains(".word $ffff ; line F (trap, vector 11)"), "{linef}");
+    // The default model has no such word: nothing is said of line A.
+    let family = ok(&["disasm", &file, "--function", "_linea"]);
+    assert!(!family.contains("line A") && !family.contains(".word"), "{family}");
+    // An odd branch target is an `address` trap in the decompiled text.
+    let odd = ok(&["decompile", &file, "--cpu", "68000", "--function", "_odd"]);
+    assert!(odd.contains("__trap(\"address\")"), "{odd}");
+    let line_a = ok(&["decompile", &file, "--cpu", "68000", "--function", "_linea"]);
+    assert!(line_a.contains("__trap(\"line_a\")"), "{line_a}");
 }
 
 #[test]

@@ -436,10 +436,10 @@ impl Lifter<'_, '_, '_> {
             Op::Nop => {}
             // The 68000 model's branch to an odd address, which the decoder leaves with the flow
             // of an instruction that goes on: the address error when the condition holds is a trap
-            // of kind `other` (the IR has no alignment).
+            // of kind `address`.
             Op::Bcc if i.flow == Flow::Next => {
                 let holds = self.cond(i.cond);
-                self.b.trap_if(holds, TrapKind::Other);
+                self.b.trap_if(holds, TrapKind::Address);
             }
             // One FPU control register, from or to an effective address; the moves of several
             // (`fmovem`) stay unknown.

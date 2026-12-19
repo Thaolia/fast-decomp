@@ -770,35 +770,67 @@ fn run_status(c: &str, main: &str) -> Option<(i32, String)> {
     Some((out.status.code().expect("an exit status"), String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
-/// The addresses of the `fd_trap(.., "illegal")` calls of `c`, in order.
-fn illegal_traps(c: &str) -> Vec<u64> {
+/// The addresses of the `fd_trap(.., "<kind>")` calls of `c`, in order, whether or not a condition
+/// guards them (`if (c) fd_trap(...)`).
+fn traps_of_kind(c: &str, kind: &str) -> Vec<u64> {
+    let tail = format!("ull, \"{kind}\");");
     c.lines()
-        .filter_map(|l| l.trim().strip_prefix("fd_trap(s, 0x")?.strip_suffix("ull, \"illegal\");"))
+        .filter_map(|l| {
+            let (_, rest) = l.trim().split_once("fd_trap(s, 0x")?;
+            rest.strip_suffix(tail.as_str())
+        })
         .map(|hex| u64::from_str_radix(hex, 16).expect("an address"))
         .collect()
 }
 
-/// `cpumodel` holds words of the 68020 and later in functions with code before and after them.
-/// Read as a 68000, each of them is one trap of kind `illegal` at its operation word, and the
-/// rest of the function runs; read as the family, they are the instructions they are.
+/// The addresses of the `fd_trap(.., "illegal")` calls of `c`, in order.
+fn illegal_traps(c: &str) -> Vec<u64> {
+    traps_of_kind(c, "illegal")
+}
+
+/// `cpumodel` holds words of the 68020 and later in functions with code before and after them, a
+/// line A word, line F words and branches to odd addresses. Read as a 68000, each word it lacks is
+/// one trap of kind `illegal` at its operation word (`line_f` for a line F word, `line_a` for line A, and
+/// `address` for a branch to an odd address), and the rest of the function runs; read as the family,
+/// they are the instructions they are.
 #[test]
 fn a_68000_traps_on_the_words_it_lacks_and_runs_the_rest() {
     let session = open_for("cpumodel", CpuModel::M68000);
     let c = session.recompile().expect("recompile").c;
     let at = |name: &str| symbol(&session, name);
     // `unpk` in `mid`, `bfextu` in `head`, `cas` of `entry`, and one for each of the eight paths of
-    // `many`: extb, mul.l, div.l, bkpt, tst.w a0, cmpi to the program counter, link.l, an FPU word.
+    // `many`: extb, mul.l, div.l, bkpt, tst.w a0, cmpi to the program counter, link.l (illegal
+    // instructions), and an FPU word (line F).
     let expected = [at("_mid") + 8, at("_head") + 10, at("_entry")];
     let found = illegal_traps(&c);
     for want in &expected {
         assert_eq!(found.iter().filter(|&&va| va == *want).count(), 1, "{want:#x} in {found:x?}");
     }
-    // Eight traps in `many`, one for each path, each at the first word of its path.
+    // Seven illegal instructions in `many`, one for each path but the last, each at the first word
+    // of its path; the eighth path is the FPU word, a trap of kind `line_f` (the family decodes it).
     let many = at("_many");
     let in_many: Vec<u64> = found.iter().copied().filter(|&va| (many..many + 0x80).contains(&va)).collect();
-    assert_eq!(in_many.len(), 8, "{found:x?}");
-    assert_eq!(found.len(), 11, "one trap for each of the words: {found:x?}");
-    assert!(!c.contains("\"ud\"") && !c.contains("fd_unknown(s, 0x"), "no other kind of trap");
+    assert_eq!(in_many.len(), 7, "{found:x?}");
+    assert_eq!(found.len(), 10, "one trap for each of the words: {found:x?}");
+    let line_f = traps_of_kind(&c, "line_f");
+    let fnop = *line_f.iter().find(|&&va| (many..many + 0x80).contains(&va)).expect("the FPU word of many");
+    assert_eq!(
+        line_f,
+        [fnop, at("_linef") + 6, at("_lines") + 18, at("_firstf")],
+        "the FPU word, the word of `linef`, the path of `lines` and the first word of `firstf`"
+    );
+    assert!(!found.contains(&fnop) && fnop > *in_many.last().expect("traps in many"));
+    assert_eq!(
+        traps_of_kind(&c, "line_a"),
+        [at("_linea") + 6, at("_lines") + 14, at("_firsta")],
+        "the word of `linea`, the path of `lines` and the first word of `firsta`"
+    );
+    assert_eq!(
+        traps_of_kind(&c, "address"),
+        [at("_wide") + 4, at("_odd") + 6, at("_odd") + 14],
+        "the branches to odd addresses of `wide` and `odd`"
+    );
+    assert!(!c.contains("\"ud\"") && !c.contains("\"other\"") && !c.contains("fd_unknown(s, 0x"));
 
     let Some((status, text)) = run_status(
         &c,
@@ -809,6 +841,7 @@ fn a_68000_traps_on_the_words_it_lacks_and_runs_the_rest() {
         printf("many %d\n", (int)CALL({many:#x}, 77));
         printf("plain %d\n", (int)CALL({plain:#x}, 7));
         printf("wide %d\n", (int)CALL({wide:#x}, 5));
+        printf("odd %d\n", (int)CALL({odd:#x}, 1));
         CALL({mid:#x}, 5);
         printf("not reached\n");
         "#,
@@ -817,6 +850,7 @@ fn a_68000_traps_on_the_words_it_lacks_and_runs_the_rest() {
             many = at("_many"),
             plain = at("_plain"),
             wide = at("_wide"),
+            odd = at("_odd"),
         ),
     ) else {
         return;
@@ -824,10 +858,11 @@ fn a_68000_traps_on_the_words_it_lacks_and_runs_the_rest() {
     assert_eq!(status, 3, "{text}");
     assert_eq!(
         text,
-        format!("mid0 1\nhead 4\nmany 99\nplain 21\nwide 14\ntrap illegal at {:x}\n", at("_mid") + 8)
+        format!("mid0 1\nhead 4\nmany 99\nplain 21\nwide 14\nodd 2\ntrap illegal at {:x}\n", at("_mid") + 8)
     );
-    // The negative path of `head` and each path of `many` traps at its own word.
-    for (function, argument) in [("_head", -1i64), ("_entry", 0), ("_many", 1), ("_many", 4), ("_many", 8)] {
+    // The negative path of `head` and each path of `many` traps at its own word, the one of the FPU
+    // word with the kind `line_f`.
+    for (function, argument) in [("_head", -1i64), ("_entry", 0), ("_many", 1), ("_many", 4)] {
         let Some((status, text)) =
             run_status(&c, &format!("CALL({:#x}, {});", at(function), argument as i32))
         else {
@@ -842,15 +877,48 @@ fn a_68000_traps_on_the_words_it_lacks_and_runs_the_rest() {
         assert!(found.contains(&va), "{function}({argument}): {va:#x} is not among {found:x?}");
     }
 
+    // `many(8)` takes the path of the FPU word (line F), `linea` and `linef` reach their own words.
+    for (function, argument, kind, offset) in [
+        ("_many", 8, "line_f", None),
+        ("_linea", 0, "line_a", Some(6)),
+        ("_linef", 0, "line_f", Some(6)),
+        // `lines(0)` branches to a path that starts with a line A word, `lines(1)` to a line F one;
+        // a function that starts with one.
+        ("_lines", 0, "line_a", Some(14)),
+        ("_lines", 1, "line_f", Some(18)),
+        ("_firsta", 0, "line_a", Some(0)),
+        ("_firstf", 0, "line_f", Some(0)),
+        // `odd(0)` runs into `bra.s -1`; `odd(5)` takes the `beq` to an odd address.
+        ("_odd", 0, "address", Some(6)),
+        ("_odd", 5, "address", Some(14)),
+    ] {
+        let Some((status, text)) = run_status(&c, &format!("CALL({:#x}, {argument});", at(function))) else {
+            return;
+        };
+        assert_eq!(status, 3, "{function}({argument}): {text}");
+        let va: u64 = text
+            .trim()
+            .strip_prefix(&format!("trap {kind} at "))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .unwrap_or_else(|| panic!("{function}({argument}): {text}"));
+        match offset {
+            Some(offset) => assert_eq!(va, at(function) + offset, "{function}({argument})"),
+            None => assert_eq!(va, fnop, "{function}({argument})"),
+        }
+    }
+
     // `beq` with the displacement byte $FF is a branch by -1: taken it is an address error (a trap
-    // of kind `other`, at the branch), not taken the 68000 goes on at the next word, which is
+    // of kind `address`, at the branch), not taken the 68000 goes on at the next word, which is
     // `ori.b #8,d0` there, not the tail of a 32-bit branch.
     let Some((status, text)) = run_status(&c, &format!("CALL({:#x}, 0);", at("_wide"))) else { return };
-    assert_eq!((status, text.trim()), (3, format!("trap other at {:x}", at("_wide") + 4).as_str()));
+    assert_eq!((status, text.trim()), (3, format!("trap address at {:x}", at("_wide") + 4).as_str()));
 
-    // The family reads the same bytes as instructions: no trap of kind `illegal`, `unpk` lifted.
+    // The family reads the same bytes as instructions: no trap of the kinds of the model (`unpk`
+    // lifted), and its line A and line F words are not traps.
     let family = open_for("cpumodel", CpuModel::M68020Plus).recompile().expect("recompile").c;
-    assert!(illegal_traps(&family).is_empty() && !family.contains("\"illegal\""));
+    for kind in ["illegal", "line_a", "line_f", "address"] {
+        assert!(!family.contains(&format!("\"{kind}\"")), "{kind}");
+    }
     let Some((_, text)) = run_status(
         &family,
         &format!(

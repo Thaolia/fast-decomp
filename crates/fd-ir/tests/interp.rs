@@ -317,6 +317,10 @@ fn every_terminator_and_trap() {
     let run =
         |body: &str, initial: &[(RegId, u64)]| run_with(&parsed(body, "reg"), &regs(initial), 1, 100).lines();
     assert_eq!(run("b0:\n  trap.ud ; @0x10\n", &[]), ["trap ud @0x10"]);
+    // The kinds the m68k's 68000 model takes: they parse, run and print under their names.
+    for kind in ["illegal", "line_a", "line_f", "address"] {
+        assert_eq!(run(&format!("b0:\n  trap.{kind} ; @0x10\n"), &[]), [format!("trap {kind} @0x10")]);
+    }
     assert_eq!(
         run("b0:\n  v0:64 = getreg r1\n  tailcall v0 direct=0x9000 [r2, sp]\n", &[(R1, 0x9000), (R2, 3)]),
         ["tailcall 0x9000 direct=0x9000 [r2=0x3, sp=0x0]"]

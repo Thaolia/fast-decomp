@@ -4,6 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::decode::lacks;
 use crate::insn::{Ea, Insn, Op, Operand, Size};
 
 /// Which CPU's instruction set the decoder accepts.
@@ -63,6 +64,37 @@ impl FromStr for Model {
             "68020" | "68020+" | "family" | "68030" | "68040" => Ok(Model::M68020Plus),
             _ => Err(UnknownModel(text.to_string())),
         }
+    }
+}
+
+/// The exception a CPU takes at an operation word it does not run, and so the kind of the trap the
+/// lifter puts there (`fd_ir::TrapKind`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Fault {
+    /// An instruction the CPU does not have (vector 4): kind `illegal`.
+    Illegal,
+    /// A line A word, `$Axxx` (vector 10): kind `line_a`.
+    LineA,
+    /// A line F word, `$Fxxx` (vector 11): kind `line_f`.
+    LineF,
+}
+
+/// What `model` does at the operation word at the start of `bytes` (address `pc`) when it does not
+/// run it as an instruction, decided from the first word alone as a 68000 does: every line A word
+/// is [`Fault::LineA`] and every line F word [`Fault::LineF`] (whatever follows it, and
+/// whether or not the family decodes it), and an instruction of the family the model lacks
+/// ([`lacks`]) is [`Fault::Illegal`]. `None` for every word the model runs, for a word invalid on
+/// every model that is neither line A nor line F (a reserved encoding: it has no exception here),
+/// and for every word of the default model, which keeps the union of the family (line A is
+/// invalid there, line F is decoded as the coprocessor and cache words it has).
+pub fn fault(model: Model, bytes: &[u8], pc: u32) -> Option<Fault> {
+    if model != Model::M68000 {
+        return None;
+    }
+    match bytes.first()? >> 4 {
+        0xa if bytes.len() >= 2 => Some(Fault::LineA),
+        0xf if bytes.len() >= 2 => Some(Fault::LineF),
+        _ => lacks(model, bytes, pc).then_some(Fault::Illegal),
     }
 }
 
