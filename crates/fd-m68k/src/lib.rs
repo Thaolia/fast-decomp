@@ -7,6 +7,7 @@ mod abi;
 mod decode;
 mod fields;
 mod fmt;
+mod fpu;
 mod idiom;
 mod insn;
 mod lift;

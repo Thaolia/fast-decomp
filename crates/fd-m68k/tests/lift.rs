@@ -101,7 +101,7 @@ fn run_with(
     }
     let mut interp = Interp::new();
     let mut trace = Trace::new();
-    interp.run(&func, &state, &mut memory, &mut HashOracle::new(1), 100, &mut trace);
+    interp.run(&func, &state, &mut memory, &mut HashOracle::new(1), 1000, &mut trace);
     let end_kind = *trace.end().expect("the run ended");
     let mut out = RegState::zeroed(&ISA);
     for (i, value) in interp.regs().iter().enumerate() {
@@ -867,4 +867,429 @@ fn what_stays_unknown() {
         let (_, scratch) = lift_one(bytes);
         assert_eq!(scratch.unlifted(), [(name, 1)], "{name}");
     }
+}
+
+// ---- the 68881/68882: values worked out by hand from the MC68881/MC68882 User's Manual ----
+
+const ZERO_FP: u16 = 0;
+const FPSR_N: u64 = 0x0800_0000;
+const FPSR_Z: u64 = 0x0400_0000;
+const FPSR_I: u64 = 0x0200_0000;
+const FPSR_NAN: u64 = 0x0100_0000;
+
+/// `fmove.l #5,fp0` is exact; the condition codes come from the result (they are replaced, not
+/// ORed), the exception byte is cleared, the accrued byte stays, FPIAR is the address of the
+/// instruction.
+#[test]
+fn fmove_of_a_long_into_a_register() {
+    let (out, _, _) = run_with(
+        &[0xf2, 0x3c, 0x40, 0x00, 0x00, 0x00, 0x00, 0x05],
+        |state| {
+            state.set_u64(FPSR, FPSR_N | FPSR_Z | 0x0400 | 0x10);
+            state.set(FP0, extended(0x1234, 0xdead_beef_0000_0001));
+        },
+        &[],
+    );
+    // 5 = 1.01b * 2^2
+    assert_eq!(out.get(FP0), extended(0x4001, 0xa000_0000_0000_0000));
+    assert_eq!(reg(&out, FPSR), 0x10, "no condition code for a positive number, EXC cleared, AEXC kept");
+    assert_eq!(reg(&out, FPIAR), 0x10000);
+    // The same under single precision rounding of a 25-bit integer: $1000001 needs 25 bits.
+    let (out, _, _) =
+        run_with(&[0xf2, 0x3c, 0x40, 0x00, 0x01, 0x00, 0x00, 0x01], |state| state.set_u64(FPCR, 0x40), &[]);
+    // round to nearest even: 2^24 + 1 is a tie between 2^24 and 2^24 + 2: even is 2^24.
+    assert_eq!(out.get(FP0), extended(0x3fff + 24, 0x8000_0000_0000_0000));
+    assert_eq!(reg(&out, FPSR), 0x0200 | 0x08, "INEX2, accrued INEX");
+}
+
+/// `fadd.x fp1,fp0` is exact in the mode FPCR holds: 1 + 2^-64 does not fit 64 bits.
+#[test]
+fn fadd_rounds_by_the_mode_of_fpcr() {
+    let one = extended(0x3fff, 0x8000_0000_0000_0000);
+    let tiny = extended(0x3fff - 64, 0x8000_0000_0000_0000);
+    for (fpcr, expect) in [
+        (0x00u64, extended(0x3fff, 0x8000_0000_0000_0000)),
+        (0x10, extended(0x3fff, 0x8000_0000_0000_0000)),
+        (0x20, extended(0x3fff, 0x8000_0000_0000_0000)),
+        (0x30, extended(0x3fff, 0x8000_0000_0000_0001)),
+    ] {
+        let (out, _, _) = run_with(
+            &[0xf2, 0x00, 0x04, 0x22],
+            |state| {
+                state.set_u64(FPCR, fpcr);
+                state.set(FP0, one);
+                state.set(FP1, tiny);
+            },
+            &[],
+        );
+        assert_eq!(out.get(FP0), expect, "fpcr {fpcr:#x}");
+        assert_eq!(reg(&out, FPSR), 0x0200 | 0x08, "INEX2 and the accrued INEX, fpcr {fpcr:#x}");
+    }
+}
+
+/// `fdiv fp1,fp0` of 1 by 0: a signed infinity, DZ, and the infinity condition code.
+#[test]
+fn fdiv_by_zero() {
+    let (out, _, _) = run_with(
+        &[0xf2, 0x00, 0x04, 0x20],
+        |state| {
+            state.set(FP0, extended(0x3fff, 0x8000_0000_0000_0000));
+            state.set(FP1, extended(ZERO_FP | 0x8000, 0));
+        },
+        &[],
+    );
+    assert_eq!(out.get(FP0), extended(0xffff, 0), "1 / -0 is -infinity");
+    assert_eq!(reg(&out, FPSR), FPSR_N | FPSR_I | 0x0400 | 0x10, "N and I, DZ, accrued DZ");
+}
+
+/// An exception enabled in FPCR stops the instruction before the destination is written (OPERR here,
+/// as SNAN and DZ) and FPSR holds it; disabled, the result is the default NaN.
+#[test]
+fn an_enabled_operand_error_traps_before_the_register_is_written() {
+    let minus_one = extended(0xbfff, 0x8000_0000_0000_0000);
+    let two = extended(0x4000, 0x8000_0000_0000_0000);
+    let (out, _, end) = run_with(
+        &[0xf2, 0x00, 0x04, 0x04],
+        |state| {
+            state.set_u64(FPCR, 0x2000);
+            state.set(FP0, two);
+            state.set(FP1, minus_one);
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::Other));
+    assert_eq!(out.get(FP0), two);
+    assert_eq!(reg(&out, FPSR), FPSR_NAN | 0x2000 | 0x80, "NaN, OPERR, accrued IOP");
+    let (out, _, end) = run_with(
+        &[0xf2, 0x00, 0x04, 0x04],
+        |state| {
+            state.set(FP0, two);
+            state.set(FP1, minus_one);
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode), "no trap: the run goes on to the illegal");
+    assert_eq!(out.get(FP0), extended(0x7fff, u64::MAX));
+    assert_eq!(reg(&out, FPSR), FPSR_NAN | 0x2000 | 0x80);
+    // An enabled inexact exception is taken after the register is written.
+    let (out, _, end) = run_with(
+        &[0xf2, 0x00, 0x04, 0x22],
+        |state| {
+            state.set_u64(FPCR, 0x0200);
+            state.set(FP0, extended(0x3fff, 0x8000_0000_0000_0000));
+            state.set(FP1, extended(0x3fff - 64, 0x8000_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::Other));
+    assert_eq!(out.get(FP0), extended(0x3fff, 0x8000_0000_0000_0000));
+}
+
+/// `fmove.b fp0,d1`: 300 does not fit a byte: the largest byte, OPERR, the other bits of d1 and
+/// the condition codes untouched.
+#[test]
+fn fmove_out_to_an_integer_that_is_too_small() {
+    let (out, _, _) = run_with(
+        &[0xf2, 0x01, 0x78, 0x00],
+        |state| {
+            state.set_u64(D1, 0x1122_3344);
+            state.set_u64(FPSR, FPSR_N);
+            state.set(FP0, extended(0x4007, 0x9600_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(reg(&out, D1), 0x1122_337f);
+    assert_eq!(reg(&out, FPSR), FPSR_N | 0x2000 | 0x80);
+    // fmove.w of -2.5 rounds to nearest even: -2, inexact.
+    let (out, _, _) = run_with(
+        &[0xf2, 0x01, 0x70, 0x00],
+        |state| {
+            state.set_u64(D1, 0x1122_3344);
+            state.set(FP0, extended(0xc000, 0xa000_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(reg(&out, D1), 0x1122_fffe);
+    assert_eq!(reg(&out, FPSR), 0x0200 | 0x08);
+}
+
+/// `fmove.s fp0,(a0)` of 1.5: $3fc00000; the exception byte is replaced, the accrued byte and the
+/// condition codes stay.
+#[test]
+fn fmove_out_single_to_memory() {
+    let (out, mut memory, _) = run_with(
+        &[0xf2, 0x10, 0x64, 0x00],
+        |state| {
+            state.set_u64(A0, 0x1000);
+            state.set_u64(FPSR, FPSR_N | 0x0400 | 0x10);
+            state.set(FP0, extended(0x3fff, 0xc000_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(long_at(&mut memory, 0x1000), 0x3fc0_0000);
+    assert_eq!(reg(&out, FPSR), FPSR_N | 0x10);
+    assert_eq!(reg(&out, FPIAR), 0x10000);
+}
+
+/// `fmove.x fp0,(a0)` stores a signalling NaN quiet with SNAN; `fmove.d` of a double that is out
+/// of range overflows.
+#[test]
+fn fmove_out_extended_and_double() {
+    let (out, mut memory, _) = run_with(
+        &[0xf2, 0x10, 0x68, 0x00],
+        |state| {
+            state.set_u64(A0, 0x1000);
+            state.set(FP0, extended(0x7fff, 0x9000_0000_0000_0001));
+        },
+        &[],
+    );
+    assert_eq!(bytes_at(&mut memory, 0x1000, 12), in_memory(0x7fff, 0, 0xd000_0000_0000_0001));
+    assert_eq!(reg(&out, FPSR), 0x4000 | 0x80, "SNAN, accrued IOP");
+    // 2^1024 as a double: overflows to infinity (round to nearest), OVFL and INEX2 is not set.
+    let (out, mut memory, _) = run_with(
+        &[0xf2, 0x10, 0x74, 0x00],
+        |state| {
+            state.set_u64(A0, 0x1000);
+            state.set(FP0, extended(0x3fff + 1024, 0x8000_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(bytes_at(&mut memory, 0x1000, 8), 0x7ff0_0000_0000_0000u64.to_be_bytes());
+    assert_eq!(reg(&out, FPSR), 0x1000 | 0x40 | 0x08, "OVFL, accrued OVFL and INEX");
+}
+
+/// `ftst fp0` and `fcmp fp1,fp0`: condition codes only, nothing written but FPSR and FPIAR.
+#[test]
+fn ftst_and_fcmp() {
+    let (out, _, _) = run_with(&[0xf2, 0x00, 0x00, 0x3a], |state| state.set(FP0, extended(0x8000, 0)), &[]);
+    assert_eq!(reg(&out, FPSR), FPSR_N | FPSR_Z, "-0");
+    assert_eq!(out.get(FP0), extended(0x8000, 0));
+    let (out, _, _) = run_with(&[0xf2, 0x00, 0x00, 0x3a], |state| state.set(FP0, extended(0xffff, 0)), &[]);
+    assert_eq!(reg(&out, FPSR), FPSR_N | FPSR_I, "-infinity: ftst sets I");
+    // a signalling NaN: SNAN, the NaN condition code, nothing written.
+    let (out, _, _) = run_with(
+        &[0xf2, 0x00, 0x00, 0x3a],
+        |state| state.set(FP0, extended(0x7fff, 0x8000_0000_0000_0001)),
+        &[],
+    );
+    assert_eq!(reg(&out, FPSR), FPSR_NAN | 0x4000 | 0x80);
+    // fcmp: the codes of fp0 - fp1.
+    for (dst, src, codes) in [
+        (extended(0x3fff, 0x8000_0000_0000_0000), extended(0x4000, 0x8000_0000_0000_0000), FPSR_N),
+        (extended(0x4000, 0x8000_0000_0000_0000), extended(0x3fff, 0x8000_0000_0000_0000), 0),
+        (extended(0x4000, 0x8000_0000_0000_0000), extended(0x4000, 0x8000_0000_0000_0000), FPSR_Z),
+        (extended(0xc000, 0x8000_0000_0000_0000), extended(0xc000, 0x8000_0000_0000_0000), FPSR_Z),
+        (extended(0xffff, 0), extended(0xffff, 0), FPSR_N | FPSR_Z),
+        (extended(0x3fff, 0x8000_0000_0000_0000), extended(0x7fff, 0xc000_0000_0000_0000), FPSR_NAN),
+    ] {
+        let (out, _, _) = run_with(
+            &[0xf2, 0x00, 0x04, 0x38],
+            |state| {
+                state.set(FP0, dst);
+                state.set(FP1, src);
+            },
+            &[],
+        );
+        assert_eq!(reg(&out, FPSR), codes);
+        assert_eq!(out.get(FP0), dst);
+    }
+}
+
+/// `fscc d0` on every one of the 32 predicates and the 16 combinations of N, Z, I and NaN: the
+/// predicate's meaning from the manual (table 3-? of the predicates), and BSUN with the accrued IOP
+/// for the 16 that are not IEEE-aware when NaN is set.
+#[test]
+fn fscc_on_every_predicate_and_condition_code() {
+    for pred in 0u16..32 {
+        for codes in 0u64..16 {
+            let (n, z, nan) = (codes & 8 != 0, codes & 4 != 0, codes & 1 != 0);
+            let gt = !nan && !z && !n;
+            let lt = n && !nan && !z;
+            let expected = match pred & 15 {
+                0x0 => false,
+                0x1 => z,
+                0x2 => gt,
+                0x3 => gt || z,
+                0x4 => lt,
+                0x5 => lt || z,
+                0x6 => !nan && !z,
+                0x7 => !nan,
+                0x8 => nan,
+                0x9 => nan || z,
+                0xa => nan || gt,
+                0xb => nan || gt || z,
+                0xc => nan || lt,
+                0xd => nan || lt || z,
+                0xe => !z,
+                _ => true,
+            };
+            let (out, _, end) = run_with(
+                &[0xf2, 0x40, 0x00, pred as u8],
+                |state| {
+                    state.set_u64(D0, 0x1234_5600);
+                    state.set_u64(FPSR, codes << 24);
+                },
+                &[],
+            );
+            assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+            assert_eq!(
+                reg(&out, D0),
+                if expected { 0x1234_56ff } else { 0x1234_5600 },
+                "pred {pred:#x} codes {codes:#x}"
+            );
+            let bsun = pred >= 16 && nan;
+            assert_eq!(
+                reg(&out, FPSR),
+                (codes << 24) | if bsun { 0x8080 } else { 0 },
+                "pred {pred:#x} codes {codes:#x}"
+            );
+        }
+    }
+}
+
+/// A non-IEEE-aware predicate with NaN set and BSUN enabled traps before anything happens; the
+/// IEEE-aware twin does not.
+#[test]
+fn bsun_traps_when_enabled() {
+    // fsgt d0: predicate $12.
+    let (out, _, end) = run_with(
+        &[0xf2, 0x40, 0x00, 0x12],
+        |state| {
+            state.set_u64(D0, 0);
+            state.set_u64(FPCR, 0x8000);
+            state.set_u64(FPSR, FPSR_NAN);
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::Other));
+    assert_eq!(reg(&out, D0), 0, "the byte was not written");
+    assert_eq!(reg(&out, FPSR), FPSR_NAN | 0x8080);
+    // fogt d0 (predicate 2) with the same state: no trap.
+    let (_, _, end) = run_with(
+        &[0xf2, 0x40, 0x00, 0x02],
+        |state| {
+            state.set_u64(FPCR, 0x8000);
+            state.set_u64(FPSR, FPSR_NAN);
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+}
+
+/// `ftrapeq` takes the trap-on-overflow exception when Z is set, and `fnop` does nothing.
+#[test]
+fn ftrapcc_and_fnop() {
+    let (_, _, end) = run_one(&[0xf2, 0x7c, 0x00, 0x01], &[(FPSR, FPSR_Z as u32)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::Overflow));
+    let (_, _, end) = run_one(&[0xf2, 0x7c, 0x00, 0x01], &[], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    let (out, _, end) = run_one(&[0xf2, 0x80, 0x00, 0x00], &[(FPSR, 0x1234_5678 & 0x0fff_fff8)], &[]);
+    assert_eq!(end, EventKind::Trap(TrapKind::InvalidOpcode));
+    assert_eq!(reg(&out, FPSR), 0x1234_5678 & 0x0fff_fff8);
+}
+
+/// What stays `Unknown` of the FPU: the constants ROM, the transcendental functions, the packed
+/// decimal format and the remainder and scale functions, `fsave` and `frestore`.
+#[test]
+fn what_stays_unknown_of_the_fpu() {
+    // fmovecr #0,fp0; fsin fp1,fp0; fmove.p fp0,(a0){#3}; frem fp1,fp0; fscale fp1,fp0; fgetexp fp1,fp0;
+    // fsave (a0); frestore (a0)
+    for (bytes, name) in [
+        (&[0xf2, 0x00, 0x5c, 0x00][..], "fmovecr"),
+        (&[0xf2, 0x00, 0x04, 0x0e][..], "fsin"),
+        (&[0xf2, 0x10, 0x6c, 0x03][..], "fmove"),
+        (&[0xf2, 0x00, 0x04, 0x25][..], "frem"),
+        (&[0xf2, 0x00, 0x04, 0x26][..], "fscale"),
+        (&[0xf2, 0x00, 0x04, 0x1e][..], "fgetexp"),
+        (&[0xf3, 0x10][..], "fsave"),
+        (&[0xf3, 0x50][..], "frestore"),
+    ] {
+        let (_, scratch) = lift_one(bytes);
+        assert_eq!(scratch.unlifted(), [(name, 1)], "{name}");
+    }
+}
+
+/// An integer source is sign-extended: `fmove.b #-1,fp0` is -1.0; the operand order of `fsub` is
+/// destination minus source.
+#[test]
+fn integer_sources_are_signed_and_fsub_is_destination_minus_source() {
+    // fmove.b #$ff,fp0: command $5800 (byte), the immediate byte is the low byte of a word.
+    let (out, _, _) = run_with(&[0xf2, 0x3c, 0x58, 0x00, 0x00, 0xff], |_| {}, &[]);
+    assert_eq!(out.get(FP0), extended(0xbfff, 0x8000_0000_0000_0000));
+    // fmove.w #$8000,fp0: -32768 = -2^15.
+    let (out, _, _) = run_with(&[0xf2, 0x3c, 0x50, 0x00, 0x80, 0x00], |_| {}, &[]);
+    assert_eq!(out.get(FP0), extended(0xc00e, 0x8000_0000_0000_0000));
+    // fsub fp1,fp0 with fp0 = 3, fp1 = 1: 2.
+    let (out, _, _) = run_with(
+        &[0xf2, 0x00, 0x04, 0x28],
+        |state| {
+            state.set(FP0, extended(0x4000, 0xc000_0000_0000_0000));
+            state.set(FP1, extended(0x3fff, 0x8000_0000_0000_0000));
+        },
+        &[],
+    );
+    assert_eq!(out.get(FP0), extended(0x4000, 0x8000_0000_0000_0000));
+}
+
+/// UNFL accrues only with INEX2: 2^-16383 times a half is exact, tiny and so UNFL alone (EXC only);
+/// the same with one more mantissa bit loses it in the denormalization: UNFL and INEX2, accrued
+/// UNFL and INEX. An enabled DZ stops `fdiv` before it writes the register.
+#[test]
+fn underflow_accrues_with_inexact_and_a_division_by_zero_can_stop_the_instruction() {
+    let half = extended(0x3ffe, 0x8000_0000_0000_0000);
+    let (out, _, _) = run_with(
+        &[0xf2, 0x00, 0x04, 0x23],
+        |state| {
+            state.set(FP0, extended(0, 0x8000_0000_0000_0000));
+            state.set(FP1, half);
+        },
+        &[],
+    );
+    assert_eq!(out.get(FP0), extended(0, 0x4000_0000_0000_0000));
+    assert_eq!(reg(&out, FPSR), 0x0800, "UNFL, nothing accrued");
+    let (out, _, _) = run_with(
+        &[0xf2, 0x00, 0x04, 0x23],
+        |state| {
+            state.set(FP0, extended(0, 0x8000_0000_0000_0001));
+            state.set(FP1, half);
+        },
+        &[],
+    );
+    assert_eq!(out.get(FP0), extended(0, 0x4000_0000_0000_0000));
+    assert_eq!(reg(&out, FPSR), 0x0a00 | 0x20 | 0x08);
+    // fdiv by zero with DZ enabled.
+    let one = extended(0x3fff, 0x8000_0000_0000_0000);
+    let (out, _, end) = run_with(
+        &[0xf2, 0x00, 0x04, 0x20],
+        |state| {
+            state.set_u64(FPCR, 0x0400);
+            state.set(FP0, one);
+            state.set(FP1, extended(0, 0));
+        },
+        &[],
+    );
+    assert_eq!(end, EventKind::Trap(TrapKind::Other));
+    assert_eq!(out.get(FP0), one);
+    assert_eq!(reg(&out, FPSR), FPSR_I | 0x0400 | 0x10);
+}
+
+/// The 68040's `fsmove` rounds to single whatever FPCR says and `fsabs` rounds its result.
+#[test]
+fn the_68040_forms_force_the_precision() {
+    let tie_up = extended(0x3fff, 0x8000_0000_0000_0000 | 1 << 40 | 1 << 39 | 1);
+    // fsmove.x fp1,fp0 (opmode $40), FPCR extended and nearest: 1 + 2^-23 + 2^-24 + tiny rounds up.
+    let (out, _, _) = run_with(&[0xf2, 0x00, 0x04, 0x40], |state| state.set(FP1, tie_up), &[]);
+    assert_eq!(out.get(FP0), extended(0x3fff, 0x8000_0000_0000_0000 | 2 << 40));
+    assert_eq!(reg(&out, FPSR), 0x0200 | 0x08);
+    // fdmove (opmode $44) keeps bits 40 and 39: only the lowest bit is below the 53rd.
+    let (out, _, _) = run_with(&[0xf2, 0x00, 0x04, 0x44], |state| state.set(FP1, tie_up), &[]);
+    assert_eq!(out.get(FP0), extended(0x3fff, 0x8000_0000_0000_0000 | 1 << 40 | 1 << 39 | 0));
+    assert_eq!(reg(&out, FPSR), 0x0200 | 0x08, "the lowest bit is dropped, inexact");
+    // fsabs fp1,fp0 (opmode $58) of -tie_up rounds as fsmove does; fabs does not round.
+    let negative = extended(0xbfff, 0x8000_0000_0000_0000 | 1 << 40 | 1 << 39 | 1);
+    let (out, _, _) = run_with(&[0xf2, 0x00, 0x04, 0x58], |state| state.set(FP1, negative), &[]);
+    assert_eq!(out.get(FP0), extended(0x3fff, 0x8000_0000_0000_0000 | 2 << 40));
+    let (out, _, _) = run_with(&[0xf2, 0x00, 0x04, 0x18], |state| state.set(FP1, negative), &[]);
+    assert_eq!(out.get(FP0), tie_up);
+    assert_eq!(reg(&out, FPSR), 0);
 }

@@ -47,16 +47,16 @@ impl Lifter<'_, '_, '_> {
         self.b.set_reg(reg, value);
     }
 
-    fn c(&mut self, ty: Ty, value: u64) -> Inst {
+    pub(crate) fn c(&mut self, ty: Ty, value: u64) -> Inst {
         self.b.iconst(ty, value)
     }
 
-    fn bool_const(&mut self, value: bool) -> Inst {
+    pub(crate) fn bool_const(&mut self, value: bool) -> Inst {
         self.b.iconst(Ty::I1, u64::from(value))
     }
 
     /// Register `reg` (`0..16`) read at `size`: the low byte, word or the whole register.
-    fn reg_read(&mut self, reg: u8, size: Size) -> Inst {
+    pub(crate) fn reg_read(&mut self, reg: u8, size: Size) -> Inst {
         let whole = self.get(gpr(reg));
         match size {
             Size::Byte | Size::Word => self.b.trunc(ty_of(size), whole),
@@ -65,7 +65,7 @@ impl Lifter<'_, '_, '_> {
     }
 
     /// Writes `value` (of `size`) to data register `reg`: a byte or word write keeps the rest.
-    fn d_write(&mut self, reg: u8, size: Size, value: Inst) {
+    pub(crate) fn d_write(&mut self, reg: u8, size: Size, value: Inst) {
         let value = match size {
             Size::Byte | Size::Word => {
                 let old = self.get(gpr(reg));
@@ -387,30 +387,34 @@ impl Lifter<'_, '_, '_> {
         match insn.op {
             Op::Bcc => self.cond(insn.cond),
             Op::Dbcc => {
-                // Not taken when the condition holds; otherwise the low word of Dn counts down
-                // and the jump is taken unless it reached -1.
-                let Operand::Ea(Ea::D(r)) = insn.ops[0] else { return self.bool_const(false) };
                 let holds = self.cond(insn.cond);
-                let old = self.get(gpr(r));
-                let count = self.b.trunc(Ty::I16, old);
-                let one = self.c(Ty::I16, 1);
-                let next = self.b.sub(count, one);
-                let updated = self.b.insert(old, next, 0);
-                let value = self.b.select(holds, old, updated);
-                self.set(gpr(r), value);
-                let minus_one = self.c(Ty::I16, 0xffff);
-                let more = self.b.icmp(IntCC::Ne, next, minus_one);
-                let fails = self.b.not(holds);
-                self.b.and(fails, more)
+                self.counted_branch(insn, holds)
             }
-            // FPU conditions depend on FPSR, which nothing lifted computes: the instruction is
-            // an unknown effect (counted as unlifted; it writes the counter of `fdbcc`), its
-            // direction undefined.
+            Op::Fbcc => self.fpu_condition(insn.fcond),
+            Op::Fdbcc => self.fdbcc_condition(insn),
             _ => {
                 self.unknown(insn);
                 self.b.undef(Ty::I1, UndefReason::Other)
             }
         }
+    }
+
+    /// The jump condition of `dbcc` and `fdbcc` given whether their predicate `holds`: not taken
+    /// when it does; otherwise the low word of Dn counts down and the jump is taken unless it
+    /// reached -1.
+    pub(crate) fn counted_branch(&mut self, insn: Insn, holds: Inst) -> Inst {
+        let Operand::Ea(Ea::D(r)) = insn.ops[0] else { return self.bool_const(false) };
+        let old = self.get(gpr(r));
+        let count = self.b.trunc(Ty::I16, old);
+        let one = self.c(Ty::I16, 1);
+        let next = self.b.sub(count, one);
+        let updated = self.b.insert(old, next, 0);
+        let value = self.b.select(holds, old, updated);
+        self.set(gpr(r), value);
+        let minus_one = self.c(Ty::I16, 0xffff);
+        let more = self.b.icmp(IntCC::Ne, next, minus_one);
+        let fails = self.b.not(holds);
+        self.b.and(fails, more)
     }
 
     // ---- the lifted operations ----
@@ -787,6 +791,7 @@ impl Lifter<'_, '_, '_> {
             }
             Op::Movem => return self.movem(i),
             Op::Fmovem => return self.fmovem(i),
+            Op::Fop(_) | Op::Fnop | Op::Fbcc | Op::Fscc | Op::Ftrapcc => return self.fpu_exact(i),
             Op::Movep => return self.movep(i),
             Op::Chk => {
                 let (Some(src), Operand::Ea(Ea::D(r))) = (Self::ea_of(a), b) else { return false };

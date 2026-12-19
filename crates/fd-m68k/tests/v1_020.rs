@@ -9,6 +9,7 @@
 //! FD_V1020_FILTER=bfins FD_V1020_SHOW=2 cargo test -p fd-m68k --test v1_020 -- --nocapture
 //! FD_V1020_ALL=1 cargo test --release -p fd-m68k --test v1_020            # every opword, not only the 68020 forms
 //! FD_V1020_CPU=68030 cargo test --release -p fd-m68k --test v1_020        # 68030 or 68040 instead
+//! FD_V1020_FPU_SHOW=3 cargo test --release -p fd-m68k --test v1_020 -- --nocapture  # a line per kind of FPU mismatch
 //! ```
 //!
 //! What is compared: the 16 integer registers, the user stack pointer, the vector base register, the
@@ -16,8 +17,11 @@
 //! as all zeros then all ones), every byte either side wrote, the next PC, and which exception was
 //! raised (the vector number of the emulator's exception, whose frame is then taken apart: the
 //! stacked PC must be the next instruction, the stacked condition codes are compared, and the bytes
-//! of the frame are not counted as written). Cases the emulator ends with an address error (a jump
-//! to an odd address) are skipped, as are the unknown effects of the lifter.
+//! of the frame are not counted as written; an FPU exception the emulator defers to the next FPU
+//! instruction is found by an `fnop` run after the case). Cases the emulator ends with an address error
+//! (a jump to an odd address) are skipped, as are the unknown effects of the lifter. The FPU families
+//! (`fpu_arithmetic`, `fpu_move_out`, `fpu_conditionals`) are directed generators; what the emulator does
+//! differently from the manual is counted as a known difference (`fpu_known_difference`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -392,7 +396,7 @@ impl Case {
     fn random(rng: &mut Rng, insn: Insn, bytes: Vec<u8>, regs: [u32; 16], vbr: u32) -> Case {
         let ccr = rng.u32() as u8 & 0x1f;
         let fp = std::array::from_fn(|_| (rng.u32() as u16, rng.next()));
-        let fpctl = std::array::from_fn(|_| rng.u32());
+        let fpctl = fpu_control(rng);
         Case { insn, bytes, regs, ccr, vbr, fp, fpctl, seed: rng.next(), poke: Vec::new() }
     }
 }
@@ -719,11 +723,18 @@ impl V1 {
         };
         let end = case.insn.pc + u32::from(case.insn.len);
         let mut frame = None;
+        let mut fp_frame = None;
         match (result, vector) {
             (StepResult::Ok { .. }, None) => {
                 if core.get_sr() >> 8 != SR_HIGH {
                     return CpuEnd::Other(format!("SR changed to {:04x}", core.get_sr()));
                 }
+            }
+            // A floating-point exception (BSUN, SNAN, OPERR, OVFL, UNFL, DZ, INEX) the instruction
+            // took itself: a conditional instruction before it ran, `fmove` out after its store.
+            (StepResult::Ok { .. }, Some(vector @ 48..=54)) => {
+                state.trap = Some(TrapKind::Other);
+                fp_frame = Some(vector);
             }
             (StepResult::Ok { .. }, Some(vector)) => {
                 state.trap = Some(match vector {
@@ -758,10 +769,48 @@ impl V1 {
             state.pc = 0;
             bus.written.retain(|&at| at.wrapping_sub(sp) >= 12);
         }
+        if let Some(vector) = fp_frame {
+            // The frame size depends on the processor and on when the exception came: only its
+            // first word (SR) and its place on the stack are used. It is not a write of the
+            // instruction.
+            let sp = state.regs[15];
+            let mut head = [0u8; 8];
+            bus.mem.read(u64::from(sp), &mut head);
+            // Format 0 (8 bytes) before the instruction, 9 (20 bytes) in the middle of it on a
+            // 68020, $A and $B (32 and 92 bytes) on a 68030.
+            let len = match head[6] >> 4 {
+                0 => 8,
+                9 => 20,
+                0xa => 32,
+                0xb => 92,
+                other => {
+                    return CpuEnd::Other(format!("an unexpected frame format {other} for vector {vector}"));
+                }
+            };
+            state.ccr = head[1] & 0x1f;
+            state.regs[15] = sp.wrapping_add(len);
+            state.pc = 0;
+            bus.written.retain(|&at| at.wrapping_sub(sp) >= len);
+        }
         for &at in &bus.written {
             let mut byte = [0u8];
             bus.mem.read(u64::from(at), &mut byte);
             state.mem.insert(at, byte[0]);
+        }
+        // An exception the 68881 raises while it computes is reported by the next FPU
+        // instruction, which here is an `fnop` put after the instruction; the FPU state is the
+        // one the instruction left, as the IR's trap leaves it (the probe also empties the
+        // emulator's pending exception for the next case).
+        if matches!(case.insn.op, Op::Fop(_)) && state.trap.is_none() {
+            bus.mem.write(u64::from(end), &[0xf2, 0x80, 0, 0]);
+            core.last_exception_vector = None;
+            core.invalidate_prefetch();
+            core.jump(end);
+            core.step(bus);
+            if matches!(core.last_exception_vector.take(), Some(48..=54)) {
+                state.trap = Some(TrapKind::Other);
+                state.pc = 0;
+            }
         }
         CpuEnd::Done(Box::new(state))
     }
@@ -783,14 +832,245 @@ fn print_ir(func: &Function) -> String {
     text
 }
 
+/// The name a case is counted under: the operation, with `fmove` told apart by direction.
+fn family(insn: &Insn) -> &'static str {
+    match (insn.op, insn.ops[0], insn.ops[1]) {
+        (Op::Fop(0), Operand::Fp(_), Operand::Ea(_)) => "fmove.out",
+        (Op::Fop(0), Operand::Ea(_), _) => "fmove.in",
+        (Op::Fop(0), Operand::Fp(_), _) => "fmove.reg",
+        (op, ..) => op_name(op),
+    }
+}
+
 fn text(insn: &Insn) -> String {
     let mut s = String::new();
     write_insn(&mut s, insn);
     s
 }
 
+/// The rounding precision an arithmetic opmode runs at (1 single, 2 double, 0 or 3 extended).
+fn precision_of(opmode: u8, fpcr: u32) -> u32 {
+    if opmode & 0x40 == 0 {
+        fpcr >> 6 & 3
+    } else if opmode & 4 == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn is_nan_x80(v: (u16, u64)) -> bool {
+    v.0 & 0x7fff == 0x7fff && v.1 << 1 != 0
+}
+
+/// `cpu` with the parts a known difference explains taken from `ir`: whether the two are then the
+/// same state, so that nothing but those parts differed.
+fn same_but(ir: &State, cpu: &State, take: impl FnOnce(&mut State, &State)) -> bool {
+    let mut masked = cpu.clone();
+    take(&mut masked, ir);
+    masked == *ir
+}
+
+/// The differences from the emulator that are the emulator's, each stated by the rule it breaks.
+/// A case is counted here only when everything but what the rule explains is equal.
+fn fpu_known_difference(case: &Case, ir: &State, cpu: &State) -> Option<&'static str> {
+    let Op::Fop(opmode) = case.insn.op else { return None };
+    let fpcr = case.fpctl[0];
+    let exception_state = |m: &mut State, i: &State| {
+        m.fpctl[1] = i.fpctl[1];
+        m.trap = i.trap;
+        m.pc = i.pc;
+    };
+    // The destination register of an arithmetic operation, and the value an `fmove` out wrote.
+    let dst = match case.insn.ops[1] {
+        Operand::Fp(n) => Some(usize::from(n)),
+        _ => None,
+    };
+    let rounds_to_precision = matches!(
+        opmode,
+        0x00 | 0x04
+            | 0x20
+            | 0x22
+            | 0x23
+            | 0x28
+            | 0x40
+            | 0x41
+            | 0x44
+            | 0x45
+            | 0x58
+            | 0x5a
+            | 0x5c
+            | 0x5e
+            | 0x60
+            | 0x62
+            | 0x63
+            | 0x64
+            | 0x66
+            | 0x67
+            | 0x68
+            | 0x6c
+    ) && dst.is_some();
+    // Single and double precision keep the exponent range of their format (UM 4.5.5.2, 6.1.4,
+    // 6.1.5 and the default overflow results of table 6-4: the largest finite number *of the
+    // precision*): a result beyond it overflows or underflows. The emulator rounds the mantissa
+    // and leaves the extended exponent range.
+    if rounds_to_precision
+        && matches!(precision_of(opmode, fpcr), 1 | 2)
+        && ir.fpctl[1] >> 8 & 0x18 != 0
+        && same_but(ir, cpu, |m, i| {
+            exception_state(m, i);
+            m.fp[dst.unwrap_or(0)] = i.fp[dst.unwrap_or(0)];
+        })
+    {
+        return Some(
+            "a result beyond the exponent range of single or double precision (emulator: extended range)",
+        );
+    }
+    // fsglmul and fsgldiv keep the extended exponent range; a result that underflows it is
+    // denormalized to the grid of extended numbers by the IR, to a 24-bit mantissa by the emulator.
+    if matches!(opmode, 0x24 | 0x27)
+        && ir.fpctl[1] >> 8 & 0x08 != 0
+        && same_but(ir, cpu, |m, i| {
+            exception_state(m, i);
+            m.fp[dst.unwrap_or(0)] = i.fp[dst.unwrap_or(0)];
+        })
+    {
+        return Some("an fsgl result below the extended range (emulator: denormalized to 24 bits)");
+    }
+    // fsglmul reduces each operand to 24 bits of mantissa: of its normalized form in the IR, of
+    // the mantissa as stored in the emulator, which leaves an unnormalized or denormalized operand
+    // with fewer significant bits.
+    if opmode == 0x27 {
+        let unnormalized = |v: (u16, u64)| v.0 & 0x7fff != 0x7fff && v.1 != 0 && v.1 >> 63 == 0;
+        let source = match (case.insn.ops[0], case.insn.ops[0]) {
+            (Operand::Fp(n), _) => Some(case.fp[usize::from(n)]),
+            (Operand::Ea(Ea::Imm(imm)), _) if case.insn.size == Size::Extended => {
+                Some(((imm.value >> 80) as u16, imm.value as u64))
+            }
+            _ if case.insn.size == Size::Extended => {
+                case.poke.iter().find(|(_, b)| b.len() == 12).map(|(_, b)| {
+                    (u16::from_be_bytes([b[0], b[1]]), u64::from_be_bytes(b[4..12].try_into().unwrap()))
+                })
+            }
+            _ => None,
+        };
+        if (unnormalized(case.fp[dst.unwrap_or(0)]) || source.is_some_and(unnormalized))
+            && same_but(ir, cpu, |m, i| {
+                exception_state(m, i);
+                m.fp[dst.unwrap_or(0)] = i.fp[dst.unwrap_or(0)];
+            })
+        {
+            return Some(
+                "fsglmul with an unnormalized or denormalized operand (emulator: cut before normalizing)",
+            );
+        }
+    }
+    // FCMP of two infinities of which one has its integer bit set: the emulator compares the
+    // mantissas, so they are not equal; the integer bit of an infinity means nothing (UM 3.2.1).
+    if opmode == 0x38 {
+        let inf_with_integer_bit = |v: (u16, u64)| v.0 & 0x7fff == 0x7fff && v.1 == INT_BIT;
+        let source = match case.insn.ops[0] {
+            Operand::Fp(n) => Some(case.fp[usize::from(n)]),
+            Operand::Ea(Ea::Imm(imm)) if case.insn.size == Size::Extended => {
+                Some(((imm.value >> 80) as u16, imm.value as u64))
+            }
+            _ if case.insn.size == Size::Extended => {
+                case.poke.iter().find(|(_, b)| b.len() == 12).map(|(_, b)| {
+                    (u16::from_be_bytes([b[0], b[1]]), u64::from_be_bytes(b[4..12].try_into().unwrap()))
+                })
+            }
+            _ => None,
+        };
+        if (inf_with_integer_bit(case.fp[dst.unwrap_or(0)]) || source.is_some_and(inf_with_integer_bit))
+            && same_but(ir, cpu, |m, i| m.fpctl[1] = i.fpctl[1])
+        {
+            return Some("fcmp of an infinity with its integer bit set (emulator: compares the mantissas)");
+        }
+    }
+    // FCMP of a negative zero with a zero: N and Z (the manual's table, as the IR has it); the
+    // emulator has Z alone for any two zeros.
+    if opmode == 0x38
+        && ir.fpctl[1] >> 24 & 15 == 0xc
+        && cpu.fpctl[1] >> 24 & 15 == 0x4
+        && same_but(ir, cpu, |m, i| m.fpctl[1] = i.fpctl[1])
+    {
+        return Some("fcmp of two zeros with a negative destination (emulator: Z alone)");
+    }
+    // FABS and FNEG change the sign of a NaN in the emulator, as of any operand; the IR keeps a
+    // NaN as it is (it is passed on, quieted). What differs is the sign of the result and the N
+    // condition code.
+    if matches!(opmode, 0x18 | 0x1a | 0x58 | 0x5a | 0x5c | 0x5e)
+        && ir.fpctl[1] >> 24 & 1 != 0
+        && same_but(ir, cpu, |m, i| {
+            let d = dst.unwrap_or(0);
+            m.fpctl[1] = m.fpctl[1] & !0x0800_0000 | i.fpctl[1] & 0x0800_0000;
+            m.fp[d].0 = m.fp[d].0 & 0x7fff | i.fp[d].0 & 0x8000;
+        })
+    {
+        return Some("the sign of a NaN under fabs and fneg (emulator: changed like any sign)");
+    }
+    // FABS and FNEG do not round (UM: OVFL and INEX2 are cleared by both); the emulator rounds to
+    // the precision.
+    if matches!(opmode, 0x18 | 0x1a)
+        && matches!(precision_of(opmode, fpcr), 1 | 2)
+        && same_but(ir, cpu, |m, i| {
+            exception_state(m, i);
+            m.fp[dst.unwrap_or(0)] = i.fp[dst.unwrap_or(0)];
+        })
+    {
+        return Some("fabs/fneg under single or double precision (emulator rounds the result)");
+    }
+    // The emulator's 68040 completes an `fmove` out whose conversion raised an enabled exception
+    // ("not modelled", its documentation says); the 68881 takes it, and so does the IR.
+    if opmode == 0
+        && matches!(case.insn.ops[1], Operand::Ea(_))
+        && matches!(cpu_model(), CpuType::M68040)
+        && ir.trap == Some(TrapKind::Other)
+        && cpu.trap.is_none()
+        && same_but(ir, cpu, |m, i| {
+            m.trap = i.trap;
+            m.pc = i.pc;
+        })
+    {
+        return Some("fmove out with an enabled exception on a 68040 (emulator: completes)");
+    }
+    if let (0, Operand::Fp(n), Operand::Ea(target)) = (opmode, case.insn.ops[0], case.insn.ops[1]) {
+        let value = case.fp[usize::from(n)];
+        // A NaN stored as an integer: the top bits of its mantissa (UM 6.1.2, table 6-2) with OPERR,
+        // or SNAN alone for a signalling one; the emulator stores the most negative integer with
+        // OPERR whatever the NaN.
+        if is_nan_x80(value)
+            && matches!(case.insn.size, Size::Byte | Size::Word | Size::Long)
+            && ir.mem.keys().eq(cpu.mem.keys())
+            && same_but(ir, cpu, |m, i| {
+                exception_state(m, i);
+                m.mem.clone_from(&i.mem);
+                if let Ea::D(r) = target {
+                    m.regs[usize::from(r)] = i.regs[usize::from(r)];
+                }
+            })
+        {
+            return Some("a NaN stored as an integer (emulator: the most negative integer)");
+        }
+        // An infinity whose integer bit is set, stored as extended: the emulator copies the
+        // mantissa, the IR writes the canonical infinity.
+        if value.0 & 0x7fff == 0x7fff
+            && value.1 == INT_BIT
+            && case.insn.size == Size::Extended
+            && ir.mem.keys().eq(cpu.mem.keys())
+            && same_but(ir, cpu, |m, i| m.mem.clone_from(&i.mem))
+        {
+            return Some("an infinity with its integer bit set stored as extended (emulator: kept)");
+        }
+    }
+    None
+}
+
 /// A difference that is not the lifter's, by the rule it breaks; `None` when it is.
 fn known_difference(case: &Case, ir: &State, cpu: &State, strict: bool) -> Option<&'static str> {
+    if let Some(known) = fpu_known_difference(case, ir, cpu) {
+        return Some(known);
+    }
     // LINK An,#d with An = A7: the PRM writes `SP-4 -> SP; An -> (SP)`, so the long pushed is the
     // decremented stack pointer (Musashi does that, V1 runs it on r68k); the emulator pushes the
     // initial value on every model but the 68040. Which of the two a 68020 does is not settled
@@ -837,6 +1117,52 @@ fn known_difference(case: &Case, ir: &State, cpu: &State, strict: bool) -> Optio
         }
     }
     None
+}
+
+/// An extended register as `sign+exponent:mantissa`.
+fn x(v: (u16, u64)) -> String {
+    format!("{:04x}:{:016x}", v.0, v.1)
+}
+
+/// One line on a mismatch of an FPU instruction: FPCR and FPSR before, the registers that differ
+/// with their value before, the IR's and the emulator's, FPSR after, and the memory that differs.
+fn fpu_diff(case: &Case, ir: &State, cpu: &State) -> String {
+    let mut s = format!("{} fpcr {:04x} fpsr {:08x}", text(&case.insn), case.fpctl[0], case.fpctl[1]);
+    for i in 0..8 {
+        if case.fp[i] != ir.fp[i] || ir.fp[i] != cpu.fp[i] {
+            s += &format!(" | fp{i} {} -> ir {} cpu {}", x(case.fp[i]), x(ir.fp[i]), x(cpu.fp[i]));
+        }
+    }
+    if ir.fpctl[1] != cpu.fpctl[1] {
+        s += &format!(" | fpsr ir {:08x} cpu {:08x}", ir.fpctl[1], cpu.fpctl[1]);
+    }
+    if ir.fpctl[2] != cpu.fpctl[2] {
+        s += &format!(" | fpiar ir {:08x} cpu {:08x}", ir.fpctl[2], cpu.fpctl[2]);
+    }
+    for i in 0..16 {
+        if ir.regs[i] != cpu.regs[i] {
+            s += &format!(
+                " | {} ir {:08x} cpu {:08x} (was {:08x})",
+                fd_m68k::reg_name(i as u8),
+                ir.regs[i],
+                cpu.regs[i],
+                case.regs[i]
+            );
+        }
+    }
+    if ir.mem != cpu.mem {
+        let keys: BTreeSet<u32> = ir.mem.keys().chain(cpu.mem.keys()).copied().collect();
+        let d: Vec<String> = keys
+            .into_iter()
+            .filter(|k| ir.mem.get(k) != cpu.mem.get(k))
+            .map(|k| format!("{k:x}:{:02x?}/{:02x?}", ir.mem.get(&k), cpu.mem.get(&k)))
+            .collect();
+        s += &format!(" | mem ir/cpu {}", d.join(" "));
+    }
+    if ir.trap != cpu.trap {
+        s += &format!(" | trap ir {:?} cpu {:?}", ir.trap, cpu.trap);
+    }
+    s
 }
 
 /// Which parts of the state differ, for grouping the disagreements.
@@ -949,6 +1275,9 @@ struct Report {
     show: usize,
     /// The open questions count as mismatches.
     strict: bool,
+    /// How many mismatches of each kind of an FPU instruction to print, in a line each.
+    fpu_show: u32,
+    fpu_lines: Vec<String>,
 }
 
 impl Report {
@@ -965,7 +1294,7 @@ impl Report {
 
     /// Runs `case` on the IR and on the emulator and files the outcome.
     fn check(&mut self, v1: &mut V1, case: &Case, base: u32) {
-        let name = op_name(case.insn.op);
+        let name = family(&case.insn);
         let describe = |why: &str| {
             format!(
                 "{} ({:02x?}) regs {:08x?} ccr {:05b} vbr {:08x}: {why}",
@@ -1014,6 +1343,15 @@ impl Report {
         let undefined_ccr = zeros.ccr ^ ones.ccr;
         let mut ir = zeros.clone();
         let mut cpu = cpu;
+        // The integer bit of an infinity is not meaningful (UM 3.2.1); the emulator passes an
+        // operand's through, the IR gives the canonical zero.
+        for state in [&mut ir, &mut cpu] {
+            for value in &mut state.fp {
+                if value.0 & 0x7fff == 0x7fff && value.1 << 1 == 0 {
+                    value.1 = 0;
+                }
+            }
+        }
         ir.ccr &= !undefined_ccr;
         cpu.ccr &= !undefined_ccr;
         if ir.trap.is_some() {
@@ -1060,7 +1398,12 @@ impl Report {
         } else if let Some(known) = known_difference(case, &ir, &cpu, self.strict) {
             *self.tally.entry(name).or_default().known.entry(known).or_default() += 1;
         } else {
-            *self.groups.entry((name, signature(&ir, &cpu))).or_default() += 1;
+            let sig = signature(&ir, &cpu);
+            let seen = self.groups.entry((name, sig.clone())).or_default();
+            *seen += 1;
+            if name.starts_with('f') && *seen <= self.fpu_show {
+                self.fpu_lines.push(format!("{name} [{sig}] {}", fpu_diff(case, &ir, &cpu)));
+            }
             let show = self.errors.len() < self.show;
             self.error(name, || {
                 let ir_text = if show { print_ir(&v1.func) } else { String::new() };
@@ -1311,6 +1654,434 @@ fn arithmetic_edges(report: &mut Report, v1: &mut V1, rng: &mut Rng) {
     }
 }
 
+// ---- floating-point operands and the directed cases of the FPU ----
+
+/// FPCR, FPSR and FPIAR of a case: FPCR with the four rounding modes and the three rounding
+/// precisions (the reserved one too) at random, the exception enables off most of the time; FPSR
+/// with random condition codes, status and accrued bits. Only the bits the FPU implements are set.
+fn fpu_control(rng: &mut Rng) -> [u32; 3] {
+    let mut fpcr = rng.u32() & 0xfff0;
+    if !rng.u32().is_multiple_of(8) {
+        fpcr &= !0xff00;
+    }
+    [fpcr, rng.u32() & 0x0fff_fff8, rng.u32()]
+}
+
+const INT_BIT: u64 = 1 << 63;
+const QUIET_BIT: u64 = 1 << 62;
+
+/// An extended-precision value (sign and exponent word, mantissa) of a class that matters: zeros,
+/// exponent-zero numbers with and without the integer bit, unnormalized numbers, infinities, NaNs
+/// of both kinds, values near one, at the exponent limits of the three precisions, ties for 24
+/// and 53 bits, integers and halves, powers of two, and plain random ones.
+fn x80(rng: &mut Rng) -> (u16, u64) {
+    let sign = ((rng.u32() & 1) as u16) << 15;
+    let frac = rng.next();
+    let below = |rng: &mut Rng, n: u32| (rng.u32() % n) as u16;
+    let (e, m) = match rng.u32() % 28 {
+        0 | 1 => (0, 0),
+        2 => (below(rng, 0x7ffe) + 1, 0),
+        3 => (0, frac & !INT_BIT),
+        4 => (0, frac | INT_BIT),
+        5 => (below(rng, 0x7ffe) + 1, frac & !INT_BIT | 1),
+        6 => (0x7fff, 0),
+        7 => (0x7fff, INT_BIT),
+        8 | 9 => (0x7fff, frac | INT_BIT | QUIET_BIT),
+        10 | 11 => (0x7fff, (frac | 1) & !QUIET_BIT | INT_BIT),
+        12 => (0x7fff, (frac | 1) & !QUIET_BIT & !INT_BIT),
+        13 => (0x3fff + below(rng, 5) - 2, frac | INT_BIT),
+        14 => (0x7ffe - below(rng, 3), frac | INT_BIT),
+        15 => (below(rng, 4), frac | INT_BIT),
+        16 => {
+            // The exponent limits of single, double and extended precision.
+            const EDGES: [u16; 14] = [
+                0x3f7f, 0x3f81, 0x3f82, 0x407d, 0x407e, 0x407f, 0x3bff, 0x3c01, 0x3c02, 0x43fd, 0x43fe,
+                0x43ff, 0x0001, 0x7ffd,
+            ];
+            (EDGES[rng.u32() as usize % EDGES.len()] + below(rng, 2), frac | INT_BIT)
+        }
+        17 | 18 => {
+            // A tie for 24 or 53 bits.
+            let tie = if rng.u32() & 1 == 0 { 0x80_0000_0000 } else { 0x400 };
+            let keep = if tie == 0x400 { !0x7ffu64 } else { 0xffff_ff00_0000_0000 };
+            (0x3fff + below(rng, 9) - 4, (frac & keep) | INT_BIT | tie)
+        }
+        19 | 20 => {
+            // An integer, or an integer and a half, of up to 2^33.
+            let k = rng.u32() % 34;
+            let mut m = (frac | INT_BIT) & (!0u64 << (63 - k));
+            if rng.u32() & 1 == 0 && k < 63 {
+                m |= 1 << (62 - k);
+            }
+            (0x3fff + k as u16, m)
+        }
+        21 => (0x3fff - 128 + below(rng, 256), INT_BIT),
+        22 => (0x3fff + below(rng, 80) - 40, frac | INT_BIT),
+        _ => (below(rng, 0x7fff), frac | INT_BIT),
+    };
+    (sign | e, m)
+}
+
+fn f32_bits(rng: &mut Rng) -> u32 {
+    let sign = (rng.u32() & 1) << 31;
+    let frac = rng.u32() & 0x7f_ffff;
+    sign | match rng.u32() % 12 {
+        0 => 0,
+        1 => frac.max(1),
+        2 => 0x7f7f_ffff,
+        3 => 0x0080_0000,
+        4 => 0x7f80_0000,
+        5 => 0x7fc0_0000 | frac,
+        6 => 0x7f80_0000 | (frac | 1) & !0x40_0000,
+        7 => (rng.u32() % 600) - 300,
+        8 => 0x3f80_0000 | frac,
+        9 => (rng.u32() % 0xff) << 23 | frac,
+        10 => 0x4b00_0000 | (frac & 0xff),
+        _ => rng.u32() & 0x7fff_ffff,
+    }
+}
+
+fn f64_bits(rng: &mut Rng) -> u64 {
+    let sign = ((rng.u32() & 1) as u64) << 63;
+    let frac = rng.next() & 0xf_ffff_ffff_ffff;
+    sign | match rng.u32() % 12 {
+        0 => 0,
+        1 => frac.max(1),
+        2 => 0x7fef_ffff_ffff_ffff,
+        3 => 0x0010_0000_0000_0000,
+        4 => 0x7ff0_0000_0000_0000,
+        5 => 0x7ff8_0000_0000_0000 | frac,
+        6 => 0x7ff0_0000_0000_0000 | (frac | 1) & !0x8_0000_0000_0000,
+        7 => (rng.u32() % 600) as u64 + 0x4070_0000_0000_0000,
+        8 => 0x3ff0_0000_0000_0000 | frac,
+        9 => (rng.u32() as u64 % 0x7ff) << 52 | frac,
+        10 => 0x4330_0000_0000_0000 | (frac & 0xff),
+        _ => rng.next() & 0x7fff_ffff_ffff_ffff,
+    }
+}
+
+/// An integer of `n` bytes (as `u32`): around the limits of the type, and around powers of two.
+fn int_value(rng: &mut Rng, n: u32) -> u32 {
+    const POOL: [u32; 16] = [
+        0,
+        1,
+        u32::MAX,
+        127,
+        128,
+        0xffff_ff80,
+        0xffff_ff7f,
+        255,
+        256,
+        0x7fff,
+        0x8000,
+        0xffff_8000,
+        0xffff_7fff,
+        0xffff,
+        0x7fff_ffff,
+        0x8000_0000,
+    ];
+    let v = if rng.u32() & 1 == 0 {
+        POOL[rng.u32() as usize % POOL.len()]
+    } else {
+        rng.u32() >> (rng.u32() % 32)
+    };
+    v & size_mask(n)
+}
+
+/// The memory image of an operand of format `size`: 1, 2, 4, 8 or 12 bytes (the extended format
+/// has a random word between the exponent and the mantissa, which the FPU ignores).
+fn operand_bytes(rng: &mut Rng, size: Size) -> Vec<u8> {
+    match size {
+        Size::Byte => bytes_of(int_value(rng, 1), 1),
+        Size::Word => bytes_of(int_value(rng, 2), 2),
+        Size::Long => bytes_of(int_value(rng, 4), 4),
+        Size::Single => f32_bits(rng).to_be_bytes().to_vec(),
+        Size::Double => f64_bits(rng).to_be_bytes().to_vec(),
+        _ => {
+            let (se, m) = x80(rng);
+            let mut v = se.to_be_bytes().to_vec();
+            v.extend((rng.u32() as u16).to_be_bytes());
+            v.extend(m.to_be_bytes());
+            v
+        }
+    }
+}
+
+/// The format field of a command word.
+fn format_bits(size: Size) -> u16 {
+    match size {
+        Size::Long => 0,
+        Size::Single => 1,
+        Size::Extended => 2,
+        Size::Word => 4,
+        Size::Double => 5,
+        _ => 6,
+    }
+}
+
+/// Memory to set on both sides: an address and its bytes.
+type Pokes = Vec<(u32, Vec<u8>)>;
+
+/// An effective address for an FPU operand of `len` bytes. `data` is the operand when it is read
+/// (memory or immediate source), `None` when the instruction writes it. `registers` is the
+/// register set the case starts from: address registers and the data register are set up here.
+/// Returns the six bits of the operation word, the extension bytes (after the command word) and
+/// the memory to set.
+fn fpu_operand(
+    rng: &mut Rng,
+    regs: &mut [u32; 16],
+    len: u32,
+    data: Option<&[u8]>,
+    pc: u32,
+    modes: &[u32],
+) -> (u16, Vec<u8>, Pokes) {
+    let mode = modes[rng.u32() as usize % modes.len()];
+    // a7 now and then: its byte step is two.
+    let an = if rng.u32().is_multiple_of(5) { 7 } else { (rng.u32() % 7) as usize };
+    let start = DATA + 0x8000 + (rng.u32() & 0xff);
+    let start = if an == 7 { start & !1 } else { start };
+    let step = if len == 1 && an == 7 { 2 } else { len };
+    let poke = |at: u32| data.map(|d| vec![(at, d.to_vec())]).unwrap_or_default();
+    match mode {
+        // Dn: the operand in the low bytes
+        0 => {
+            let dn = (rng.u32() % 8) as usize;
+            if let Some(d) = data {
+                let n = d.len().min(4) as u32;
+                let value = d.iter().fold(0u32, |acc, &b| acc << 8 | u32::from(b));
+                regs[dn] = (rng.u32() & !size_mask(n)) | value;
+            }
+            (dn as u16, vec![], vec![])
+        }
+        1 => {
+            regs[8 + an] = start;
+            (0o20 | an as u16, vec![], poke(start))
+        }
+        2 => {
+            regs[8 + an] = start;
+            (0o30 | an as u16, vec![], poke(start))
+        }
+        3 => {
+            regs[8 + an] = start + step;
+            (0o40 | an as u16, vec![], poke(start))
+        }
+        4 => {
+            let disp = (rng.u32() % 65) as i16 - 32;
+            regs[8 + an] = start.wrapping_sub(disp as u32);
+            (0o50 | an as u16, disp.to_be_bytes().to_vec(), poke(start))
+        }
+        5 => {
+            let at = DATA + 0xa000 + (rng.u32() & 0xff);
+            (0o71, at.to_be_bytes().to_vec(), poke(at))
+        }
+        6 => {
+            let d = data.unwrap_or(&[]);
+            let ext = if len == 1 { vec![rng.u32() as u8, d[0]] } else { d.to_vec() };
+            (0o74, ext, vec![])
+        }
+        _ => {
+            // d16(PC): the displacement counts from the extension word, after the command word.
+            let at = DATA + 0xc000 + (rng.u32() & 0xff);
+            let disp = at.wrapping_sub(pc + 4) as u16;
+            (0o72, disp.to_be_bytes().to_vec(), poke(at))
+        }
+    }
+}
+
+/// Every format an operand can have, in the order of the command word's field.
+const FORMATS: [Size; 6] = [Size::Long, Size::Single, Size::Extended, Size::Word, Size::Double, Size::Byte];
+
+/// The general operations with exact semantics on every FPU: `fmove`, `fint`, `fintrz`, `fsqrt`,
+/// `fabs`, `fneg`, `fdiv`, `fadd`, `fmul`, `fsub`, `fsgldiv`, `fsglmul`, `fcmp`, `ftst`.
+const OPMODES: [u8; 14] =
+    [0x00, 0x01, 0x03, 0x04, 0x18, 0x1a, 0x20, 0x22, 0x23, 0x28, 0x24, 0x27, 0x38, 0x3a];
+/// The 68040's forms that round to single or double whatever FPCR says.
+const OPMODES_040: [u8; 16] =
+    [0x40, 0x44, 0x41, 0x45, 0x58, 0x5c, 0x5a, 0x5e, 0x60, 0x64, 0x62, 0x66, 0x63, 0x67, 0x68, 0x6c];
+
+impl Report {
+    #[allow(clippy::too_many_arguments)]
+    /// A case from the bytes of one FPU instruction, the registers and the FPU data registers;
+    /// `false` when the bytes do not decode. `fpsr_cc` sets the condition codes `N Z I NaN` and
+    /// `bsun` the BSUN enable bit of FPCR.
+    fn fpu_case(
+        &mut self,
+        v1: &mut V1,
+        rng: &mut Rng,
+        bytes: &[u8],
+        regs: [u32; 16],
+        fp: [(u16, u64); 8],
+        poke: Vec<(u32, Vec<u8>)>,
+        fpsr_cc: Option<u32>,
+    ) -> bool {
+        let mut regs = regs;
+        // An exception frame needs a stack that does not wrap around.
+        if regs[15] < 0x200 || regs[15] > 0xffff_fe00 {
+            regs[15] = 0x00e0_0000;
+        }
+        let base = v1.base();
+        let Ok(insn) = decode(bytes, base + PC_OFFSET) else { return false };
+        let bytes = bytes[..usize::from(insn.len)].to_vec();
+        let mut case = Case::random(rng, insn, bytes, regs, VBR);
+        case.fp = fp;
+        case.poke = poke;
+        // A frame pushed on the stack that is also the operand would overwrite it: no exception
+        // enabled when an instruction that can raise one in the middle of its work addresses a7.
+        if matches!(case.insn.op, Op::Fop(_))
+            && case.insn.operands().any(|o| {
+                matches!(o, Operand::Ea(Ea::Ind(15) | Ea::PostInc(15) | Ea::PreDec(15) | Ea::Disp(15, _)))
+            })
+        {
+            case.fpctl[0] &= !0xff00;
+        }
+        if let Some(cc) = fpsr_cc {
+            case.fpctl[1] = case.fpctl[1] & !0x0f00_0000 | cc << 24;
+            if rng.u32().is_multiple_of(4) {
+                case.fpctl[0] |= 0x8000;
+            }
+        }
+        self.check(v1, &case, base);
+        true
+    }
+}
+
+/// A random value of the registers' kind next to `x`: the same, its negative, one unit of the
+/// last place away, or unrelated. Cancellation and exact results are rare in random operands.
+fn near(rng: &mut Rng, x: (u16, u64)) -> (u16, u64) {
+    match rng.u32() % 10 {
+        0 => x,
+        1 => (x.0 ^ 0x8000, x.1),
+        2 => (x.0, x.1.wrapping_add(1)),
+        3 => (x.0, x.1.wrapping_sub(1)),
+        4 => (x.0 ^ 0x8000, x.1.wrapping_add(1)),
+        _ => x80(rng),
+    }
+}
+
+/// `fmove` in and between registers and the arithmetic: every operation of `opmodes` from a
+/// register and from memory, a data register and an immediate in each format.
+fn fpu_arithmetic(report: &mut Report, v1: &mut V1, rng: &mut Rng, rounds: u32, opmodes: &[u8]) {
+    for _ in 0..rounds {
+        for &opmode in opmodes {
+            for form in [None].into_iter().chain(FORMATS.into_iter().map(Some)) {
+                let pc = v1.base() + PC_OFFSET;
+                let mut regs = random_registers(rng);
+                let mut fp: [(u16, u64); 8] = std::array::from_fn(|_| x80(rng));
+                let (dst, rx) = ((rng.u32() % 8) as u16, (rng.u32() % 8) as u16);
+                let (opword, command, ext, poke) = match form {
+                    None => {
+                        fp[dst as usize] = near(rng, fp[rx as usize]);
+                        (0xf200, rx << 10 | dst << 7 | u16::from(opmode), vec![], vec![])
+                    }
+                    Some(size) => {
+                        let data = operand_bytes(rng, size);
+                        if size == Size::Extended {
+                            let x = (
+                                u16::from_be_bytes([data[0], data[1]]),
+                                u64::from_be_bytes(data[4..12].try_into().unwrap()),
+                            );
+                            fp[dst as usize] = near(rng, x);
+                        }
+                        let modes: &[u32] = if size.bytes() <= 4 {
+                            &[0, 1, 2, 3, 4, 5, 6, 7]
+                        } else {
+                            &[1, 2, 3, 4, 5, 6, 7]
+                        };
+                        let (field, ext, poke) =
+                            fpu_operand(rng, &mut regs, size.bytes(), Some(&data), pc, modes);
+                        (
+                            0xf200 | field,
+                            0x4000 | format_bits(size) << 10 | dst << 7 | u16::from(opmode),
+                            ext,
+                            poke,
+                        )
+                    }
+                };
+                let mut bytes = opword.to_be_bytes().to_vec();
+                bytes.extend(command.to_be_bytes());
+                bytes.extend(ext);
+                report.fpu_case(v1, rng, &bytes, regs, fp, poke, None);
+            }
+        }
+    }
+}
+
+/// `fmove FPn,<ea>` in every format to a data register and to memory in every mode.
+fn fpu_move_out(report: &mut Report, v1: &mut V1, rng: &mut Rng, rounds: u32) {
+    for _ in 0..rounds {
+        for size in FORMATS {
+            for _ in 0..4 {
+                let pc = v1.base() + PC_OFFSET;
+                let mut regs = random_registers(rng);
+                let fp: [(u16, u64); 8] = std::array::from_fn(|_| x80(rng));
+                let modes: &[u32] = if size.bytes() <= 4 { &[0, 1, 2, 3, 4, 5] } else { &[1, 2, 3, 4, 5] };
+                let (field, ext, _) = fpu_operand(rng, &mut regs, size.bytes(), None, pc, modes);
+                let src = (rng.u32() % 8) as u16;
+                let mut bytes = (0xf200 | field).to_be_bytes().to_vec();
+                bytes.extend((0x6000 | format_bits(size) << 10 | src << 7).to_be_bytes());
+                bytes.extend(ext);
+                report.fpu_case(v1, rng, &bytes, regs, fp, vec![], None);
+            }
+        }
+    }
+}
+
+/// `fbcc`, `fscc`, `fdbcc`, `ftrapcc` and `fnop` on every one of the 32 predicates and the 16
+/// combinations of the condition codes `N Z I NaN`.
+fn fpu_conditionals(report: &mut Report, v1: &mut V1, rng: &mut Rng, rounds: u32) {
+    for _ in 0..rounds {
+        for pred in 0..32u16 {
+            for cc in 0..16u32 {
+                let pc = v1.base() + PC_OFFSET;
+                let fp: [(u16, u64); 8] = std::array::from_fn(|_| x80(rng));
+                let mut regs = random_registers(rng);
+                let disp = [2i16, 4, 6, 8, 0x10, -4, -8][rng.u32() as usize % 7];
+                // fbcc.w and fbcc.l
+                let mut bytes = (0xf280 | pred).to_be_bytes().to_vec();
+                bytes.extend(disp.to_be_bytes());
+                report.fpu_case(v1, rng, &bytes, regs, fp, vec![], Some(cc));
+                let mut bytes = (0xf2c0 | pred).to_be_bytes().to_vec();
+                bytes.extend(i32::from(disp).to_be_bytes());
+                report.fpu_case(v1, rng, &bytes, regs, fp, vec![], Some(cc));
+                // fscc
+                let (field, ext, _) = fpu_operand(rng, &mut regs, 1, None, pc, &[0, 1, 2, 3, 4, 5]);
+                let mut bytes = (0xf240 | field).to_be_bytes().to_vec();
+                bytes.extend(pred.to_be_bytes());
+                bytes.extend(ext);
+                report.fpu_case(v1, rng, &bytes, regs, fp, vec![], Some(cc));
+                // fdbcc: the counter on and around its edges
+                let dn = (rng.u32() % 8) as usize;
+                regs[dn] = [0, 1, 2, 0xffff, 0x1_0000, rng.u32()][rng.u32() as usize % 6];
+                let mut bytes = (0xf248 | dn as u16).to_be_bytes().to_vec();
+                bytes.extend(pred.to_be_bytes());
+                bytes.extend(disp.to_be_bytes());
+                report.fpu_case(v1, rng, &bytes, regs, fp, vec![], Some(cc));
+                // ftrapcc without operand, with a word and with a long
+                for (opword, operand) in
+                    [(0xf27c, vec![]), (0xf27a, vec![0x12, 0x34]), (0xf27b, vec![1, 2, 3, 4])]
+                {
+                    let mut bytes = u16::to_be_bytes(opword).to_vec();
+                    bytes.extend(pred.to_be_bytes());
+                    bytes.extend(operand);
+                    report.fpu_case(v1, rng, &bytes, regs, fp, vec![], Some(cc));
+                }
+            }
+        }
+        let regs = random_registers(rng);
+        let fp: [(u16, u64); 8] = std::array::from_fn(|_| x80(rng));
+        report.fpu_case(v1, rng, &[0xf2, 0x80, 0, 0], regs, fp, vec![], None);
+    }
+}
+
+fn fpu_families(report: &mut Report, v1: &mut V1, rng: &mut Rng, variants: u32) {
+    fpu_arithmetic(report, v1, rng, variants * 8, &OPMODES);
+    if matches!(v1.cpu, CpuType::M68040) {
+        fpu_arithmetic(report, v1, rng, variants * 4, &OPMODES_040);
+    }
+    fpu_move_out(report, v1, rng, variants * 16);
+    fpu_conditionals(report, v1, rng, variants);
+}
+
 #[test]
 fn every_68020_form_against_m68k() {
     let variants: u32 = std::env::var("FD_V1020_VARIANTS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
@@ -1320,6 +2091,7 @@ fn every_68020_form_against_m68k() {
     let mut rng = Rng(0x68020);
     let mut report = Report {
         show: std::env::var("FD_V1020_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        fpu_show: std::env::var("FD_V1020_FPU_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         ..Report::default()
     };
     let hook = std::panic::take_hook();
@@ -1351,6 +2123,12 @@ fn every_68020_form_against_m68k() {
             // The stack pointer is even: the 68020 would accept an odd one, the IR's `-(sp)` byte
             // step is the 68000's.
             regs[15] &= !1;
+            // An exception frame needs a stack that does not wrap around.
+            if matches!(insn.op, Op::Fop(_) | Op::Fbcc | Op::Fscc | Op::Fdbcc | Op::Ftrapcc | Op::Fnop)
+                && (regs[15] < 0x200 || regs[15] > 0xffff_fe00)
+            {
+                regs[15] = 0x00e0_0000;
+            }
             let case = Case::random(&mut rng, insn, bytes, regs, vbr);
             report.check(&mut v1, &case, base);
         }
@@ -1361,6 +2139,7 @@ fn every_68020_form_against_m68k() {
         compare_and_swap_edges(&mut report, &mut v1, &mut rng, variants * 8);
         compare_and_swap_pair_edges(&mut report, &mut v1, &mut rng, variants * 8);
         bounds_edges(&mut report, &mut v1, &mut rng, variants * 8);
+        fpu_families(&mut report, &mut v1, &mut rng, variants);
     }
     std::panic::set_hook(hook);
     println!(
@@ -1390,6 +2169,9 @@ fn every_68020_form_against_m68k() {
     }
     for ((name, signature), n) in &report.groups {
         println!("difference x{n}: {name}: {signature}");
+    }
+    for line in &report.fpu_lines {
+        println!("{line}");
     }
     // An operation the lifter lifts exactly must have been checked, not only skipped.
     let unchecked: Vec<&str> = report
