@@ -601,13 +601,14 @@ fn comparison_condition_codes() {
         check(Cmp, one, NINF, mode, N, 0);
         check(Cmp, INF, ZERO, mode, N, 0);
         check(Cmp, ZERO, NINF, mode, N, 0);
-        // NaNs: the NaN bit, plus N when the NaN returned (destination first) is negative.
+        // NaNs: the NaN bit alone, whatever the sign of the NaN (the operands are unordered: the
+        // emulator of V1 does so, and no predicate reads N when NaN is set).
         check(Cmp, ONE, QNAN1, mode, 1, 0);
-        check(Cmp, ONE, QNAN2, mode, N | 1, 0);
-        check(Cmp, QNAN2, ONE, mode, N | 1, 0);
-        check(Cmp, QNAN1, QNAN2, mode, N | 1, 0);
+        check(Cmp, ONE, QNAN2, mode, 1, 0);
+        check(Cmp, QNAN2, ONE, mode, 1, 0);
+        check(Cmp, QNAN1, QNAN2, mode, 1, 0);
         check(Cmp, SNAN1, ONE, mode, 1, SNAN);
-        check(Cmp, ONE, SNAN2, mode, N | 1, SNAN);
+        check(Cmp, ONE, SNAN2, mode, 1, SNAN);
         check(Cmp, INF, QNAN1, mode, 1, 0);
     }
     // No exception but SNAN: the comparison does not round, overflow or underflow.
@@ -710,8 +711,8 @@ fn conversions_to_ieee_formats() {
 
 #[test]
 fn single_precision_multiply_and_divide() {
-    // Operands are truncated (not rounded) to 24 bits, the result rounded to 24 bits, and the
-    // control word's precision field is ignored.
+    // fsglmul truncates its operands (not rounds) to 24 bits, fsgldiv uses them whole; the result is
+    // rounded to 24 bits, and the control word's precision field is ignored.
     let a = x(0, 0x3FFD, 0xAAAA_AAAA_AAAA_AAAB); // 1/3 with 64 bits
     for prec in [0, SGL, DBL] {
         // trunc(1/3) * 3 = 0xAAAAAA * 3 / 2^25 = (2^25 - 2) / 2^25: exactly 24 ones.
@@ -724,7 +725,11 @@ fn single_precision_multiply_and_divide() {
         // Bits below the 24th of an operand are dropped without INEX2.
         check(SglMul, x(0, 0x3FFF, J | 1 << 33), ONE, prec | RN, ONE, 0);
         check(SglMul, x(1, 0x3FFF, J | 1 << 33), ONE, prec | RN, NEG_ONE, 0);
-        check(SglDiv, x(0, 0x3FFF, J | 1 << 33), ONE, prec | RN, ONE, 0);
+        // fsgldiv reduces nothing: its operands are used whole (the quotient is rounded to 24
+        // bits), so a bit below the 24th of the dividend makes the quotient inexact.
+        check(SglDiv, x(0, 0x3FFF, J | 1 << 33), ONE, prec | RN, ONE, INEX2);
+        check(SglDiv, x(0, 0x3FFF, J | 1 << 33), ONE, prec | RP, x(0, 0x3FFF, J | 1 << 40), INEX2);
+        check(SglDiv, ONE, x(0, 0x3FFF, J | 1 << 33), prec | RZ, x(0, 0x3FFE, 0xFFFF_FF00_0000_0000), INEX2);
         check(SglMul, TWO, THREE, prec | RN, x(0, 0x4001, 0xC000_0000_0000_0000), 0);
         // The exponent may exceed single range.
         check(SglMul, x(0, 0x4100, J), x(0, 0x4100, J), prec | RN, x(0, 0x4201, J), 0);

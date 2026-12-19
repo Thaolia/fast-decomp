@@ -55,11 +55,12 @@
 //!   single is `(2 - 2^-23) * 2^127`, as an extended number with a 24-bit mantissa: single and
 //!   double results stay normalized extended numbers in the register, however small.
 //!
-//! `fsglmul`/`fsgldiv` ignore the precision field: each operand's mantissa is **truncated**
-//! (not rounded) to 24 bits, the exact product or quotient is computed, underflow and overflow
-//! are detected with the *extended* thresholds, and a result that does not underflow is rounded
-//! to a 24-bit mantissa (4.5.5.2). An underflowed or overflowed result is the ordinary extended
-//! one (the largest finite number of an overflow has an all-ones 64-bit mantissa).
+//! `fsglmul`/`fsgldiv` ignore the precision field: for `fsglmul` each operand's mantissa is
+//! **truncated** (not rounded) to 24 bits first, `fsgldiv` uses its operands whole; the exact
+//! product or quotient is computed, underflow and overflow are detected with the *extended*
+//! thresholds, and a result that does not underflow is rounded to a 24-bit mantissa (4.5.5.2). An
+//! underflowed or overflowed result is the ordinary extended one (the largest finite number of an
+//! overflow has an all-ones 64-bit mantissa).
 //!
 //! # NaNs and invalid operations (4.5.4, 6.1.2, 6.1.3)
 //!
@@ -81,7 +82,7 @@
 //! * `cmp`: the condition codes `N Z I NaN` (bits 3-0) of `b - a`, `a` being the source and `b`
 //!   the destination of `fcmp`. N is the sign of the difference, Z set for zero (for two zeros
 //!   N is the sign of `b`, as in the manual's table), I is always clear. With a NaN operand the
-//!   NaN bit is set and N is the sign of the NaN returned. The exception byte holds SNAN only.
+//!   NaN bit is set alone (the operands are unordered). The exception byte holds SNAN only.
 //! * `fromi`: the low 64 bits of `a` as a signed integer, exactly (a lifter sign-extends an
 //!   8, 16 or 32-bit integer).
 //! * `toi8/16/32`: round to an integer by the mode; out of range gives the largest (or most
@@ -547,10 +548,8 @@ fn to_integer(a: &Unp, bits: u32, mode: Mode) -> Fx {
 /// The condition codes of `dest - src` (`fcmp src, dest`).
 fn cmp(src: &Unp, dest: &Unp) -> Fx {
     if src.class == Class::Nan || dest.class == Class::Nan {
-        let chosen = if dest.class == Class::Nan { dest } else { src };
-        let n = if chosen.sign { CC_N } else { 0 };
         let snan = if src.is_snan() || dest.is_snan() { SNAN } else { 0 };
-        return Fx { value: CC_NAN | n, exc: snan };
+        return Fx { value: CC_NAN, exc: snan };
     }
     let n_if = |cond: bool| if cond { CC_N } else { 0 };
     let value = match (dest.class, src.class) {
@@ -698,7 +697,7 @@ pub fn compute(f: FxFn, a: u128, b: u128, fpcr: u32) -> Fx {
         FxFn::Mul => mul(&ua, &ub(), mode, prec),
         FxFn::Div => div(&ua, &ub(), mode, prec),
         FxFn::SglMul => mul(&truncate24(&ua), &truncate24(&ub()), mode, &SINGLE_MANTISSA),
-        FxFn::SglDiv => div(&truncate24(&ua), &truncate24(&ub()), mode, &SINGLE_MANTISSA),
+        FxFn::SglDiv => div(&ua, &ub(), mode, &SINGLE_MANTISSA),
         FxFn::Sqrt => sqrt(&ua, mode, prec),
         FxFn::Neg => sign_changed(&ua, !ua.sign),
         FxFn::Abs => sign_changed(&ua, false),

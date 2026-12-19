@@ -315,9 +315,9 @@ exactly, checked for underflow, rounded and checked for overflow, in that order:
   set and the result is infinity (nearest; the directed mode that points away from zero) or the largest finite
   number of the precision (toward zero; the directed mode that points the other way): `(2 − 2^-23)·2^127` for
   single.
-- `sglmul`, `sgldiv` ignore the precision field: each operand's mantissa is **truncated** to 24 bits, the exact
-  result is rounded to a 24-bit mantissa, and underflow and overflow use the *extended* thresholds and results
-  (4.5.5.2).
+- `sglmul`, `sgldiv` ignore the precision field: `sglmul` **truncates** each operand's mantissa to 24 bits (`sgldiv`
+  uses its operands whole), the exact result is rounded to a 24-bit mantissa, and underflow and overflow use the
+  *extended* thresholds and results (4.5.5.2).
 
 **NaNs and invalid operations.** A NaN operand wins over everything, including `0 · inf`. With two NaN
 operands the destination register's is returned: `a` for add, sub, mul, div, sglmul and sgldiv (`a` is `FPn`,
@@ -337,7 +337,7 @@ flags.
 | `sqrt` | 80 | square root of `a`; `sqrt(−0) = −0` |
 | `neg` `abs` | 80 | `-a`, `\|a\|`, **not rounded** (the manual clears INEX2 and OVFL for `FNEG`/`FABS`); UNFL only for a denormalized `a`. A lifter that wants the precision applied follows with `round` |
 | `int` `intrz` | 80 | `a` rounded to an integer by the mode of `c`, or toward zero; zero results keep the sign; INEX2 when the value changed, never UNFL/OVFL; the precision field does not apply |
-| `cmp` | 4 | the condition codes `N Z I NaN` (bits 3-0) of `fcmp a, b` (the condition codes of `b − a`: `a` is the source, `b` the destination register) without the arithmetic: N is the sign of the difference, Z when it is zero (for two zeros N is the sign of `b`, as in the manual's table); **I is always clear**; with a NaN operand NaN is set and N is the sign of the NaN returned. Exception byte: SNAN only |
+| `cmp` | 4 | the condition codes `N Z I NaN` (bits 3-0) of `fcmp a, b` (the condition codes of `b − a`: `a` is the source, `b` the destination register) without the arithmetic: N is the sign of the difference, Z when it is zero (for two zeros N is the sign of `b`, as in the manual's table); **I is always clear**; with a NaN operand NaN is set alone (the operands are unordered; N is clear). Exception byte: SNAN only |
 | `fromi` | 80 | the low 64 bits of `a` as a signed integer, exactly (a lifter sign-extends a byte, word or long to 64 bits first) |
 | `toi8` `toi16` `toi32` | 8, 16, 32 | `a` rounded to an integer by the mode of `c`; out of range: the largest magnitude of its sign (`0x7f`/`0x80`, ...) and OPERR; INEX2 when the rounding changed it (also together with OPERR); an infinity: the same clamp and OPERR; **a quiet NaN: the top 8/16/32 bits of its mantissa and OPERR; a signalling NaN: the same bits of the quieted NaN and SNAN only** (manual 6.1.2, 6.1.3 and table 6-2; the first design text said "largest positive"); a tiny value gives 0 or 1 without UNFL |
 | `fromf32` `fromf64` | 80 | the binary32 / binary64 in the low bits of `a`, exactly (a denormal is normalized, SNAN for a signalling NaN, which is quieted; the integer bit of a NaN is 1) |
@@ -356,15 +356,24 @@ functions of the same op). A lifter that meets one keeps it `Unknown`.
 
 **Verification.** The two sides of V1 for these ops are the evaluator and an independent implementation
 (the `m68k` crate's 68881 softfloat, run through whole instructions in `fd-m68k/tests/v1_020.rs`); the C
-runtime of `fd-recomp` carries a second implementation of the evaluator and is compared with it by
-`tests/recomp_diff.rs` (not translated yet: `fd-recomp` reports `fx` as unsupported). In `fd-ir` the evaluator
+runtime of `fd-recomp` carries a second implementation of the evaluator (`fd_fx_<fn>` in `fd_recomp.h`, a
+function per `fn`, the emitter's translation of `fx`) and is compared with it bit for bit by
+`fd-pipeline/tests/recomp_fx.rs` (8.4 million operand sets over all 21 functions, every mode and
+precision) and, through the C the emitter writes for IR functions that use `fx`, by
+`tests/recomp_wide.rs`; `tests/recomp_diff.rs` will cover it with the lifted code once the lifter
+emits `fx`. In `fd-ir` the evaluator
 is tested by hand-computed vectors (`tests/softx80.rs`) and, on an x86-64 host with `cc`, against the x87
 (`tests/softx80_x87.rs`: 330,000 random normal-range cases over the four modes and three precisions; no NaN,
 denormal, unnormal, overflow, underflow or `cmp` comparison, where the two differ or the x87 has no
-equivalent). Points the manual leaves open and the evaluator decides (the independent emulator may disagree:
-settle them there): the e = 0 scale; UNFL on an exact tiny result; INEX2 absent on an exact overflow;
-`neg`/`abs` not rounding; SNAN without OPERR for an integer conversion; the sign and N bit of a NaN in `cmp`;
-the 24-bit truncation of `sglmul`/`sgldiv` operands.
+equivalent). Points the manual leaves open, as the 68020/68030/68040 sweep of `fd-m68k/tests/v1_020.rs` settled them
+(M68K.md, "The FPU, what is exact and what is not"): the e = 0 scale, UNFL on an exact tiny result, INEX2 absent
+on an exact overflow, the destination NaN winning, the reserved precision as extended and the default NaN agree
+with the independent emulator. Changed to its behaviour: `sgldiv` does not truncate its operands (only `sglmul`
+does), and `cmp` with a NaN operand sets the NaN code alone. Kept against it, as known differences: the exponent
+range of single and double precision (the emulator keeps the extended one), `neg`/`abs` not rounding and
+keeping a NaN's sign, a NaN converted to an integer (top bits of the mantissa with OPERR, or SNAN alone for a
+signalling NaN), `cmp` of a negative zero with a zero (N and Z), `sglmul`/`sgldiv` results below the extended
+range and `sglmul` of an unnormalized operand.
 
 ### Lane-wise ops
 
