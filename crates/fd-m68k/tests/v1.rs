@@ -19,6 +19,11 @@
 //! are checked by execution too; the words the model lacks are lifted as a trap of kind
 //! `illegal` (`line_f` for a line F word) and r68k must raise an exception on them (illegal
 //! instruction or line F; line A and the line F words the family refuses are in `model68000.rs`).
+//!
+//! A third sweep runs the 68010 model (`Model::M68010`) the same way: r68k is a 68000, so what the
+//! 68010 adds (`movec`, `moves`, `rtd`, `bkpt`, `move from CCR`) is not run here (it is run against a
+//! 68010 in `v1_020.rs`, `every_68010_form_against_m68k`), and the words the 68010 lacks (the 68020's)
+//! must be exceptions on r68k.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -688,6 +693,18 @@ fn every_68000_opword_against_r68k_with_the_68000_model() {
     sweep(Model::M68000);
 }
 
+#[test]
+fn every_68000_opword_against_r68k_with_the_68010_model() {
+    sweep(Model::M68010);
+}
+
+/// What the 68010 has over the 68000, which r68k (a 68000) raises an exception on.
+fn added_by_the_68010(insn: &Insn) -> Option<&'static str> {
+    let added = matches!(insn.op, Op::Movec | Op::Moves | Op::Rtd | Op::Bkpt)
+        || insn.op == Op::Move && matches!(insn.ops[0], Operand::Ccr);
+    added.then_some("a 68010 instruction (r68k is a 68000)")
+}
+
 /// What the 68000 does with a branch to an odd address, which r68k does not model: the model gives
 /// it the flow of an address error (a trap of kind `other` where the branch is taken), r68k takes
 /// the branch and faults at the next fetch, after the instruction. `Bcc`, `BRA` and `BSR` with the
@@ -736,6 +753,7 @@ fn sweep(model: Model) {
             let skipped = match model {
                 Model::M68020Plus => not_68000(&insn, opword),
                 Model::M68000 => not_modelled_by_r68k(&insn, opword),
+                Model::M68010 => not_modelled_by_r68k(&insn, opword).or_else(|| added_by_the_68010(&insn)),
             };
             if !reserved && skipped.is_some() {
                 entry.not_68000 += 1;

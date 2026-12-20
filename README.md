@@ -238,8 +238,8 @@ decompiler thread on OpenTTD. Method, caveats and every other measure:
   instructions are explicit `__unknown(...)` effects.
 - Pseudocode, not source that recompiles; for m68k images the `recomp` command emits C that does run
   (one function per function, the memory is the embedder's; with `--fd-dir` the library calls the `.fd`
-  files name reach a host hook by library and function name: [RECOMP.md](docs/internals/RECOMP.md); `--cpu 68000` reads a 68000 binary:
-  the words the 68000 does not have become `fd_trap(s, address, "illegal")` (`"line_f"`, `"line_a"` for lines F and A, `"address"` for a branch to an odd address), [M68K.md](docs/internals/M68K.md)).
+  files name reach a host hook by library and function name: [RECOMP.md](docs/internals/RECOMP.md); `--cpu 68000` or `--cpu 68010` reads a 68000 or 68010 binary:
+  the words the CPU does not have become `fd_trap(s, address, "illegal")` (`"line_f"`, `"line_a"` for lines F and A, `"address"` for a branch to an odd address), [M68K.md](docs/internals/M68K.md)).
 - C++ exception handlers are separate functions, not `try`/`catch` in their parent.
 - The class behind a virtual call is known for about a quarter of the call sites of a large
   engine; classes without virtual methods are only grouped by the structure they share.

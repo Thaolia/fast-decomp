@@ -1,14 +1,14 @@
 //! Prints the bytes of its own code that an Amiga program stores to (`fd_pipeline::patched_code`):
 //!
 //! ```sh
-//! cargo run --release -p fd-pipeline --example patched_code -- IMAGE [68000|68020]
+//! cargo run --release -p fd-pipeline --example patched_code -- IMAGE [68000|68010|68020]
 //! ```
 //!
 //! One `address size` line per range, then a summary on standard error.
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: patched_code IMAGE [68000|68020]");
+        eprintln!("usage: patched_code IMAGE [68000|68010|68020]");
         std::process::exit(2);
     });
     // The CPU model of an m68k image, the family's by default (`--cpu` of the command line).

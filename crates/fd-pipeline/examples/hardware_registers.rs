@@ -2,14 +2,14 @@
 //! each (`fd_pipeline::hardware_registers`):
 //!
 //! ```sh
-//! cargo run --release -p fd-pipeline --example hardware_registers -- IMAGE [68000|68020]
+//! cargo run --release -p fd-pipeline --example hardware_registers -- IMAGE [68000|68010|68020]
 //! ```
 //!
 //! One `address name readers writers` line per register, then a summary on standard error.
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: hardware_registers IMAGE [68000|68020]");
+        eprintln!("usage: hardware_registers IMAGE [68000|68010|68020]");
         std::process::exit(2);
     });
     // The CPU model of an m68k image, the family's by default (`--cpu` of the command line).

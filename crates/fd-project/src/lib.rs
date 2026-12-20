@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! game.exe.fdproj/
-//!   project.toml        the binary's file name, size and SHA-256; the format; the ABI
+//!   project.toml        the binary's file name, size and SHA-256; the format; the CPU model
+//!                       when it is not the default
 //!   annotations.jsonl   one record per line, append-only by convention, last record wins
 //!   types.h             the user's C declarations (with `@ offset` and `@size(N)`)
 //!   AGENTS.md           how to work with it, with examples from this binary
@@ -101,15 +102,20 @@ pub struct Meta {
     /// [`quick_hash`] of the binary: what every command checks (SHA-256 takes 0.7 s on a
     /// 133 MB game; `init` and `project check` verify it).
     pub quick_hash: String,
+    /// The CPU model the image is read with (`--cpu`), as `project.toml` spells it; `None` is
+    /// the default model, and then the key is not written. Only an image of a CPU with
+    /// models has one (docs/reference/PROJECT.md); `fd-pipeline` validates the name.
+    pub cpu: Option<String>,
     /// The tool version that created the project.
     pub created_by: String,
 }
 
 impl Meta {
     pub fn to_toml(&self) -> String {
+        let cpu = self.cpu.as_ref().map_or(String::new(), |cpu| format!("cpu = {}\n", toml_string(cpu)));
         format!(
             "# A fast-decomp project: what is known about one binary. See AGENTS.md.\n\
-             format = {}\nbinary = {}\nsize = {}\nsha256 = \"{}\"\nquick_hash = \"{}\"\ncreated_by = {}\n",
+             format = {}\nbinary = {}\nsize = {}\nsha256 = \"{}\"\nquick_hash = \"{}\"\n{cpu}created_by = {}\n",
             self.format,
             toml_string(&self.binary),
             self.size,
@@ -162,6 +168,7 @@ impl Meta {
             size: number("size")?,
             sha256: sha.to_ascii_lowercase(),
             quick_hash: quick.to_ascii_lowercase(),
+            cpu: values.get("cpu").map(|v| v.1.clone()),
             created_by: values.get("created_by").map(|v| v.1.clone()).unwrap_or_default(),
         })
     }
@@ -315,15 +322,21 @@ fn read_bounded(path: &Path) -> Result<Option<String>, OpenError> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// Reads `project.toml` of the project in `dir` alone: what a command needs before it opens the
+/// binary (the CPU model the image is read with).
+pub fn read_meta(dir: &Path) -> Result<Meta, OpenError> {
+    let meta_path = dir.join(META_FILE);
+    let Some(meta_text) = read_bounded(&meta_path)? else {
+        return Err(OpenError::Missing(dir.to_path_buf()));
+    };
+    Meta::parse(&meta_text).map_err(|(l, m)| OpenError::Meta(meta_path, l, m))
+}
+
 impl Project {
     /// Reads the project in `dir`; `abi` is its binary's (it fixes the sizes of `long`,
     /// `wchar_t`, `long double`).
     pub fn load(dir: &Path, abi: Abi) -> Result<Project, OpenError> {
-        let meta_path = dir.join(META_FILE);
-        let Some(meta_text) = read_bounded(&meta_path)? else {
-            return Err(OpenError::Missing(dir.to_path_buf()));
-        };
-        let meta = Meta::parse(&meta_text).map_err(|(l, m)| OpenError::Meta(meta_path.clone(), l, m))?;
+        let meta = read_meta(dir)?;
         let types = read_bounded(&dir.join(TYPES_FILE))?.unwrap_or_default();
         let annotations = read_bounded(&dir.join(ANNOTATIONS_FILE))?.unwrap_or_default();
         Ok(Project::from_texts(dir.to_path_buf(), meta, abi, &types, &annotations))
@@ -827,6 +840,7 @@ mod tests {
             size: 42,
             sha256: "ab".repeat(32),
             quick_hash: "0123456789abcdef".into(),
+            cpu: None,
             created_by: "fast-decomp 0.1.0".into(),
         }
     }
@@ -837,6 +851,19 @@ mod tests {
         assert_eq!(Meta::parse(&m.to_toml()).unwrap(), m);
         assert!(Meta::parse("format = 2\n").unwrap_err().1.contains("format 2"));
         assert!(Meta::parse("format = 1\n").unwrap_err().1.contains("missing"));
+    }
+
+    #[test]
+    fn the_cpu_key_is_written_only_when_there_is_a_model() {
+        let plain = meta();
+        assert!(!plain.to_toml().contains("cpu"));
+        let m = Meta { cpu: Some("68000".into()), ..meta() };
+        assert!(m.to_toml().lines().any(|l| l == "cpu = \"68000\""));
+        assert_eq!(Meta::parse(&m.to_toml()).unwrap(), m);
+        // Only that line differs.
+        let lines: Vec<_> =
+            m.to_toml().lines().filter(|l| *l != "cpu = \"68000\"").map(str::to_string).collect();
+        assert_eq!(lines.join("\n") + "\n", plain.to_toml());
     }
 
     #[test]

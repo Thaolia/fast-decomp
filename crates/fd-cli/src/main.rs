@@ -60,7 +60,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "functions",
-        usage: "functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json] [--cpu 68000|68020] [--jobs N]",
+        usage: "functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json] [--cpu 68000|68010|68020] [--jobs N]",
         about: "Lists the discovered functions: address, size in bytes, instructions, name, flags, the\n\
                 name's source and the source file the function's reporter calls name (likely).\n\
                 --name keeps the functions whose name contains SUBSTR (case-insensitive); --source\n\
@@ -89,7 +89,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "disasm",
-        usage: "disasm FILE (--function NAME | --address VA) [--cpu 68000|68020] [--jobs N]",
+        usage: "disasm FILE (--function NAME | --address VA) [--cpu 68000|68010|68020] [--jobs N]",
         about: "Disassembly of one function, block by block, with each block's end and edges.",
         flags: &[
             ("--function", true),
@@ -137,7 +137,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "decompile",
-        usage: "decompile FILE (--function NAME | --address VA) [--cpu 68000|68020] [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread] [--jobs N]",
+        usage: "decompile FILE (--function NAME | --address VA) [--cpu 68000|68010|68020] [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread] [--jobs N]",
         about: "Decompiles one function to C on standard output (the types and helpers it uses are\n\
                 in fd_prelude.h, which export writes). --exact prints the text a full export writes\n\
                 (the whole program is analysed first: about the time of an export); --local analyses\n\
@@ -176,7 +176,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export",
-        usage: "export FILE --out PATH [--cpu 68000|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
+        usage: "export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
         about: "Decompiles every function. PATH is a directory receiving functions/<bucket>/<address>_<name>.c,\n\
                 index.tsv, diagnostics.tsv and fd_prelude.h; with --single-file PATH is one .c file\n\
                 holding every function in address order (fd_prelude.h is written next to it).\n\
@@ -213,7 +213,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "recomp",
-        usage: "recomp FILE --out PATH.c [--cpu 68000|68020] [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]",
+        usage: "recomp FILE --out PATH.c [--cpu 68000|68010|68020] [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]",
         about: "Recompiles every function to C that does what the register-form IR does (m68k images\n\
                 only): one C function per function, a dispatcher, and the runtime header inlined. The\n\
                 hooks the file declares (fd_load, fd_store, fd_trap, fd_unknown, fd_unresolved) are the\n\
@@ -227,12 +227,13 @@ const COMMANDS: &[Command] = &[
                 may define. --function-table also writes, for each function, the runs of bytes it\n\
                 was translated from and their hash (fd_functions, fd_code_ranges, fd_num_functions),\n\
                 for a program whose memory holds code that changes. Prints what was not translated on\n\
-                standard error. --cpu 68000 reads the image as a 68000 binary (the default, 68020, is the\n\
-                union of the 68000 family): a word a 68000 does not have (`unpk`, a bit field...) becomes\n\
+                standard error. --cpu 68000 or 68010 reads the image as a binary of that CPU (the default,\n\
+                68020, is the union of the 68000 family): a word the CPU does not have (`unpk`, a bit\n\
+                field...; for the 68000 also `movec`, `moves`, `rtd`, `bkpt`) becomes\n\
                 fd_trap(s, address, \"illegal\") at its operation word, a line F word (coprocessor\n\
                 words too) \"line_f\", a line A word \"line_a\", a branch to an odd address \"address\"\n\
                 where it is taken, and the bits it ignores are ignored (docs/internals/M68K.md, \"The\n\
-                68000 model\").",
+                68000 model\" and \"The 68010 model\").",
         flags: &[
             ("--out", true),
             ("--embed-image", false),
@@ -403,7 +404,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "selfcheck",
-        usage: "selfcheck FILE [--cpu 68000|68020] [--sample N] [--seeds N] [--no-unthread] [--jobs N] [--profile]",
+        usage: "selfcheck FILE [--cpu 68000|68010|68020] [--sample N] [--seeds N] [--no-unthread] [--jobs N] [--profile]",
         about: "Runs every checker (IR verifier after lift, SSA, simplification and analysis;\n\
                 equivalence of lifted and optimized IR, frame-aware equivalence of optimized and\n\
                 analyzed IR, AST against IR, each on --seeds random states, default 4; region\n\
@@ -477,11 +478,13 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "project init",
-        usage: "project init FILE [--dir DIR] [--jobs N]",
+        usage: "project init FILE [--dir DIR] [--cpu 68000|68010|68020] [--jobs N]",
         about: "Creates the project of FILE: FILE.fdproj/ next to it (or DIR) with project.toml (the\n\
                 binary's name, size and SHA-256), annotations.jsonl (empty), types.h and AGENTS.md (how\n\
                 to work with the project, with examples from this binary). Every command that reads\n\
-                FILE then shows the project's names, types and comments (docs/reference/PROJECT.md).",
+                FILE then shows the project's names, types and comments (docs/reference/PROJECT.md).\n\
+                --cpu 68000 on an m68k image stores the model in project.toml: every command then reads\n\
+                the image with it, and a --cpu that differs is an error (the default model is not stored).",
         flags: &[
             ("--dir", true),
             JOBS,
@@ -639,6 +642,20 @@ impl Args {
     }
 
     fn options(&self) -> Result<Options, Failure> {
+        self.options_for(self.project_dir()?)
+    }
+
+    /// [`options`](Self::options) for the project in `project_dir` (none: without a project).
+    fn options_for(&self, project_dir: Option<std::path::PathBuf>) -> Result<Options, Failure> {
+        let cpu_model = match self.cpu_flag()? {
+            Some(model) => model,
+            // The model of a project is the one its image is read with: what `project init --cpu`
+            // stored (the default model stores nothing).
+            None => match &project_dir {
+                Some(dir) => fd_pipeline::project_cpu_model(dir).map_err(usage_error)?,
+                None => fd_pipeline::CpuModel::default(),
+            },
+        };
         Ok(Options {
             jobs: self.number("--jobs", 0)? as usize,
             no_types: self.has("--no-types"),
@@ -646,7 +663,7 @@ impl Args {
             pdb: self.value("--pdb").map(std::path::PathBuf::from),
             no_debug: self.has("--no-debug"),
             no_class_metadata: self.has("--no-class-metadata"),
-            project_dir: self.project_dir()?,
+            project_dir,
             project_force: self.has("--force"),
             compiler: match self.value("--compiler") {
                 None => None,
@@ -663,14 +680,16 @@ impl Args {
                 only_files: false,
             },
             fd_dir: self.value("--fd-dir").map(std::path::PathBuf::from),
-            cpu_model: match self.value("--cpu") {
-                None => fd_pipeline::CpuModel::default(),
-                Some(text) => {
-                    text.parse().map_err(|e: fd_pipeline::UnknownCpuModel| usage_error(e.to_string()))?
-                }
-            },
+            cpu_model,
             ..Options::default()
         })
+    }
+
+    /// The model `--cpu` names.
+    fn cpu_flag(&self) -> Result<Option<fd_pipeline::CpuModel>, Failure> {
+        self.value("--cpu")
+            .map(|text| text.parse().map_err(|e: fd_pipeline::UnknownCpuModel| usage_error(e.to_string())))
+            .transpose()
     }
 
     /// The project directory the command uses: `--project DIR`, else `<FILE>.fdproj` when it

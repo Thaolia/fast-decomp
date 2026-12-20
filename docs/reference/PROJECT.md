@@ -22,7 +22,7 @@ absolute paths, no binary files.
 
 | File | Content | Written by |
 | --- | --- | --- |
-| `project.toml` | `format = 1`, the binary's file name, size, SHA-256, `quick_hash`, `created_by` (tool version) | `init` |
+| `project.toml` | `format = 1`, the binary's file name, size, SHA-256, `quick_hash`, `cpu` (the model name of an m68k binary that is not read with the default model, `init --cpu 68000`; absent means the default), `created_by` (tool version) | `init` |
 | `annotations.jsonl` | one record per line (section 2) | `annotate`, or appended by hand |
 | `types.h` | C declarations in the dialect of section 3 | `annotate BIN types --decl`, or edited by hand |
 | `AGENTS.md` | the format and the commands, with examples on this binary (section 11) | `init` |

@@ -69,7 +69,8 @@ pub use names::{
 };
 pub use patched::patched_code;
 pub use project::{
-    Bound, PlacedParam, PlacedSig, UserFunc, UserGlobal, abi_of, fingerprint, spell_sig, unanchored_records,
+    Bound, PlacedParam, PlacedSig, UserFunc, UserGlobal, abi_of, fingerprint, project_cpu_key,
+    project_cpu_model, spell_sig, unanchored_records,
 };
 pub use recomp::{RecompOptions, Recompiled};
 pub use resident::{OpenStats, Rendered, Resident, Update};

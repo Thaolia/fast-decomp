@@ -333,8 +333,8 @@ fn model_names() {
     for model in Model::ALL {
         assert_eq!(model.to_string().parse::<Model>(), Ok(model));
     }
-    let error = "68010".parse::<Model>().unwrap_err().to_string();
-    assert!(error.contains("68010") && error.contains("68000") && error.contains("68020"), "{error}");
+    let error = "68060".parse::<Model>().unwrap_err().to_string();
+    assert!(error.contains("68060") && error.contains("68000") && error.contains("68020"), "{error}");
 }
 
 fn at(model: Model, hex: &str) -> Result<fd_m68k::Insn, Error> {

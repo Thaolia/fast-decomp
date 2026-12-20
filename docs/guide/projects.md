@@ -30,7 +30,7 @@ read demo.fdproj/AGENTS.md first: it explains the format and the commands with e
 
 | File | Content |
 | --- | --- |
-| `project.toml` | the binary's name, size and hashes (a project made for another build is refused, unless `--force`) |
+| `project.toml` | the binary's name, size and hashes (a project made for another build is refused, unless `--force`), and the CPU model of an m68k binary that is not the default (`project init --cpu 68000`: every command then reads the binary as a 68000's, and a `--cpu` that differs is refused) |
 | `annotations.jsonl` | the records, one JSON object per line |
 | `types.h` | your C types |
 | `AGENTS.md` | the format and the commands, with examples taken from this binary: give it to an agent as its instructions |

@@ -36,7 +36,7 @@ what was read): it decides how a result nobody reads is printed (INTERFACE.md se
 library calls `jsr -n(a6)` of an Amiga image, with the registers each function takes; the calls
 stay `likely` and a call whose library cannot be told stays indirect ([M68K.md](../internals/M68K.md),
 *Library calls*; other images ignore the option, a directory that cannot be read is exit code 2).
-`--cpu 68000|68020` (every command that opens an image; other than m68k images ignore it) says which
+`--cpu 68000|68010|68020` (every command that opens an image; other than m68k images ignore it) says which
 CPU an m68k image is for. `68020` (the default; also `68020+`, `family`, `68030`, `68040`) is the union of
 the 68000 family, which is what every output was before the option existed; `68000` reads the image
 as a 68000 binary: a word the 68000 does not have (`unpk`, a bit field, a coprocessor word, `extb.l`, ...)
@@ -47,9 +47,23 @@ instruction`), `line_f` for every line F word (`$Fxxx`: the coprocessor, MMU and
 `line_a` for every line A word (`$Axxx`), and a branch to an odd address is a trap of kind `address`
 where it is taken; what the 68000 ignores or reads differently (an index word's scale and its
 full-format bit, a branch with the displacement byte `$FF`) is read as it does
-([M68K.md](../internals/M68K.md), *The 68000 model*). Any other value is exit code 2 with the list. The
+([M68K.md](../internals/M68K.md), *The 68000 model*). `68010` is the 68000 with what the 68010 added
+(`movec` of the vector base, the function codes and the user stack pointer, `moves`, `rtd`, `bkpt`,
+`move from CCR`), which are instructions there and `illegal` on a 68000; what the 68020 added
+(`unpk`, a bit field, `cas`, `extb.l`, the long multiply and divide, the other control registers of
+`movec`, ...) is still `illegal`, and a line A or F word and a branch to an odd address are what they are on a 68000
+(*The 68010 model*). Any other value is exit code 2 with the list. The
 model is a property of the session: `serve` and `mcp` read the image with the `--cpu` they were
-started with, for as long as they run, and nothing of a project depends on it.
+started with, for as long as they run. A project records it: `project init FILE --cpu 68000` writes
+`cpu = "68000"` in `project.toml` (the default model writes nothing, so a default project, and every
+project made before the option, is read as the family), and every command that opens the project
+reads the image with that model, without `--cpu`. A `--cpu` that names another model than the
+project's is exit code 2 naming both (`--no-project` reads the image without the project); one that
+names the same is accepted; a stored value that is no model is exit code 2 with the path of
+`project.toml`. A project made without `--cpu` stores no model, so it refuses `--cpu 68000`: there is no command that
+changes the model of a project, because the names its annotations hold depend on it; make a new project with
+`project init FILE --cpu 68000`, or add the line `cpu = "68000"` to its `project.toml` by hand (then run
+`project check`: the `sub_` names the other model gave can be unanchored), or read it with `--no-project`. The images that are not m68k ignore `--cpu`, and `project init` stores nothing for them.
 Nothing is interactive.
 
 **The project** ([PROJECT.md](PROJECT.md)): every command that reads a binary (`functions`,
@@ -114,7 +128,7 @@ decompiled).
 
 ## functions
 
-`functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json] [--cpu 68000|68020]`: every function by
+`functions FILE [--name SUBSTR] [--source PATH] [--reporters] [--json] [--cpu 68000|68010|68020]`: every function by
 address: address, size (bytes of code in its blocks), instructions, name (raw), flags
 (`noreturn`, `import-thunk`, `invalid-code`, `unknown-flow`, `unresolved-jump`, `dangling-exit`,
 `unproven-table`, `overlaps-other`), `c_name` (the identifier the C text uses), `demangled`,
@@ -180,7 +194,7 @@ $ fast-decomp functions small/m-gcc-O2 --json --name abort
 
 ## disasm
 
-`disasm FILE (--function NAME | --address VA) [--cpu 68000|68020]`: one paragraph per basic block with its address
+`disasm FILE (--function NAME | --address VA) [--cpu 68000|68010|68020]`: one paragraph per basic block with its address
 range, its instructions (bytes and Intel syntax, call targets named), how it ends and its
 successor edges.
 
@@ -221,7 +235,7 @@ b0:
 
 ## decompile
 
-`decompile FILE (--function NAME | --address VA) [--cpu 68000|68020] [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread]`: one
+`decompile FILE (--function NAME | --address VA) [--cpu 68000|68010|68020] [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread]`: one
 function to standard output, exactly the text `export` writes for it when the whole program is
 analysed first: with `--exact`, and by default when the image has at most 25,000 functions
 (under a second on SQLite). With `--local` (and by default on larger images) only the function and its callees are
@@ -324,10 +338,12 @@ standard input and output (tools only, both protocol eras).
 
 ## project init, check, status, compact
 
-`project init FILE [--dir DIR]`: creates `FILE.fdproj/` (or `DIR`): `project.toml` (format,
-the binary's file name, size, SHA-256 and quick hash, the tool version), an empty
+`project init FILE [--dir DIR] [--cpu 68000|68010|68020]`: creates `FILE.fdproj/` (or `DIR`): `project.toml`
+(format, the binary's file name, size, SHA-256 and quick hash, the tool version, and `cpu = "68000"` or
+`cpu = "68010"` when `--cpu` names that model for an m68k image: nothing for the default model or for another image), an empty
 `annotations.jsonl`, `types.h` (a comment) and `AGENTS.md` (the format and the commands, with
-examples on this binary). Refuses a directory that holds a project.
+examples on this binary). Refuses a directory that holds a project. The model stored is the one every
+later command reads the image with, `serve` and `mcp` included (see `--cpu` above).
 
 `project check FILE [--json] [--project DIR] [--force]`: every finding about the project against
 the binary, one per line, `file:line[:column]: level [code]: message` (codes in PROJECT.md section
@@ -384,7 +400,7 @@ of the image is most of it; the class model is not built).
 
 ## export
 
-`export FILE --out PATH [--cpu 68000|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses]
+`export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses]
 [--no-unthread]`:
 every function (or those whose name contains `SUBSTR`, case-insensitive). A selection's texts
 follow `decompile`'s rule: the full export's (the whole program analysed, only the selection
@@ -623,7 +639,7 @@ information is never used by these commands except where `--pdb`/`--truth` names
 
 ## recomp
 
-`recomp FILE --out PATH.c [--cpu 68000|68020] [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]`: the C of every function of an m68k image (RECOMP.md):
+`recomp FILE --out PATH.c [--cpu 68000|68010|68020] [--embed-image] [--function-table] [--hooks FILE] [--fd-dir DIR] [--jobs N]`: the C of every function of an m68k image (RECOMP.md):
 the runtime header, one `static void f_<hex>(fd_state *)` per function and `fd_dispatch`. The
 memory and the other hooks are the program's that embeds the file; `--embed-image` also writes the
 image's initial memory, relocations applied (`fd_segments`, `fd_num_segments`, `fd_entry`), so that the
@@ -636,8 +652,9 @@ from and their hash (`fd_functions`, `fd_code_ranges`, `fd_num_functions`), for 
 memory holds code that changes (RECOMP.md, *A host that is a machine*). `FILE` may be an Amiga
 memory snapshot (IMAGE.md). Prints the number of
 functions and bytes, and each operation not translated (`fd_unknown` in the C) on stderr. Other
-instruction sets are refused. `--cpu 68000` is for the binaries of a 68000 machine (an A500): a word
-the 68000 does not have becomes `fd_trap(s, address, "illegal")` at the address of its operation word
+instruction sets are refused. `--cpu 68000` is for the binaries of a 68000 machine (an A500) and `--cpu 68010` for those of a
+68010 (the 68000 and `movec`, `moves`, `rtd`, `bkpt`, `move from CCR`): a word
+the CPU does not have becomes `fd_trap(s, address, "illegal")` at the address of its operation word
 (`"line_f"` for a line F word, `"line_a"` for a line A word), once for each such word a path reaches,
 and the rest of the function is translated; a branch to an odd address is `fd_trap(.., "address")`
 where it is taken. The default, `--cpu 68020`, keeps every such word as the instruction it is (a line A
@@ -645,7 +662,7 @@ word stays an unresolved jump).
 
 ## selfcheck
 
-`selfcheck FILE [--cpu 68000|68020] [--sample N] [--seeds N] [--no-unthread] [--profile]`: the checked pipeline over every function, or over a
+`selfcheck FILE [--cpu 68000|68010|68020] [--sample N] [--seeds N] [--no-unthread] [--profile]`: the checked pipeline over every function, or over a
 deterministic sample of N (the functions with the smallest hash of their address): the IR
 verifier after lifting, after SSA construction, after simplification and after the analysis; the
 equivalence of the lifted and the optimized IR in the interpreter on `--seeds` random states

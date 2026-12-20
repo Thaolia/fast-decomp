@@ -7,6 +7,7 @@
 //! emitter's facts and the headers, never the IR, a `Summary` or discovery.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use fd_core::Va;
@@ -15,7 +16,7 @@ use fd_emit::ParamLoc;
 use fd_image::Image;
 use fd_ir::{AbiDesc, RegId};
 use fd_project::ctype::{EnumId, RecordId, Scalar, Signature, Type, TypeId, TypeStore};
-use fd_project::{Level, Problem, Project, Prop, Subject, Typed};
+use fd_project::{Level, Meta, Problem, Project, Prop, Subject, Typed};
 
 /// One argument location a signature's parameter takes (a structure passed by value in two
 /// registers takes two).
@@ -118,6 +119,73 @@ pub(crate) fn open(
         )));
     }
     Ok(Some((project, !same)))
+}
+
+/// The CPU model `meta` stores for the image in `dir`: the default when it stores none; an error
+/// naming `project.toml` when the value is no model.
+fn stored_model(meta: &Meta, dir: &Path) -> Result<fd_m68k::Model, String> {
+    match &meta.cpu {
+        None => Ok(fd_m68k::Model::default()),
+        Some(text) => text.parse().map_err(|e: fd_m68k::UnknownModel| {
+            format!("{}: `cpu`: {e}", dir.join(fd_project::META_FILE).display())
+        }),
+    }
+}
+
+/// The CPU model of the project in `dir` (`project.toml`, key `cpu`): what a command that opens the
+/// image reads it with unless the command line says otherwise.
+pub fn project_cpu_model(dir: &Path) -> Result<fd_m68k::Model, String> {
+    let meta = fd_project::read_meta(dir).map_err(|e| e.to_string())?;
+    stored_model(&meta, dir)
+}
+
+/// What `project.toml` stores of the model `model` the session reads `image` with: nothing for
+/// the default model and for an image that has no models.
+pub fn project_cpu_key(image: &Image, model: fd_m68k::Model) -> Option<String> {
+    (image.abi() == fd_image::Abi::AmigaOs && model != fd_m68k::Model::default())
+        .then(|| model.name().to_string())
+}
+
+/// Refuses a project (`meta`, in `dir`) that stores another CPU model than the one `model` the
+/// session reads `image` with: a project's names and signatures are those of the functions one
+/// model finds. A value that is no model is refused for every image; only an m68k image has a
+/// model to differ in (`--cpu` is ignored for the others).
+pub(crate) fn check_model(
+    image: &Image,
+    model: fd_m68k::Model,
+    meta: &Meta,
+    dir: &Path,
+) -> Result<(), String> {
+    let stored = stored_model(meta, dir)?;
+    if stored == model || image.abi() != fd_image::Abi::AmigaOs {
+        return Ok(());
+    }
+    let stored_text = match &meta.cpu {
+        Some(_) => format!("CPU model {stored}"),
+        None => format!("no CPU model (the default, {stored})"),
+    };
+    Err(format!(
+        "{}: the project stores {stored_text}, but the image is read as {model} (--cpu): leave --cpu out to read it as the project does, or pass --no-project to read the image without the project",
+        dir.join(fd_project::META_FILE).display()
+    ))
+}
+
+/// [`check_model`] for the project `options` name, before the image is analysed (a project that
+/// cannot be read is reported by [`open`]).
+pub(crate) fn check_options_model(image: &Image, options: &crate::Options) -> Result<(), crate::Error> {
+    let meta;
+    let (meta, dir) = match (&options.project, &options.project_dir) {
+        (Some(project), _) => (&project.meta, project.dir.as_path()),
+        (None, Some(dir)) => match fd_project::read_meta(dir) {
+            Ok(read) => {
+                meta = read;
+                (&meta, dir.as_path())
+            }
+            Err(_) => return Ok(()),
+        },
+        (None, None) => return Ok(()),
+    };
+    check_model(image, options.cpu_model, meta, dir).map_err(crate::Error::Project)
 }
 
 /// The C ABI of an image's code.

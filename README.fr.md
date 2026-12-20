@@ -248,8 +248,8 @@ mesures : [BENCHMARK.md](docs/BENCHMARK.md).
 - Du pseudo-code, pas du source qui se recompile ; pour les images m68k, la commande `recomp` émet du
   C qui s'exécute (une fonction par fonction, la mémoire est celle du programme hôte ; avec `--fd-dir`,
   les appels de bibliothèque que les fichiers `.fd` nomment atteignent un point d'accroche de l'hôte par
-  nom de bibliothèque et de fonction : [RECOMP.md](docs/internals/RECOMP.md) ; `--cpu 68000` lit un
-  binaire de 68000 : les mots que le 68000 n'a pas deviennent `fd_trap(s, adresse, "illegal")`
+  nom de bibliothèque et de fonction : [RECOMP.md](docs/internals/RECOMP.md) ; `--cpu 68000` ou `--cpu 68010` lit un
+  binaire de 68000 ou de 68010 : les mots que le processeur n'a pas deviennent `fd_trap(s, adresse, "illegal")`
   (`"line_f"`, `"line_a"` pour les lignes F et A, `"address"` pour un branchement à une adresse impaire),
   [M68K.md](docs/internals/M68K.md)).
 - Les gestionnaires d'exceptions C++ sont des fonctions séparées, pas des `try`/`catch` dans leur

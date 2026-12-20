@@ -1368,3 +1368,42 @@ fn the_harness_sees_a_wrong_call() {
     eprintln!("mutation `function called by name is another`: {} mismatching runs", outcome.mismatches);
     assert!(outcome.mismatches > 0, "the harness did not see a call to another function");
 }
+
+// ---- the 68010 model ----
+
+/// The fixtures read as a 68010: its own words (`move from CCR`, `movec`, `moves`, `rtd`, `bkpt`) run
+/// the same in C and in the IR, the words of the 68020 end in a trap of kind `illegal` on both sides.
+#[test]
+fn fixture_functions_run_in_c_as_the_interpreter_runs_the_ir_with_the_68010_model() {
+    fixtures_run_alike(CpuModel::M68010);
+}
+
+/// Every instruction shape alone in a function, read as a 68010.
+#[test]
+fn single_instructions_run_in_c_as_the_interpreter_runs_the_ir_with_the_68010_model() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let (session, texts) = instruction_session(CpuModel::M68010, &|_| true);
+    let outcome =
+        check(&session, "instructions-68010", 32, &|va| texts.get(&va).cloned().unwrap_or_default());
+    report(&outcome, "single instructions, 68010 model");
+    assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
+    assert!(outcome.functions >= 800, "{}", outcome.summary("instructions"));
+    assert!(outcome.ends.get("trap").copied().unwrap_or(0) > 0, "{}", outcome.summary("instructions"));
+}
+
+/// The sequences, read as a 68010.
+#[test]
+fn instruction_sequences_run_in_c_as_the_interpreter_runs_the_ir_with_the_68010_model() {
+    if !fd_testkit::cc::cc_available() {
+        eprintln!("skipped: no host cc");
+        return;
+    }
+    let (session, texts) = sequence_session(CpuModel::M68010, 3000);
+    let outcome = check(&session, "sequences-68010", 24, &|va| texts.get(&va).cloned().unwrap_or_default());
+    report(&outcome, "instruction sequences, 68010 model");
+    assert_eq!(outcome.mismatches, 0, "{}", outcome.lines.join("\n"));
+    assert!(outcome.functions >= 500, "{}", outcome.summary("sequences"));
+}

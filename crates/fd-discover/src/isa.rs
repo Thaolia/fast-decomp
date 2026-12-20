@@ -79,12 +79,23 @@ pub(crate) trait Cursor {
     fn odd_branch(&self) -> bool {
         false
     }
+    /// Whether the instruction just decoded holds a word that the family refuses or reads another
+    /// way, and that the CPU model reads as it is (the m68k's 68000 and 68010 models: an index
+    /// extension word with bit 8 or a scale set, which only the 68020 gives a meaning; no program
+    /// for the model contains one). The instruction is valid for the model, so a path that
+    /// reaches it goes on; for a candidate it is evidence of data (`suspicious`), and a probe
+    /// stops before it, as it does at a word the family refuses, so that the data is not
+    /// swept into the function that follows it.
+    fn data_word(&self) -> bool {
+        false
+    }
     /// After [`step`](Cursor::step) returned [`Flow::Invalid`]: when the CPU takes an exception at
     /// the word (the m68k's 68000 model: line A, and the line F words nothing decodes), steps over
     /// it as a two-byte trap, marks it suspicious, and returns its length. The explorer uses it
-    /// for the word that starts a path or a function, which would otherwise have no block; the
-    /// scans of the gaps and pointers do not (their candidates stop at the word as at any invalid
-    /// word, and where they resume is what it always was).
+    /// for the word wherever it stands in a path (it starts a path, which would otherwise have no
+    /// block, or ends the block of the instructions before it); the scans of the gaps and
+    /// pointers do not (their candidates stop at the word as at any invalid word, and where they
+    /// resume is what it always was).
     fn step_over_exception(&mut self) -> Option<u32> {
         None
     }

@@ -956,3 +956,121 @@ fn a_68000_reads_a_scaled_index_unscaled() {
         assert_eq!((status, text.as_str()), (0, want), "{model}");
     }
 }
+
+// ---- the CPU model: a 68010 ----
+
+/// `cpu68010` holds what the 68010 has over the 68000 (`move from CCR`, `movec` of the function
+/// codes, the vector base and the user stack pointer, `moves`, `rtd`, `bkpt`), words of the 68020 it
+/// lacks, a control register of the 68020, a scaled index and a `$FF` branch. Read as a 68010 the
+/// first group runs and the second is one trap of kind `illegal` at the operation word, as on a
+/// 68000, where the first group is `illegal` too.
+#[test]
+fn a_68010_runs_what_it_added_and_traps_on_what_the_68020_added() {
+    let session = open_for("cpu68010", CpuModel::M68010);
+    let c = session.recompile().expect("recompile").c;
+    let at = |name: &str| symbol(&session, name);
+    assert!(!c.contains("fd_unknown(s, 0x"), "everything the 68010 has is translated");
+    // `unpk` in `mid`, `bfextu` in `head`, the register of the 68020 in `creg`, and the five words of
+    // `many`: extb, mul.l, cas, tst.w a0, link.l.
+    let many = at("_many");
+    let found = illegal_traps(&c);
+    for want in [at("_mid") + 8, at("_head") + 10, at("_creg") + 6] {
+        assert_eq!(found.iter().filter(|&&va| va == want).count(), 1, "{want:#x} in {found:x?}");
+    }
+    assert_eq!(found.iter().filter(|&&va| (many..many + 0x40).contains(&va)).count(), 5, "{found:x?}");
+    assert_eq!(found.len(), 8, "one trap for each word of the 68020, none for the 68010's: {found:x?}");
+    assert_eq!(traps_of_kind(&c, "bp"), [at("_brk") + 8], "bkpt");
+    assert_eq!(traps_of_kind(&c, "line_a"), [at("_linea") + 6]);
+    assert_eq!(traps_of_kind(&c, "line_f"), [at("_linef") + 6]);
+    assert_eq!(traps_of_kind(&c, "address"), [at("_wide") + 4]);
+
+    let call = |name: &str, arguments: &str| {
+        format!("printf(\"{name} %d\\n\", (int)CALL({:#x}, {arguments}));", at(name))
+    };
+    let Some((status, text)) = run_status(
+        &c,
+        &format!(
+            r#"
+        {ten21} {ten5}
+        {brk0}
+        {mid0} {head3}
+        {many99} {plain}
+        fd_store(&st, 0x201004, 4, 5); fd_store(&st, 0x201008, 4, 7);
+        fd_store(&st, 0x201010, 4, 100); fd_store(&st, 0x201014, 4, 200);
+        printf("scaled %d\n", (int)CALL({scaled:#x}, 0x201000, 4));
+        uint64_t top = st.r[SP];
+        push(7); push(0xdead0000u);
+        fd_dispatch(&st, {ret:#x});
+        printf("ret %d sp %s\n", (int)st.r[D0], st.r[SP] == top ? "popped" : "not popped");
+        CALL({brk:#x}, 1);
+        printf("not reached\n");
+        "#,
+            ten21 = call("_ten", "21"),
+            ten5 = call("_ten", "5"),
+            brk0 = call("_brk", "0"),
+            mid0 = call("_mid", "0"),
+            head3 = call("_head", "3"),
+            many99 = call("_many", "99"),
+            plain = call("_plain", "7"),
+            scaled = at("_scaled"),
+            ret = at("_ret"),
+            brk = at("_brk"),
+        ),
+    ) else {
+        return;
+    };
+    // ten(21): 21 + (21 & 7) = 26, then 26 + (26 & 7) = 28 through the function codes, and the
+    // value goes through the stack by `moves`. The scaled index is read unscaled: 5 + 7.
+    assert_eq!(status, 3, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "_ten 28\n_ten 12\n_brk 9\n_mid 1\n_head 4\n_many 99\n_plain 21\nscaled 12\nret 10 sp popped\ntrap bp at {:x}\n",
+            at("_brk") + 8
+        )
+    );
+    // Each word of the 68020 traps at its own address, with its kind.
+    for (function, argument, kind, offset) in [
+        ("_mid", 5, "illegal", 8),
+        ("_head", -1, "illegal", 10),
+        ("_creg", 1, "illegal", 6),
+        ("_linea", 0, "line_a", 6),
+        ("_linef", 0, "line_f", 6),
+        ("_wide", 0, "address", 4),
+    ] {
+        let Some((status, text)) = run_status(&c, &format!("CALL({:#x}, {argument});", at(function))) else {
+            return;
+        };
+        assert_eq!(
+            (status, text.trim()),
+            (3, format!("trap {kind} at {:x}", at(function) + offset).as_str()),
+            "{function}({argument})"
+        );
+    }
+    for argument in 1..=5 {
+        let Some((status, text)) = run_status(&c, &format!("CALL({many:#x}, {argument});")) else { return };
+        let va =
+            text.trim().strip_prefix("trap illegal at ").and_then(|hex| u64::from_str_radix(hex, 16).ok());
+        assert!(status == 3 && va.is_some_and(|va| found.contains(&va)), "many({argument}): {text}");
+    }
+
+    // As a 68000 the same bytes trap on the 68010's words too: the first instruction of `ten`
+    // that a 68010 added, `rtd`, `bkpt`.
+    let session = open_for("cpu68010", CpuModel::M68000);
+    let c = session.recompile().expect("recompile").c;
+    let found = illegal_traps(&c);
+    for want in [at("_ten") + 4, at("_ret") + 6, at("_brk") + 8, at("_creg") + 6] {
+        assert_eq!(found.iter().filter(|&&va| va == want).count(), 1, "{want:#x} in {found:x?}");
+    }
+    assert!(traps_of_kind(&c, "bp").is_empty());
+    let Some((status, text)) = run_status(&c, &format!("CALL({:#x}, 21);", at("_ten"))) else { return };
+    assert_eq!((status, text.trim()), (3, format!("trap illegal at {:x}", at("_ten") + 4).as_str()));
+    let Some((status, text)) = run_status(&c, &format!("CALL({:#x}, 1);", at("_brk"))) else { return };
+    assert_eq!((status, text.trim()), (3, format!("trap illegal at {:x}", at("_brk") + 8).as_str()));
+
+    // The family reads the 68010's words as they are and has no trap kind of the models.
+    let family = open_for("cpu68010", CpuModel::M68020Plus).recompile().expect("recompile").c;
+    for kind in ["illegal", "line_a", "line_f", "address"] {
+        assert!(!family.contains(&format!("\"{kind}\"")), "{kind}");
+    }
+}

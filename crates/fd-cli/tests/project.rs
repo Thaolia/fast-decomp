@@ -120,6 +120,7 @@ fn run_agents_md(dir: &Path, binary: &str) {
         size: 0,
         sha256: "00".repeat(32),
         quick_hash: "0".repeat(16),
+        cpu: None,
         created_by: "test".into(),
     };
     let abi = fd_project::ctype::Abi::SysV;

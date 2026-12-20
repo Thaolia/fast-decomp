@@ -165,18 +165,21 @@ pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, 
             driver.run(options);
             Ok(driver.finish())
         }
-        Arch::M68k => match options.m68k_model {
-            fd_m68k::Model::M68020Plus => {
-                let mut driver = driver::Driver::<m68k::M68k<false>>::new(image, options);
-                driver.run(options);
-                Ok(driver.finish())
+        Arch::M68k => {
+            // One driver type for each CPU model: its decodes are functions with no state.
+            macro_rules! run {
+                ($cpu:expr) => {{
+                    let mut driver = driver::Driver::<m68k::M68k<{ $cpu }>>::new(image, options);
+                    driver.run(options);
+                    Ok(driver.finish())
+                }};
             }
-            fd_m68k::Model::M68000 => {
-                let mut driver = driver::Driver::<m68k::M68k<true>>::new(image, options);
-                driver.run(options);
-                Ok(driver.finish())
+            match options.m68k_model {
+                fd_m68k::Model::M68020Plus => run!(m68k::model_number(fd_m68k::Model::M68020Plus)),
+                fd_m68k::Model::M68000 => run!(m68k::model_number(fd_m68k::Model::M68000)),
+                fd_m68k::Model::M68010 => run!(m68k::model_number(fd_m68k::Model::M68010)),
             }
-        },
+        }
         arch => Err(DiscoverError::UnsupportedArch(arch)),
     }
 }

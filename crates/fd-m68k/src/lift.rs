@@ -158,6 +158,7 @@ pub fn lift<'c>(
         resolver: options.resolver,
         volatile: options.volatile,
         insn: None,
+        model: options.model,
         dynamic: [None, None],
         selector: None,
     };
@@ -222,6 +223,8 @@ pub(crate) struct Lifter<'f, 's, 'r> {
     pub(crate) volatile: &'r [(u64, u64)],
     /// The instruction being lifted.
     pub(crate) insn: Option<Insn>,
+    /// The CPU model the code is for (`LiftOptions::model`).
+    pub(crate) model: Model,
     /// Its operands that are read from memory (`fields.rs`).
     pub(crate) dynamic: [Option<crate::fields::Field>; 2],
     /// The selector of the block's jump table, captured at the instruction that loads the entry.
@@ -602,11 +605,12 @@ impl Lifter<'_, '_, '_> {
     /// those lines.
     fn fault_trap(&mut self, at: Va, fault: Fault) {
         let (kind, what) = match fault {
-            Fault::Illegal => {
-                (TrapKind::Illegal, "not a 68000 instruction: lifted as an illegal-instruction trap")
-            }
-            Fault::LineA => (TrapKind::LineA, "a line A word: lifted as a line A trap"),
-            Fault::LineF => (TrapKind::LineF, "a line F word: lifted as a line F trap"),
+            Fault::Illegal => (
+                TrapKind::Illegal,
+                format!("not a {} instruction: lifted as an illegal-instruction trap", self.model),
+            ),
+            Fault::LineA => (TrapKind::LineA, "a line A word: lifted as a line A trap".to_string()),
+            Fault::LineF => (TrapKind::LineF, "a line F word: lifted as a line F trap".to_string()),
         };
         self.diag(Diagnostic::warning(DiagCode::InvalidInstruction, Some(at)).with_message(what));
         self.b.set_va(at);

@@ -133,6 +133,16 @@ default model, `--cpu 68020`, the C is what it was before the option existed. Th
 fixture `cpumodel` both ways; `recomp_diff.rs` compares C and IR for the fixtures, the single
 instructions and the sequences with the 68000 model too (the harness compares the kind of every trap).
 
+`--cpu 68010` is the 68000 plus what the 68010 added: `movec` (the vector base, the user stack pointer
+and the function codes: translated, as moves of registers of the state), `moves` (a `move` of the
+memory, the IR has no function codes), `rtd`, `move from CCR` and `bkpt` (`fd_trap(.., "bp")`) are
+translated, and everything the 68020 added is `fd_trap(.., "illegal")` as on the 68000, the other
+control registers of `movec` (the cache and MMU ones) included. The C has no supervisor mode and no
+exception frame, so the 68010's differences there are the host's: the privilege violation of `move
+from SR` in user mode, and the frame an exception pushes (the 68010 has a format and vector word the
+68000 has not, and `rte` pops it): `fd_system` and `fd_trap` tell the host what the instruction is, and it
+builds the frame its CPU builds (M68K.md, *The 68010 model*).
+
 ## What the embedder provides
 
 | Hook | Called for |

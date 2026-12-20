@@ -130,6 +130,7 @@ fn project_dir(name: &str, binary: &Path) -> (PathBuf, PathBuf, PathBuf) {
         size: data.len() as u64,
         sha256: fd_project::sha256::hex(&data),
         quick_hash: fd_project::quick_hash(&data),
+        cpu: None,
         created_by: "test".into(),
     };
     let proj = dir.join("prog.fdproj");

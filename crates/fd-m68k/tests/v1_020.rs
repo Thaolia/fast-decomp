@@ -9,6 +9,7 @@
 //! FD_V1020_FILTER=bfins FD_V1020_SHOW=2 cargo test -p fd-m68k --test v1_020 -- --nocapture
 //! FD_V1020_ALL=1 cargo test --release -p fd-m68k --test v1_020            # every opword, not only the 68020 forms
 //! FD_V1020_CPU=68030 cargo test --release -p fd-m68k --test v1_020        # 68030 or 68040 instead
+//! cargo test --release -p fd-m68k --test v1_020 every_68010 -- --nocapture  # the 68010 model against a 68010
 //! FD_V1020_FPU_SHOW=3 cargo test --release -p fd-m68k --test v1_020 -- --nocapture  # a line per kind of FPU mismatch
 //! ```
 //!
@@ -32,8 +33,8 @@ use fd_ir::{
 };
 use fd_ir::{EventKind, Interp};
 use fd_m68k::{
-    Base, CodeSlice, Ea, Flow, ISA, Insn, LiftOptions, LiftScratch, Op, Operand, Size, decode, lift, op_name,
-    write_insn,
+    Base, CodeSlice, Ea, Flow, ISA, Insn, LiftOptions, LiftScratch, Model, Op, Operand, Size, decode,
+    decode_for, lift, op_name, write_insn,
 };
 use m68k::fpu::FloatX80;
 use m68k::{AddressBus, CpuCore, CpuType, StepResult};
@@ -48,6 +49,10 @@ const CF: RegId = RegId(20);
 const SR_SYS: RegId = RegId(21);
 const USP: RegId = RegId(22);
 const VBR_REG: RegId = RegId(25);
+const SFC_REG: RegId = RegId(27);
+const DFC_REG: RegId = RegId(28);
+/// The function code registers both sides start from.
+const FUNCTION_CODES: (u32, u32) = (5, 3);
 const FP0: RegId = RegId(30);
 /// `fpcr`, `fpsr`, `fpiar`.
 const FPCR: RegId = RegId(38);
@@ -163,7 +168,9 @@ fn fix_word(opword: u16, k: usize, word: u16, rng: &mut Rng) -> u16 {
             }
             w
         }
-        (0x4e7a | 0x4e7b, 0) => word & 0xf000 | [0x800, 0x801][(rng.u32() & 1) as usize],
+        // moves: a register and the direction; the PRM fixes the other bits at zero.
+        (0x0e00..=0x0eff, 0) => word & 0xf800,
+        (0x4e7a | 0x4e7b, 0) => word & 0xf000 | [0x800, 0x801, 0x000, 0x001][(rng.u32() & 3) as usize],
         // fmovem and fmove of control registers: a list of data registers (bits 15 and 14 set, the
         // direction in bit 13, the mode in bits 12 and 11, the mask in the low byte) or of control
         // registers (bit 15, the direction, the list in bits 12 to 10, at least one).
@@ -297,6 +304,9 @@ struct State {
     usp: u32,
     /// The vector base register.
     vbr: u32,
+    /// The function code registers.
+    sfc: u32,
+    dfc: u32,
     /// The FPU data registers (sign and exponent, mantissa) and `fpcr`, `fpsr`, `fpiar`.
     fp: [(u16, u64); 8],
     fpctl: [u32; 3],
@@ -413,6 +423,8 @@ struct V1 {
     /// One core per processor model used (a 68020 unless the instruction needs a 68040).
     cores: BTreeMap<u32, Box<CpuCore>>,
     cpu: CpuType,
+    /// The CPU model the lifter and the decoder follow: the 68010's for a 68010, else the family.
+    model: Model,
     bus: Bus,
     /// Number of cases the emulator ran: the page of the next case alternates with it.
     cpu_runs: u32,
@@ -441,6 +453,7 @@ impl V1 {
             memory: Memory::new(0),
             cores: BTreeMap::new(),
             cpu,
+            model: if cpu == CpuType::M68010 { Model::M68010 } else { Model::M68020Plus },
             bus: Bus { mem: Memory::new(0), written: BTreeSet::new(), vbr: VBR },
             cpu_runs: 0,
         }
@@ -457,6 +470,10 @@ impl V1 {
         b.begin(va(start));
         let mut traps = Vec::new();
         match insn.flow {
+            // Discovery ends a block at a breakpoint: the lifter makes it a trap.
+            Flow::Next if insn.op == Op::Bkpt => {
+                b.block(va(start), va(end), BlockEnd::Trap);
+            }
             Flow::Next => {
                 let block = b.block(va(start), va(end), BlockEnd::Fallthrough);
                 b.edge(block, EdgeKind::Fallthrough, va(end));
@@ -522,7 +539,7 @@ impl V1 {
                 &self.graph,
                 &code,
                 &TRANSPARENT,
-                &LiftOptions::default(),
+                &LiftOptions { model: self.model, ..LiftOptions::default() },
                 &mut self.func,
                 &mut self.scratch,
             );
@@ -562,6 +579,8 @@ impl V1 {
         regs.set_u64(SR_SYS, u64::from(SR_HIGH));
         regs.set_u64(USP, u64::from(USER_STACK));
         regs.set_u64(VBR_REG, u64::from(case.vbr));
+        regs.set_u64(SFC_REG, u64::from(FUNCTION_CODES.0));
+        regs.set_u64(DFC_REG, u64::from(FUNCTION_CODES.1));
         for (i, &(sign_exp, mantissa)) in case.fp.iter().enumerate() {
             let reg = RegId(FP0.0 + i as u16);
             let ty = regs.get(reg).ty();
@@ -593,6 +612,8 @@ impl V1 {
             regs: [0; 16],
             usp: 0,
             vbr: 0,
+            sfc: 0,
+            dfc: 0,
             fp: [(0, 0); 8],
             fpctl: [0; 3],
             ccr: 0,
@@ -602,6 +623,8 @@ impl V1 {
         };
         state.usp = out[USP.index()].low_u64() as u32;
         state.vbr = out[VBR_REG.index()].low_u64() as u32;
+        state.sfc = out[SFC_REG.index()].low_u64() as u32;
+        state.dfc = out[DFC_REG.index()].low_u64() as u32;
         for i in 0..8 {
             let value = out[FP0.index() + i];
             state.fp[i] = (value.lshr(64).low_u64() as u16, value.low_u64());
@@ -684,6 +707,8 @@ impl V1 {
         let core = self.cores.entry(model as u32).or_insert_with(|| {
             let mut core = Box::new(CpuCore::new());
             core.set_cpu_type(model);
+            // The IR has 32-bit addresses; the 68000 and 68010 packages have a 24-bit bus.
+            core.address_mask = 0xffff_ffff;
             core
         });
         let bus = &mut self.bus;
@@ -701,6 +726,7 @@ impl V1 {
         core.dar = case.regs;
         core.set_usp(USER_STACK);
         core.vbr = case.vbr;
+        (core.sfc, core.dfc) = FUNCTION_CODES;
         core.last_exception_vector = None;
         for (i, &(sign_exp, mantissa)) in case.fp.iter().enumerate() {
             core.fpr[i] = FloatX80 { mantissa, sign_exp };
@@ -714,6 +740,8 @@ impl V1 {
             regs: core.dar,
             usp: core.get_usp(),
             vbr: core.vbr,
+            sfc: core.sfc,
+            dfc: core.dfc,
             fp: core.fpr.map(|f| (f.sign_exp, f.mantissa)),
             fpctl: [core.fpcr, core.fpsr, core.fpiar],
             ccr: core.get_ccr() & 0x1f,
@@ -747,13 +775,23 @@ impl V1 {
                 frame = Some(vector);
             }
             (StepResult::IllegalInstruction { .. }, _) => state.trap = Some(TrapKind::InvalidOpcode),
+            // The core stops at a breakpoint without taking the exception (the 68010 and later run
+            // a breakpoint acknowledge cycle, then the illegal-instruction exception).
+            (StepResult::Breakpoint { .. }, _) => state.trap = Some(TrapKind::Breakpoint),
             (StepResult::FlineTrap { .. }, _) => return CpuEnd::Skip("line F"),
             (other, _) => return CpuEnd::Other(format!("{other:?}")),
         }
         if let Some(vector) = frame {
-            // The group 2 frame of a 68020: SR, the next PC, the format word, the address of the
-            // instruction. The IR stops before it: the condition codes it holds are those
-            // stacked, and the frame is not a write of the instruction.
+            // The stacked PC must be the next instruction. The group 2 frame of a 68020 is SR, the next
+            // PC, the format word and the address of the instruction (12 bytes); the 68010's is SR,
+            // the next PC and the format and vector word (8 bytes, format 0). The IR stops before
+            // it: the condition codes it holds are those stacked, and the frame is not a write of
+            // the instruction.
+            let (frame_len, format) = if self.cpu == CpuType::M68010 {
+                (8, (vector as u16) << 2)
+            } else {
+                (12, 0x2000 | (vector as u16) << 2)
+            };
             let sp = state.regs[15];
             let mut bytes = [0u8; 12];
             for (i, byte) in bytes.iter_mut().enumerate() {
@@ -761,13 +799,19 @@ impl V1 {
             }
             let word = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
             let stacked_pc = u32::from(word(2)) << 16 | u32::from(word(4));
-            if word(6) != 0x2000 | (vector as u16) << 2 || stacked_pc != end {
-                return CpuEnd::Other(format!("an unexpected exception frame {bytes:02x?}"));
+            // A 68010 that faults at an odd address pushes its 29-word format $8 frame.
+            if self.cpu == CpuType::M68010 && word(6) >> 12 == 8 {
+                return CpuEnd::Skip("address error");
+            }
+            if word(6) != format || stacked_pc != end {
+                return CpuEnd::Other(format!(
+                    "an unexpected exception frame for vector {vector} at {sp:08x} (next pc {end:08x}): {bytes:02x?}"
+                ));
             }
             state.ccr = bytes[1] & 0x1f;
-            state.regs[15] = sp.wrapping_add(12);
+            state.regs[15] = sp.wrapping_add(frame_len);
             state.pc = 0;
-            bus.written.retain(|&at| at.wrapping_sub(sp) >= 12);
+            bus.written.retain(|&at| at.wrapping_sub(sp) >= frame_len);
         }
         if let Some(vector) = fp_frame {
             // The frame size depends on the processor and on when the exception came: only its
@@ -2142,6 +2186,11 @@ fn every_68020_form_against_m68k() {
         fpu_families(&mut report, &mut v1, &mut rng, variants);
     }
     std::panic::set_hook(hook);
+    finish(report);
+}
+
+/// Prints the report of a sweep and fails on a mismatch, or on an exact operation never checked.
+fn finish(report: Report) {
     println!(
         "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}  skipped",
         "op", "checked", "trapped", "v set", "z set", "c set", "unknown", "errors"
@@ -2193,6 +2242,60 @@ fn every_68020_form_against_m68k() {
         report.errors.join("\n")
     );
     assert!(unchecked.is_empty(), "exact operations never checked: {unchecked:?}");
+}
+
+/// The 68010 model against a 68010 (the `m68k` crate): every opword the model decodes, with random
+/// extension words and random states, lifted with `Model::M68010`, run in the IR interpreter and
+/// compared with the emulator: everything the 68000 model accepts, and what the 68010 adds
+/// (`movec` of the function codes, the user stack pointer and the vector base, `moves`, `rtd`,
+/// `bkpt`, `move from CCR`). The 68000 words are also compared with r68k (`v1.rs`).
+#[test]
+fn every_68010_form_against_m68k() {
+    let variants: u32 = std::env::var("FD_V1020_VARIANTS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    let filter = std::env::var("FD_V1020_FILTER").ok();
+    let mut v1 = V1::new(CpuType::M68010);
+    let mut rng = Rng(0x68010);
+    let mut report = Report {
+        show: std::env::var("FD_V1020_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        ..Report::default()
+    };
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for opword in 0..=0xffffu16 {
+        for _ in 0..variants {
+            let base = v1.base();
+            let pc = base + PC_OFFSET;
+            let mut bytes = opword.to_be_bytes().to_vec();
+            for k in 0..12 {
+                let word = rng.ext();
+                bytes.extend(fix_word(opword, k, word, &mut rng).to_be_bytes());
+            }
+            let Ok(insn) = decode_for(Model::M68010, &bytes, pc) else { continue };
+            bytes.truncate(usize::from(insn.len));
+            if filter.as_deref().is_some_and(|f| f != op_name(insn.op)) {
+                break;
+            }
+            // A branch to an odd address is an address error on a 68010 (a trap of kind `address` in
+            // the IR); the emulator takes it at the next fetch, which one step does not run.
+            if matches!(insn.op, Op::Bra | Op::Bsr | Op::Bcc)
+                && matches!(insn.ops[0], Operand::Target(t) if t & 1 != 0)
+            {
+                report
+                    .skip(family(&insn), "branch to an odd address (the emulator faults at the next fetch)");
+                continue;
+            }
+            let vbr = if insn.op == Op::Movec { rng.u32() & !3 } else { VBR };
+            let mut regs = [0u32; 16];
+            for r in &mut regs {
+                *r = rng.reg();
+            }
+            regs[15] &= !1;
+            let case = Case::random(&mut rng, insn, bytes, regs, vbr);
+            report.check(&mut v1, &case, base);
+        }
+    }
+    std::panic::set_hook(hook);
+    finish(report);
 }
 
 /// The open question of `link a7`, as a test that fails while the two oracles disagree: V1 (r68k, a

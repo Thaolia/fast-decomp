@@ -1398,7 +1398,8 @@ impl Server {
         if self.dir.join(fd_project::META_FILE).exists() {
             return Err(bad("project-exists", format!("{} already holds a project", self.dir.display())));
         }
-        let data = self.session().image().data();
+        let session = self.session();
+        let data = session.image().data();
         let meta = fd_project::Meta {
             format: fd_project::FORMAT,
             binary: Path::new(&self.file)
@@ -1408,6 +1409,7 @@ impl Server {
             size: data.len() as u64,
             sha256: fd_project::sha256::hex(data),
             quick_hash: fd_project::quick_hash(data),
+            cpu: fd_pipeline::project_cpu_key(session.image(), session.cpu_model()),
             created_by: format!("fast-decomp {}", env!("CARGO_PKG_VERSION")),
         };
         Project::create(&self.dir, &meta)

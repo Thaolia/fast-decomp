@@ -1,6 +1,6 @@
 //! Decodes one instruction per input line: `ADDRESS HEXBYTES` (hexadecimal, no prefix); prints
 //! `LEN<TAB>TEXT`, or `invalid` / `truncated`. Used by `scripts/m68k_oracle.py`, which compares the
-//! family's decoder: the CPU model is the family's unless the first argument is `68000`.
+//! family's decoder: the CPU model is the family's unless the first argument is `68000` or `68010`.
 
 use std::io::{BufRead, Write};
 

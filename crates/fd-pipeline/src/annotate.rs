@@ -146,6 +146,7 @@ pub fn input_line(label: String, line: &str) -> AnnotateInput {
 pub fn read_project(session: &Session, dir: &Path, force: bool) -> Result<(Project, bool), String> {
     let abi = crate::project::abi_of(session.image());
     let project = Project::load(dir, abi).map_err(|e| e.to_string())?;
+    crate::project::check_model(session.image(), session.cpu_model(), &project.meta, dir)?;
     let data = session.image().data();
     let same =
         data.len() as u64 == project.meta.size && fd_project::quick_hash(data) == project.meta.quick_hash;

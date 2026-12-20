@@ -67,18 +67,20 @@ pub(crate) fn cmd_init(args: &Args) -> Result<ExitCode, Failure> {
         size: data.len() as u64,
         sha256: fd_project::sha256::hex(data),
         quick_hash: fd_project::quick_hash(data),
+        cpu: fd_pipeline::project_cpu_key(&image, args.cpu_flag()?.unwrap_or_default()),
         created_by: tool_version(),
     };
     drop(image);
     Project::create(&dir, &meta).map_err(|e| failure(format!("cannot create {}: {e}", dir.display())))?;
-    let options = Options { project_dir: Some(dir.clone()), ..args.options()? };
+    let options = args.options_for(Some(dir.clone()))?;
     let session =
         fd_pipeline::open(&args.file, &options).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     let agents = crate::agents::generate(&session, &args.file);
     std::fs::write(dir.join(fd_project::AGENTS_FILE), agents)
         .map_err(|e| failure(format!("cannot write {}: {e}", dir.join(fd_project::AGENTS_FILE).display())))?;
+    let cpu = meta.cpu.as_ref().map_or(String::new(), |cpu| format!(", CPU model {cpu}"));
     out(&format!(
-        "created {}: project.toml (binary {}, {} bytes, SHA-256 {}), annotations.jsonl, types.h, AGENTS.md\nread {} first: it explains the format and the commands with examples from this binary\n",
+        "created {}: project.toml (binary {}, {} bytes, SHA-256 {}{cpu}), annotations.jsonl, types.h, AGENTS.md\nread {} first: it explains the format and the commands with examples from this binary\n",
         dir.display(),
         meta.binary,
         meta.size,

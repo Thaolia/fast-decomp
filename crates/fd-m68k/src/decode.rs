@@ -7,7 +7,7 @@
 //! the instruction does not allow, so that data is not taken for code.
 
 use crate::insn::*;
-use crate::model::{Model, lacks_68000};
+use crate::model::{Model, lacks_before_68020};
 
 /// Why bytes do not decode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,10 +70,11 @@ pub fn decode(bytes: &[u8], pc: u32) -> Result<Insn, Error> {
     decode_for(Model::M68020Plus, bytes, pc)
 }
 
-/// [`decode`] for CPU `model`. With [`Model::M68000`] a word the 68000 lacks is
+/// [`decode`] for CPU `model`. With [`Model::M68000`] or [`Model::M68010`] a word the CPU lacks is
 /// `Err(Error::Invalid)`, and what it reads differently from the family is read its way: an
-/// index extension word is always the brief format (the 68000 ignores bit 8 and the scale),
-/// and a branch whose 8-bit displacement is `$FF` has the displacement -1.
+/// index extension word is always the brief format (the 68000 and 68010 ignore bit 8 and the
+/// scale), and a branch whose 8-bit displacement is `$FF` has the displacement -1. A 68010
+/// `bkpt` does not go on ([`Flow::Undefined`]).
 pub fn decode_for(model: Model, bytes: &[u8], pc: u32) -> Result<Insn, Error> {
     let mut d = Decoder { bytes, pc, pos: 0, model };
     let word = d.word()?;
@@ -89,8 +90,14 @@ pub fn decode_for(model: Model, bytes: &[u8], pc: u32) -> Result<Insn, Error> {
     };
     d.instruction(word, &mut insn)?;
     insn.len = d.pos as u8;
-    if model == Model::M68000 && lacks_68000(&insn, word) {
+    if model.before_68020() && lacks_before_68020(model, &insn, word) {
         return Err(Error::Invalid);
+    }
+    // A 68010 that has no breakpoint hardware takes the illegal-instruction exception at `bkpt`
+    // (the acknowledge cycle gets no instruction word): nothing after it runs, as at a word the
+    // 68000 lacks, and the lifter makes it a trap of kind `bp`.
+    if model == Model::M68010 && insn.op == Op::Bkpt {
+        insn.flow = Flow::Undefined;
     }
     Ok(insn)
 }
@@ -191,10 +198,10 @@ impl Decoder<'_> {
     fn indexed(&mut self, base: Base) -> R<Indexed> {
         let ext = self.word()?;
         let index_reg = ((ext >> 12) & 15) as u8;
-        let m68000 = self.model == Model::M68000;
-        let scale = if m68000 { 1 } else { 1 << ((ext >> 9) & 3) };
+        let brief_only = self.model.before_68020();
+        let scale = if brief_only { 1 } else { 1 << ((ext >> 9) & 3) };
         let index = Index { reg: index_reg, long: ext & 0x0800 != 0, scale };
-        if ext & 0x0100 == 0 || m68000 {
+        if ext & 0x0100 == 0 || brief_only {
             return Ok(Indexed {
                 base,
                 index: Some(index),
@@ -849,7 +856,7 @@ impl Decoder<'_> {
         // go there. `bra` and `bsr` never continue (`Undefined`); `bcc` goes on with the next
         // instruction when its condition fails and faults when it holds, which the lifter says
         // with a conditional trap (`Next`: the graph has no edge to the odd target).
-        let faults = self.model == Model::M68000 && target & 1 != 0;
+        let faults = self.model.before_68020() && target & 1 != 0;
         match cond {
             Cond::T => {
                 i.op = Op::Bra;

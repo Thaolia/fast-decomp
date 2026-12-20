@@ -6,6 +6,7 @@ use fd_ir::{Inst, IntCC, MemEffect, RegId, SiteData, TrapKind, Ty, UndefReason, 
 
 use crate::insn::{Base, BfValue, Cond, Ea, Flow, Index, Indexed, Insn, Op, Operand, Size};
 use crate::lift::Lifter;
+use crate::model::Model;
 use crate::regs::{self, CCR_SET, FPU_SET, GPR_SET, SYSTEM_SET, gpr};
 
 /// Where an operand lives once its effective address is resolved (and its postincrement or
@@ -725,18 +726,62 @@ impl Lifter<'_, '_, '_> {
             Op::Divu | Op::Divs | Op::Divul | Op::Divsl if size == Size::Long => return self.divide_long(i),
             Op::Move16 => return self.move16(i),
             // The control registers whose value does not depend on the processor: the user stack
-            // pointer and the vector base. The cache and MMU registers keep only the bits their
-            // processor has, so a write to them stays unknown.
+            // pointer, the vector base and, for the 68010 model, the function codes (three bits).
+            // The cache and MMU registers keep only the bits their processor has, so a write to
+            // them stays unknown.
             Op::Movec => match (a, b) {
                 (Operand::Ctrl(code), Operand::Ea(Ea::D(r) | Ea::A(r))) => {
-                    let Some(control) = movec_register(code) else { return false };
+                    let Some(control) = movec_register(code, self.model) else { return false };
                     let v = self.get(control);
                     self.set(gpr(r), v);
                 }
                 (Operand::Ea(Ea::D(r) | Ea::A(r)), Operand::Ctrl(code)) => {
-                    let Some(control) = movec_register(code) else { return false };
+                    let Some(control) = movec_register(code, self.model) else { return false };
                     let v = self.get(gpr(r));
+                    let v = if matches!(control, regs::SFC | regs::DFC) {
+                        let mask = self.c32(7);
+                        self.b.and(v, mask)
+                    } else {
+                        v
+                    };
                     self.set(control, v);
+                }
+                _ => return false,
+            },
+            // `moves` moves a general register to or from memory at the function code of SFC or
+            // DFC, which the IR does not have: the access is a `move` without condition codes. An
+            // address register as the destination takes the operand sign-extended, entire. For the
+            // 68010 model only: the family keeps it an unknown effect, as it always was.
+            Op::Moves if self.model == Model::M68010 => match (a, b) {
+                (Operand::Ea(reg @ (Ea::D(_) | Ea::A(_))), Operand::Ea(dst))
+                    if !matches!(dst, Ea::D(_) | Ea::A(_)) =>
+                {
+                    // `moves a2,(a2)+` and `moves a2,-(a2)`: which value is stored, the initial one
+                    // or the updated one, depends on the processor and the size (the emulator's
+                    // model, from measurements, and the PRM do not agree): left unknown.
+                    if let (Ea::A(r), Ea::PostInc(p) | Ea::PreDec(p)) = (reg, dst)
+                        && r == p
+                    {
+                        return false;
+                    }
+                    let sloc = self.resolve(reg, size);
+                    let v = self.read(sloc, size);
+                    let dloc = self.resolve(dst, size);
+                    self.write(dloc, size, v);
+                }
+                (Operand::Ea(src), Operand::Ea(reg @ (Ea::D(_) | Ea::A(_))))
+                    if !matches!(src, Ea::D(_) | Ea::A(_)) =>
+                {
+                    let sloc = self.resolve(src, size);
+                    let v = self.read(sloc, size);
+                    if matches!(reg, Ea::A(_)) {
+                        let wide = self.widen(v);
+                        let dloc = self.resolve(reg, Size::Long);
+                        self.write(dloc, Size::Long, wide);
+                    } else {
+                        let dloc = self.resolve(reg, size);
+                        self.write(dloc, size, v);
+                    }
                 }
                 _ => return false,
             },
@@ -1913,10 +1958,13 @@ fn fpu_ctl_reg(mask: u8) -> Option<fd_ir::RegId> {
     }
 }
 
-/// The root register of a `movec` control register code that holds a plain 32-bit value: `$800`
-/// the user stack pointer, `$801` the vector base.
-fn movec_register(code: u16) -> Option<RegId> {
+/// The root register of a `movec` control register code whose value is the same on every
+/// processor that has it: `$800` the user stack pointer, `$801` the vector base, and for the 68010
+/// model `$000` and `$001`, the function codes (three bits).
+fn movec_register(code: u16, model: Model) -> Option<RegId> {
     match code {
+        0x000 if model == Model::M68010 => Some(regs::SFC),
+        0x001 if model == Model::M68010 => Some(regs::DFC),
         0x800 => Some(regs::USP),
         0x801 => Some(regs::VBR),
         _ => None,

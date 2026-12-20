@@ -20,6 +20,11 @@ fn fixture() -> String {
     path.to_str().expect("UTF-8 path").to_string()
 }
 
+/// The fixture `cpu68010`: what the 68010 added, and words of the 68020 it lacks.
+fn fixture_68010() -> String {
+    fixture().replace("cpumodel", "cpu68010")
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fd-cpu-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -29,10 +34,16 @@ fn scratch(name: &str) -> PathBuf {
 
 #[test]
 fn an_unknown_model_is_refused_with_the_list() {
-    let output = fast_decomp(&["functions", &fixture(), "--cpu", "68010"]);
+    let output = fast_decomp(&["functions", &fixture(), "--cpu", "68060"]);
     assert_eq!(output.status.code(), Some(2));
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("68010") && error.contains("68000") && error.contains("68020"), "{error}");
+    assert!(
+        error.contains("68060")
+            && error.contains("68000")
+            && error.contains("68010")
+            && error.contains("68020"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -121,7 +132,7 @@ fn the_decompiled_text_traps_with_the_kind() {
 #[test]
 fn selfcheck_passes_with_the_model() {
     let file = fixture();
-    for cpu in ["68000", "68020"] {
+    for cpu in ["68000", "68010", "68020"] {
         let output = fast_decomp(&["selfcheck", &file, "--cpu", cpu]);
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -130,4 +141,56 @@ fn selfcheck_passes_with_the_model() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+/// `--cpu 68010`: `move from CCR`, `movec` and `moves` are instructions of the 68010 and illegal
+/// words of the 68000; a word of the 68020 is an illegal word of both.
+#[test]
+fn the_68010_has_its_own_words_and_the_68020s_are_illegal() {
+    let file = fixture_68010();
+    let ten = ok(&["disasm", &file, "--cpu", "68010", "--function", "_ten"]);
+    assert!(
+        ten.contains("move.w ccr, d1") && ten.contains("movec d0, sfc") && ten.contains("moves.l d0, -(a7)"),
+        "{ten}"
+    );
+    assert!(!ten.contains("not a 68010"), "{ten}");
+    let as_68000 = ok(&["disasm", &file, "--cpu", "68000", "--function", "_ten"]);
+    assert!(
+        as_68000.contains(".word $42c1 ; not a 68000 instruction (illegal-instruction trap)"),
+        "{as_68000}"
+    );
+    let mid = ok(&["disasm", &file, "--cpu", "68010", "--function", "_mid"]);
+    assert!(mid.contains(".word $8380 ; not a 68010 instruction (illegal-instruction trap)"), "{mid}");
+    // The decompiled text of `ten`: the function codes and the stack round trip are computed.
+    let text = ok(&["decompile", &file, "--cpu", "68010", "--function", "_ten"]);
+    assert!(text.contains("& 7") && !text.contains("__trap") && !text.contains("__unknown"), "{text}");
+    let brk = ok(&["decompile", &file, "--cpu", "68010", "--function", "_brk"]);
+    assert!(brk.contains("__trap(\"bp\")"), "{brk}");
+    let mid = ok(&["decompile", &file, "--cpu", "68010", "--function", "_mid"]);
+    assert!(mid.contains("__trap(\"illegal\")"), "{mid}");
+    // The functions differ between the models where a word differs.
+    let (m68000, m68010) =
+        (ok(&["functions", &file, "--cpu", "68000"]), ok(&["functions", &file, "--cpu", "68010"]));
+    assert_ne!(m68000, m68010);
+    assert_ne!(m68010, ok(&["functions", &file]));
+}
+
+#[test]
+fn recomp_gives_the_68010_its_trap_kinds() {
+    let file = fixture_68010();
+    let dir = scratch("recomp-68010");
+    let out = dir.join("a.c");
+    ok(&["recomp", &file, "--cpu", "68010", "--out", out.to_str().unwrap()]);
+    let c = std::fs::read_to_string(&out).unwrap();
+    // `unpk`, `bfextu`, `movec cacr`, and the five words of `many`; `bkpt`; the line A and F words and
+    // the `$FF` branch.
+    assert_eq!(c.matches("\"illegal\");").count(), 8);
+    assert_eq!(c.matches("\"bp\");").count(), 1);
+    assert_eq!((c.matches("\"line_a\");").count(), c.matches("\"line_f\");").count()), (1, 1));
+    assert_eq!(c.matches("\"address\");").count(), 1);
+    assert!(!c.contains("fd_unknown(s, 0x"));
+    ok(&["recomp", &file, "--cpu", "68000", "--out", out.to_str().unwrap()]);
+    let c = std::fs::read_to_string(&out).unwrap();
+    assert!(c.matches("\"illegal\");").count() > 8 && !c.contains("\"bp\""));
+    let _ = std::fs::remove_dir_all(&dir);
 }

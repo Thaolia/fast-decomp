@@ -42,6 +42,7 @@ fn meta() -> Meta {
         size: 1,
         sha256: "00".repeat(32),
         quick_hash: "0000000000000000".into(),
+        cpu: None,
         created_by: "test".into(),
     }
 }

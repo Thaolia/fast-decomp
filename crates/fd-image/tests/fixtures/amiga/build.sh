@@ -3,13 +3,15 @@
 # (http://sun.hasenbraten.de/vasm/, http://sun.hasenbraten.de/vlink/).
 set -e
 cd "$(dirname "$0")"
-for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf pairs2 wide word voids noret tailfn regtable codevar hwregs irq fragweb retcall regjump signedtab offtab patchself hwaccess patchstep hwflow oddtext; do
+for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf pairs2 wide word voids noret tailfn regtable codevar hwregs irq fragweb retcall regjump signedtab offtab patchself hwaccess patchstep hwflow oddtext indexjunk; do
     vasmm68k_mot -quiet -no-opt -Fhunk -o "$name.o" "$name.s"
 done
 # The 68020 form (d32,a4) of a small-data access needs the full extension word.
 vasmm68k_mot -quiet -no-opt -m68020 -Fhunk -o smalldata.o smalldata.s
 # Words of the 68020 inside functions: the 68000 model reads them as the 68000 does (cpumodel.s).
 vasmm68k_mot -quiet -no-opt -m68020 -m68881 -Fhunk -o cpumodel.o cpumodel.s
+# Words of the 68010, and the 68020's it lacks (the 68010 model, cpu68010.s).
+vasmm68k_mot -quiet -no-opt -m68020 -Fhunk -o cpu68010.o cpu68010.s
 vlink -bamigahunk -o prog prog.o
 vlink -bamigahunk -Rshort -o prog-short prog.o
 vlink -bamigahunk -s -o lib lib.o
@@ -56,5 +58,7 @@ vlink -bamigahunk -o hwaccess hwaccess.o
 vlink -bamigahunk -o patchstep patchstep.o
 vlink -bamigahunk -o hwflow hwflow.o
 vlink -bamigahunk -o cpumodel cpumodel.o
+vlink -bamigahunk -o cpu68010 cpu68010.o
 vlink -bamigahunk -s -o oddtext oddtext.o
-rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o cpumodel.o
+vlink -bamigahunk -s -o indexjunk indexjunk.o
+rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o indexjunk.o cpumodel.o cpu68010.o

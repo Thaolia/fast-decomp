@@ -104,11 +104,16 @@ fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
         assert!(symbol_function(&family, symbol(name), name).has_invalid_code(), "{name}");
     }
 
-    // The family finds 18 functions; the model 30: the straight line behind each word it lacks, or
-    // takes an exception at, is code nothing reaches, which the scan of the gaps finds as a function.
+    // The family finds 18 functions; the model 31: the straight line behind each word it lacks, or
+    // takes an exception at, is code nothing reaches, which the scan of the gaps finds as a function
+    // (the one behind the line A word of `firsta` as well as the one behind the line F word of `firstf`).
     assert_eq!(family.num_functions(), 18);
     let program = run_for(&image, Model::M68000);
-    assert_eq!(program.num_functions(), 30);
+    assert_eq!(program.num_functions(), 31);
+    for name in ["_firsta", "_firstf"] {
+        let behind = symbol(name) + 2;
+        assert!(program.function_at(Va(behind)).is_some(), "{name}: the code behind its first word is found");
+    }
     for name in names {
         let id = program.function_at(Va(symbol(name))).unwrap_or_else(|| panic!("{name} is a function"));
         let f = program.function(id);
@@ -132,10 +137,10 @@ fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
     let odd = symbol_function(&program, symbol("_odd"), "_odd");
     assert!(!odd.has_unknown_flow() && !odd.has_invalid_code());
     assert_eq!(odd.num_instructions(), 2 + 1 + 2 + 2, "move, bne ; bra ; cmp, beq ; addq, rts");
-    // A line A word, and a line F word the family refuses too, that starts a path or a function is
-    // a trap block of two bytes for the model, as a word it lacks is (the lifter gives it its kind);
-    // after other instructions the block ends `Invalid` just before it, as in every model, and
-    // the lifter makes the trap there.
+    // A line A word, and a line F word the family refuses too, is a trap of two bytes for the model,
+    // as a word it lacks is (the lifter gives it its kind): where it starts a path or a function it is
+    // a block of its own, and after other instructions it ends the block that holds them; the
+    // function is not invalid code. In the family the block ends `Invalid` just before it.
     for (name, insns) in [("_firsta", 1), ("_firstf", 1)] {
         let f = symbol_function(&program, symbol(name), name);
         assert!(!f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
@@ -143,8 +148,8 @@ fn a_68000_ends_a_path_at_a_word_it_lacks_and_keeps_the_function() {
     }
     for name in ["_linea", "_linef"] {
         let f = symbol_function(&program, symbol(name), name);
-        assert!(f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
-        assert_eq!(f.num_instructions(), 2, "{name}: the move and the addq before the word");
+        assert!(!f.has_invalid_code() && !f.has_unknown_flow(), "{name}");
+        assert_eq!(f.num_instructions(), 3, "{name}: the move and the addq before the word, and the word");
     }
     // `lines`: `beq` to a path that starts with a line A word, `beq` to one that starts with a line F word,
     // `moveq #7` and `rts` for the rest.
@@ -181,4 +186,32 @@ fn a_68000_does_not_find_functions_in_text_that_decodes_to_odd_branches() {
         assert!(model.function_at(Va(entry)).is_some(), "{entry:#x}: the 68000 model finds it");
     }
     assert_eq!(shape(&model), shape(&family), "no function of the model starts in the data or slides");
+}
+
+/// `indexjunk` keeps, in front of three functions nothing calls, `lea (bd,a0,a2.w),a0` with an index
+/// extension word the family refuses (bit 8 set, base displacement size 0). The 68000 and the 68010
+/// read it as the brief format and ignore bit 8, so for them it is a valid instruction, and the data
+/// swallows the start of the function after it: the scan of the gaps finds the function a few bytes
+/// early. In front of one of them (`fourth`, a head that returns and a branch over it) the data holds an
+/// `ori.b #0,d0` too, so that the probe is rejected, and its run crosses the data and the head up to the
+/// `bne.s`: the scan resumed at the `rts` behind it, a function of one instruction, and the head was
+/// never found. No program for these CPUs has such a word, so for a candidate it is data: with the model,
+/// the same functions as with the family, each at the same address and as long.
+#[test]
+fn a_68000_does_not_read_an_index_word_of_the_family_as_the_start_of_a_function() {
+    use fd_m68k::Model;
+    let image = fixture("indexjunk");
+    let family = run_for(&image, Model::M68020Plus);
+    let shape = |program: &Program| -> Vec<(u64, u64, u32)> {
+        program.functions().map(|f| (f.entry().0, f.code_size(), f.num_instructions())).collect()
+    };
+    // The six functions of the source: the entry, `first`, `second`, `third`, `fourth` and `fifth`.
+    assert_eq!(
+        family.functions().map(|f| f.entry().0).collect::<Vec<_>>(),
+        [0x20_0008, 0x20_001e, 0x20_0026, 0x20_003c, 0x20_0050, 0x20_0082]
+    );
+    for model in [Model::M68000, Model::M68010] {
+        let program = run_for(&image, model);
+        assert_eq!(shape(&program), shape(&family), "{model:?}: no function starts in the data or slides");
+    }
 }

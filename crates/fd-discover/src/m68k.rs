@@ -7,7 +7,7 @@
 
 use fd_core::{EntryEncoding, Va};
 use fd_image::{FuncHint, Image};
-use fd_m68k::{Base, Cond, Ea, Flow as MFlow, Insn, Model, Op, Operand, Size, decode_for};
+use fd_m68k::{Base, Cond, Ea, Flow as MFlow, Insn, Model, Op, Operand, Size, decode, decode_for};
 
 use crate::isa::{
     ChainBlock, ChainExit, Cursor, Flow, Isa, JumpProof, RegEffect, RegFact, StackOp, Step, TableProof,
@@ -15,14 +15,31 @@ use crate::isa::{
 };
 use crate::program::Thunk;
 
-/// The m68k for one CPU model: `false` the family union (the default), `true` the 68000
-/// ([`Model::M68000`]). The model is a parameter of the type because the instruction-set
-/// interface is made of functions with no state: every decode of discovery follows it, and the
-/// lifter must follow the same one.
-pub(crate) struct M68k<const M68000: bool>;
+/// The m68k for one CPU model, given as [`model_number`] of it. The model is a parameter of the
+/// type because the instruction-set interface is made of functions with no state: every decode of
+/// discovery follows it, and the lifter must follow the same one.
+pub(crate) struct M68k<const CPU: u8>;
 
-impl<const M68000: bool> M68k<M68000> {
-    const MODEL: Model = if M68000 { Model::M68000 } else { Model::M68020Plus };
+impl<const CPU: u8> M68k<CPU> {
+    const MODEL: Model = model_of_number(CPU);
+}
+
+/// The number that stands for `model` as the parameter of [`M68k`] (a const parameter cannot be an
+/// enum): the family union (the default) `0`, the 68000 `1`, the 68010 `2`.
+pub(crate) const fn model_number(model: Model) -> u8 {
+    match model {
+        Model::M68020Plus => 0,
+        Model::M68000 => 1,
+        Model::M68010 => 2,
+    }
+}
+
+const fn model_of_number(number: u8) -> Model {
+    match number {
+        1 => Model::M68000,
+        2 => Model::M68010,
+        _ => Model::M68020Plus,
+    }
 }
 
 /// The register number of `a5`, which compilers for the Amiga use as the frame pointer, and of
@@ -130,7 +147,7 @@ impl Cursor for M68kCursor<'_> {
             return true;
         }
         let Some(insn) = self.insn.as_ref() else { return false };
-        if self.odd_branch() {
+        if self.odd_branch() || self.data_word() {
             return true;
         }
         match insn.op {
@@ -150,7 +167,19 @@ impl Cursor for M68kCursor<'_> {
     }
 
     fn odd_branch(&self) -> bool {
-        self.model == Model::M68000 && self.insn.as_ref().is_some_and(odd_branch)
+        self.model.before_68020() && self.insn.as_ref().is_some_and(odd_branch)
+    }
+
+    fn data_word(&self) -> bool {
+        let Some(insn) = self.insn.as_ref() else { return false };
+        if !self.model.before_68020() || !insn.operands().any(|op| matches!(op, Operand::Ea(Ea::Indexed(_))))
+        {
+            return false;
+        }
+        let at = u64::from(insn.pc).wrapping_sub(self.va) as usize;
+        // The family reads the word another way, or refuses it: the model reads the brief format
+        // whatever bit 8 and the scale say.
+        self.bytes.get(at..).is_some_and(|rest| decode(rest, insn.pc).map_or(true, |family| family != *insn))
     }
 
     fn step_over_exception(&mut self) -> Option<u32> {
@@ -312,7 +341,7 @@ fn written_a5(insn: &Insn) -> Option<StackOp> {
         .then_some(StackOp::ClobberFrame)
 }
 
-impl<const M68000: bool> Isa for M68k<M68000> {
+impl<const CPU: u8> Isa for M68k<CPU> {
     type Cursor<'a> = M68kCursor<'a>;
     const OVERLAPPING_ENTRIES: bool = true;
     const DETACHED_CODE_IS_CODE: bool = true;
@@ -1223,8 +1252,8 @@ fn constant_in(before: &[(Insn, Option<ChainExit>)], reg: usize) -> Option<u32> 
 mod tests {
     use super::*;
 
-    type M68k = super::M68k<false>;
-    type M68000 = super::M68k<true>;
+    type M68k = super::M68k<0>;
+    type M68000 = super::M68k<1>;
 
     /// The flow of every instruction of `bytes`, loaded at `va`.
     fn flows(bytes: &[u8], va: u64) -> Vec<(u32, Flow)> {
@@ -1578,5 +1607,39 @@ mod tests {
             cursor.step();
             assert!(!cursor.suspicious(false, false) && !cursor.odd_branch());
         }
+    }
+
+    /// An index extension word with bit 8 or a scale set has a meaning only for the 68020: the 68000
+    /// and the 68010 read the brief format and ignore it, the family refuses it or reads it as the
+    /// full format. For a model before the 68020 the instruction is valid (the processor runs it),
+    /// but data decodes to such words, and no program for the model contains one: `data_word`, and
+    /// suspicious for a candidate. The brief format with nothing set is the model's own.
+    #[test]
+    fn an_index_word_only_the_family_reads_is_a_data_word_for_the_models_before_the_68020() {
+        type M68010 = super::M68k<2>;
+        // lea (bd,a0,a2.w),a0 with the reserved base displacement size 0 (the family refuses it)
+        let refused = [0x41, 0xF0, 0xA1, 0x4E];
+        // move.l (a0,d0.l*4),d1 with the scale (the family reads it, the 68000 does not)
+        let scaled = [0x22, 0x30, 0x0C, 0x00];
+        // move.l 0(a0,d0.l),d1: the brief format of the 68000
+        let brief = [0x22, 0x30, 0x08, 0x00];
+        for model in [M68000::cursor(&refused, 0x1000), M68010::cursor(&refused, 0x1000)] {
+            let mut cursor = model;
+            cursor.step();
+            assert!(cursor.data_word() && cursor.suspicious(false, false), "refused");
+        }
+        let mut cursor = M68000::cursor(&scaled, 0x1000);
+        assert_eq!(cursor.step().flow, Flow::Next);
+        assert!(cursor.data_word() && cursor.suspicious(false, false), "scaled");
+        let mut cursor = M68000::cursor(&brief, 0x1000);
+        assert_eq!(cursor.step().flow, Flow::Next);
+        assert!(!cursor.data_word() && !cursor.suspicious(false, false), "brief");
+        // The family: the scaled word is its instruction, the refused word is no instruction.
+        let mut cursor = M68k::cursor(&scaled, 0x1000);
+        cursor.step();
+        assert!(!cursor.data_word() && !cursor.suspicious(false, false), "family, scaled");
+        let mut cursor = M68k::cursor(&refused, 0x1000);
+        assert_eq!(cursor.step().flow, Flow::Invalid);
+        assert!(!cursor.data_word(), "family, refused");
     }
 }

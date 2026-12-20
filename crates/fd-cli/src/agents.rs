@@ -220,6 +220,25 @@ on this image (each answers `\"ok\": true`):
     )
 }
 
+/// The CPU model the project reads the image with, when it is not the default; empty otherwise
+/// (a default project's AGENTS.md is what it was before the model was stored).
+fn cpu_section(session: &Session) -> String {
+    let model = session.cpu_model();
+    if session.image().arch() != fd_pipeline::Arch::M68k || model == fd_pipeline::CpuModel::default() {
+        return String::new();
+    }
+    format!(
+        "
+## CPU model
+
+This project reads the image as a {model} binary (`cpu = \"{model}\"` in `project.toml`): every command
+and every session that opens it does so, without `--cpu`, and a `--cpu` that names another model is
+refused. The functions the model finds are the ones the records name; `--no-project` reads the image
+without the project, with any model.
+"
+    )
+}
+
 /// What an agent needs to know of an Amiga program's use of the hardware: the `hwregs` request,
 /// with a register every Amiga program uses as the example; empty for any other image.
 fn amiga_hardware_section(session: &Session) -> String {
@@ -250,7 +269,7 @@ pub(crate) fn generate(session: &Session, file: &str) -> String {
     let (size, sha) = meta.as_ref().map_or((0, String::new()), |m| (m.size, m.sha256.clone()));
     let example = find_example(session);
     let requests = session_examples(example.as_ref());
-    let amiga = amiga_section(session) + &amiga_hardware_section(session);
+    let amiga = cpu_section(session) + &amiga_section(session) + &amiga_hardware_section(session);
     let _ = write!(
         s,
         "# The fast-decomp project of `{bin}`

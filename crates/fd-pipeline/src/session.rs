@@ -71,8 +71,8 @@ pub struct Options {
     /// (docs/internals/M68K.md, "Library calls"). Other images ignore it.
     pub fd_dir: Option<PathBuf>,
     /// m68k images: the CPU whose instruction set the image is read with (docs/internals/M68K.md,
-    /// "The 68000 model"). The default is the union of the 68000 family. With `M68000` a word the
-    /// 68000 lacks ends discovery's flow and is lifted as a trap of kind `illegal`. One model for
+    /// "The 68000 model", "The 68010 model"). The default is the union of the 68000 family. With
+    /// `M68000` or `M68010` a word the CPU lacks ends discovery's flow and is lifted as a trap of kind `illegal`. One model for
     /// the life of a session, at every decode: discovery, the lifter, the disassembly, the
     /// recompiler, the scans of the Amiga hardware registers. Other images ignore it.
     pub cpu_model: fd_m68k::Model,
@@ -249,6 +249,7 @@ impl Session {
         load_time: Duration,
         dir: Option<&Path>,
     ) -> Result<Session, Error> {
+        crate::project::check_options_model(&image, options)?;
         let clock = Instant::now();
         let debug = if options.no_debug {
             crate::debuginfo::Loaded::default()

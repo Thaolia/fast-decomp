@@ -457,11 +457,18 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                 break (Kind::Fallthrough, NONE);
             }
             let mut step = self.cursors[range_index].step();
-            if step.flow == Flow::Invalid && ip == start && !self.probing {
-                // A word the CPU takes an exception at that starts a path: a block of its own.
+            if step.flow == Flow::Invalid && !self.probing {
+                // A word the CPU takes an exception at: where it starts a path, a block of its own;
+                // after other instructions, the end of the block that holds them.
                 if let Some(len) = self.cursors[range_index].step_over_exception() {
                     step = Step { len, flow: Flow::Trap(Trap::Break) };
                 }
+            }
+            if self.probing && step.flow != Flow::Invalid && self.cursors[range_index].data_word() {
+                // A word of data that the CPU model reads as an instruction: the probe ends before
+                // it as at a word the family refuses, so that the run that is rejected does not
+                // swallow the start of the function behind the data.
+                step = Step { len: 0, flow: Flow::Invalid };
             }
             if step.flow == Flow::Invalid {
                 self.diag(DiagCode::InvalidInstruction, ip, "");
