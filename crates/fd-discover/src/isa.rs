@@ -303,6 +303,12 @@ pub(crate) trait Isa {
     /// is not changed).
     const CALLED_FUNCTION_BEATS_GAP_CANDIDATE: bool = false;
 
+    /// Whether the scan of the gaps, after rejecting a probe that starts on a zero word, probes two
+    /// bytes on and keeps that candidate when it decodes cleanly (m68k: the zero word between two
+    /// functions, which is padding and not code; the models before the 68020 do it, the default
+    /// model's output is not changed).
+    const RETRY_BEHIND_ZERO_WORD: bool = false;
+
     /// Whether, in an image without relocations, an address taken from data or code is a function
     /// only when padding or a byte some function owns comes just before it (x86: `int3`, `nop`,
     /// `ret`, the zeros between functions). An instruction set whose functions follow each other

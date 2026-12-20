@@ -257,3 +257,36 @@ fn a_68000_finds_the_called_function_when_the_scan_took_a_candidate_inside_its_f
         }
     }
 }
+
+/// `zeropad`: two functions that nothing calls, behind a word of zero padding, whose first instruction
+/// is a wait on a custom register (`cmpi.b #n,$dffXXX.l`: the low half of the address is a line F
+/// word). The padding word and the opcode read as `ori.b #imm,d0`, the next two words as another
+/// instruction, and the line F word ends the probe of the scan of the gaps that starts on the
+/// padding; the scan went on at an odd address and then in the middle of the function, and found the
+/// function from the code behind its first branch, eight bytes late. The probe two bytes on is the
+/// function: for the 68000 and the 68010 the scan keeps it when it decodes cleanly. The default model
+/// is left as it was (it finds the late entry as well).
+#[test]
+fn a_68000_scan_retries_behind_a_zero_word_it_rejected() {
+    use fd_m68k::Model;
+    let image = fixture("zeropad");
+    // The late entries the default model gives, and the entries of the source.
+    let late = [0x20_0020, 0x20_005c];
+    let family = run_for(&image, Model::M68020Plus);
+    for entry in late {
+        assert!(family.function_at(Va(entry)).is_some(), "{entry:#x}: the family's late entry");
+    }
+    for model in [Model::M68000, Model::M68010] {
+        let program = run_for(&image, model);
+        for (entry, instructions) in [(0x20_0018, 11), (0x20_0054, 10)] {
+            let function = program.function_at(Va(entry)).map(|id| program.function(id));
+            let function =
+                function.unwrap_or_else(|| panic!("{model:?}: {entry:#x}: the function is not found"));
+            assert_eq!(function.num_instructions(), instructions, "{model:?}: {entry:#x}");
+        }
+        let starts = entries(&program);
+        for entry in late {
+            assert!(!starts.contains(&entry), "{model:?}: no function starts at {entry:#x}, inside one");
+        }
+    }
+}

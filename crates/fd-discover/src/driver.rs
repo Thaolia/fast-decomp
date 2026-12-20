@@ -1706,9 +1706,28 @@ fn scan_gap<I: Isa>(
             at += padding as u32;
             continue;
         }
-        let probe = explorer.probe(at);
+        let mut probe = explorer.probe(at);
         out.explorations += 1;
         out.decoded += u64::from(explorer.decoded());
+        if I::RETRY_BEHIND_ZERO_WORD
+            && probe.is_err()
+            && ctx.space.va(at).is_multiple_of(2)
+            && bytes.len() > 2
+            && bytes.starts_with(&[0, 0])
+        {
+            // A zero word in front of code is the word of padding that the code before leaves (its
+            // first word may be a line F word nothing decodes: the low half of the address of a
+            // custom register); read as an instruction with what follows it, it ends the probe in
+            // the middle of the function, and the scan goes on at an odd address and then in the
+            // middle. The probe two bytes on, at the function, is kept when it decodes cleanly.
+            let retry = explorer.probe(at + 2);
+            out.explorations += 1;
+            out.decoded += u64::from(explorer.decoded());
+            if retry.is_ok() {
+                at += 2;
+                probe = retry;
+            }
+        }
         match probe {
             Ok(data) => {
                 // Code that only a returning call could have reached, after a call that does
