@@ -348,6 +348,7 @@ impl<const CPU: u8> Isa for M68k<CPU> {
     const RELATIVE_POINTER_TAIL_CALLS: bool = true;
     const EXCEPTION_RETURN_ENDS_CODE: bool = true;
     const ODD_ADDRESSES: bool = false;
+    const CALLED_FUNCTION_BEATS_GAP_CANDIDATE: bool = Self::MODEL.before_68020();
     const PADDING_BEFORE_ABSOLUTE_CANDIDATES: bool = false;
 
     /// Twelve printable characters in a row, mostly letters, with no `rts` or `unlk` among them (the

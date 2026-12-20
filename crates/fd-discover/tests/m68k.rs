@@ -215,3 +215,45 @@ fn a_68000_does_not_read_an_index_word_of_the_family_as_the_start_of_a_function(
         assert_eq!(shape(&program), shape(&family), "{model:?}: no function starts in the data or slides");
     }
 }
+
+/// `shiftentry`: six functions that start with a long operand (`movea.l #imm`, `lea abs.l`,
+/// `move.l #imm`), each behind data the scan of the gaps reads as code, and a function that calls
+/// them. For the 68000 and the 68010 the scan accepted a candidate four bytes into the operand of
+/// each (the run of the data rejected ended inside the first instruction), and the direct call,
+/// whose target is the real entry, found no function there: the entry was lost and a function
+/// started in the middle of its first instruction. A call of a function is better evidence of its
+/// entry than a candidate of the scan that starts inside the call's target, so the candidate goes
+/// and the called function is found, as long as the family finds it.
+#[test]
+fn a_68000_finds_the_called_function_when_the_scan_took_a_candidate_inside_its_first_instruction() {
+    use fd_m68k::Model;
+    let image = fixture("shiftentry");
+    let family = run_for(&image, Model::M68020Plus);
+    let shape = |program: &Program, entry: u64| {
+        let function = program.function(program.function_at(Va(entry))?);
+        Some((function.code_size(), function.num_instructions()))
+    };
+    // The six functions, then `callers`, which calls them.
+    let wanted = [0x20_000c, 0x20_0026, 0x20_003c, 0x20_0054, 0x20_006a, 0x20_0086, 0x20_00a0];
+    for entry in wanted {
+        assert!(shape(&family, entry).is_some(), "{entry:#x}: the family finds it");
+    }
+    for model in [Model::M68000, Model::M68010] {
+        let program = run_for(&image, model);
+        for entry in wanted {
+            assert_eq!(
+                shape(&program, entry),
+                shape(&family, entry),
+                "{model:?}: {entry:#x}: the family's function"
+            );
+        }
+        // Nothing starts inside the first instruction (six bytes, the operand from the third).
+        let starts = entries(&program);
+        for entry in &wanted[..6] {
+            assert!(
+                starts.iter().all(|s| !(entry + 1..entry + 6).contains(s)),
+                "{model:?}: inside {entry:#x}"
+            );
+        }
+    }
+}

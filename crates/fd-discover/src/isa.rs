@@ -294,6 +294,15 @@ pub(crate) trait Isa {
     /// hunk).
     const ODD_ADDRESSES: bool = true;
 
+    /// Whether a function that is called or named takes the place of a candidate of the scan of
+    /// the gaps that starts inside the instruction it begins with (the bytes of the candidate are
+    /// those of the instruction, read out of step). The call or the name is evidence of the
+    /// entry; the candidate is only code that decoded, and with both the function has no first
+    /// instruction and is not found. The m68k's models before the 68020 do it: their scan, which
+    /// reads data as the brief index format, accepts such candidates (the default model's output
+    /// is not changed).
+    const CALLED_FUNCTION_BEATS_GAP_CANDIDATE: bool = false;
+
     /// Whether, in an image without relocations, an address taken from data or code is a function
     /// only when padding or a byte some function owns comes just before it (x86: `int3`, `nop`,
     /// `ret`, the zeros between functions). An instruction set whose functions follow each other

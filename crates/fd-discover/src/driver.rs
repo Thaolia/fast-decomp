@@ -548,13 +548,18 @@ impl<'a, I: Isa> Driver<'a, I> {
         }
         // A function that is called or named runs through the entry of code that two functions
         // were found to share, when that was decoded from data (a string in the code hunk): the
-        // shared code was no such thing.
+        // shared code was no such thing. The same for a candidate of the scan of the gaps that
+        // starts inside the instruction at the entry of a function that is called or named
+        // (`Isa::CALLED_FUNCTION_BEATS_GAP_CANDIDATE`).
         for (id, entry) in straddled {
             let Some(&other) = self.by_entry.get(&entry) else { continue };
             let strong = self.funcs[id as usize].evidence == Evidence::Strong;
             let stale = {
                 let f = &self.funcs[other as usize];
-                f.alive && f.source == Source::SharedTail && f.evidence != Evidence::Strong
+                f.alive
+                    && (f.source == Source::SharedTail
+                        || (I::CALLED_FUNCTION_BEATS_GAP_CANDIDATE && f.source == Source::GapScan))
+                    && f.evidence != Evidence::Strong
             };
             if strong && stale {
                 self.release(other);
