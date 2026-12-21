@@ -290,3 +290,70 @@ fn a_68000_scan_retries_behind_a_zero_word_it_rejected() {
         }
     }
 }
+
+/// `zerodata`: three functions that nothing calls behind a word of zero padding and a table of
+/// pointers (1 to 3 of them) whose high word, `0001` to `0007`, reads as `ori.b #imm,dN`. The retry of
+/// the scan behind a zero word it rejected (`zeropad`) took the table for the start of the function:
+/// the zero word and the pointers decode cleanly and run on into the function behind them, which was
+/// found four to twelve bytes early. No function starts with an `ori`: the retry is not taken where
+/// it begins with one, and the scan goes on where it did.
+#[test]
+fn a_68000_scan_does_not_retry_into_data_that_decodes_to_ori() {
+    use fd_m68k::Model;
+    let image = fixture("zerodata");
+    let family = run_for(&image, Model::M68020Plus);
+    let truth = [0x20_0018, 0x20_0036, 0x20_0058];
+    for model in [Model::M68000, Model::M68010] {
+        let program = run_for(&image, model);
+        for entry in truth {
+            assert!(program.function_at(Va(entry)).is_some(), "{model:?}: {entry:#x}: the function is found");
+        }
+        let starts = entries(&program);
+        let before: Vec<u64> =
+            starts.iter().copied().filter(|&s| (0x20_0014..0x20_0018).contains(&s)).collect();
+        assert!(before.is_empty(), "{model:?}: nothing starts in the table: {before:x?}");
+        for early in [0x20_002e, 0x20_004c] {
+            assert!(!starts.contains(&early), "{model:?}: no function starts at {early:#x}");
+        }
+    }
+    // The default model finds all three, as the model without the retry did.
+    for entry in truth {
+        assert!(family.function_at(Va(entry)).is_some(), "{entry:#x}: the family finds it");
+    }
+}
+
+/// `stubtable`: a table of `jmp abs.l` stubs, each followed by a zero word, whose targets are four
+/// functions behind the table that nothing else calls (no word of the file is relocated, so
+/// nothing but the jumps says where they are). The probe from the zero word in front of the table is
+/// rejected, and the scan's retry (`zeropad`) found each stub as a function; the probe of a stub
+/// followed its jump, the target was never a candidate, and the function that the scan found took it
+/// as a block of its own (a stub of 16 bytes, five instructions), where the model before the retry, and
+/// the family, find the four functions. A stub is a function that jumps to another one: the target
+/// stays a function.
+#[test]
+fn a_jump_stub_found_by_the_scan_does_not_take_its_target_for_a_block() {
+    use fd_m68k::Model;
+    let image = fixture("stubtable");
+    let family = run_for(&image, Model::M68020Plus);
+    let targets = [0x20_0034, 0x20_003e, 0x20_0048, 0x20_0052];
+    for entry in targets {
+        assert!(family.function_at(Va(entry)).is_some(), "{entry:#x}: the family finds it");
+    }
+    for model in [Model::M68000, Model::M68010] {
+        let program = run_for(&image, model);
+        for entry in targets {
+            let function = program.function_at(Va(entry)).map(|id| program.function(id));
+            let function =
+                function.unwrap_or_else(|| panic!("{model:?}: {entry:#x}: a target is not a function"));
+            assert_eq!(function.num_instructions(), 4, "{model:?}: {entry:#x}");
+        }
+        for function in program.functions().filter(|f| (0x20_0010..0x20_0030).contains(&f.entry().0)) {
+            assert_eq!(
+                function.num_instructions(),
+                1,
+                "{model:?}: the stub at {:#x} is one instruction",
+                function.entry().0
+            );
+        }
+    }
+}

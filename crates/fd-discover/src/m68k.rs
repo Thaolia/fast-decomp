@@ -349,6 +349,11 @@ impl<const CPU: u8> Isa for M68k<CPU> {
     const EXCEPTION_RETURN_ENDS_CODE: bool = true;
     const ODD_ADDRESSES: bool = false;
     const RETRY_BEHIND_ZERO_WORD: bool = Self::MODEL.before_68020();
+    const JUMP_STUB_LEN: u32 = if Self::MODEL.before_68020() { 6 } else { 0 };
+
+    fn starts_like_data(bytes: &[u8]) -> bool {
+        bytes.first() == Some(&0)
+    }
     const CALLED_FUNCTION_BEATS_GAP_CANDIDATE: bool = Self::MODEL.before_68020();
     const PADDING_BEFORE_ABSOLUTE_CANDIDATES: bool = false;
 

@@ -309,6 +309,19 @@ pub(crate) trait Isa {
     /// model's output is not changed).
     const RETRY_BEHIND_ZERO_WORD: bool = false;
 
+    /// The length of an instruction that is a stub by itself, a jump to an absolute address (m68k
+    /// `jmp abs.l`: 6), when the code it jumps to stays a function of its own after the scan of the
+    /// gaps found the stub; `0` for none. The models before the 68020 only: the default model's
+    /// output is not changed.
+    const JUMP_STUB_LEN: u32 = 0;
+
+    /// Whether `bytes`, the start of a candidate, begin like data and no function: the retry of the
+    /// scan behind a zero word is not taken there (m68k: an operation word `00xx`, the `ori` that
+    /// the high word of a pointer or a small number decodes to).
+    fn starts_like_data(_bytes: &[u8]) -> bool {
+        false
+    }
+
     /// Whether, in an image without relocations, an address taken from data or code is a function
     /// only when padding or a byte some function owns comes just before it (x86: `int3`, `nop`,
     /// `ret`, the zeros between functions). An instruction set whose functions follow each other

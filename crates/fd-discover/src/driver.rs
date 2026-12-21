@@ -1375,6 +1375,39 @@ impl<'a, I: Isa> Driver<'a, I> {
         }
     }
 
+    /// A function that the scan of the gaps found and that is one jump instruction by itself
+    /// (`Isa::JUMP_STUB_LEN`: the m68k's `jmp abs.l`) is a stub: the code it jumps to is a function
+    /// of its own, which the probe of the scan followed (and never took for a candidate), and which
+    /// the stub then took for a block. The target becomes a function, as the pointer stage makes of
+    /// the target of a jump (`jump_refs`), which the scan comes after.
+    fn split_stub_targets(&mut self) -> bool {
+        if I::JUMP_STUB_LEN == 0 {
+            return false;
+        }
+        let mut stubs = Vec::new();
+        for (id, f) in self.funcs.iter().enumerate().filter(|(_, f)| f.alive && f.explored) {
+            let Some(block) = f.data.blocks.iter().find(|b| b.start == f.entry) else { continue };
+            let target = block.payload;
+            if f.source == Source::GapScan
+                && block.kind() == Kind::Jump
+                && block.end() - block.start == I::JUMP_STUB_LEN
+                && f.data.jump_refs.contains(&target)
+                && f.data.blocks.iter().any(|b| b.start == target)
+                && !self.ctx.entries.get(target)
+                && !self.junk.get(target)
+            {
+                stubs.push((id as u32, target));
+            }
+        }
+        for &(id, target) in &stubs {
+            self.unfreeze(id);
+            self.add_function(target, Source::TailTarget, Evidence::Hinted);
+            let at = self.entry_depth_outside_records(target);
+            self.ctx.entry_depth.insert(target, at);
+        }
+        !stubs.is_empty()
+    }
+
     /// The maximal runs of executable bytes no function owns, outside linker stub sections.
     fn gaps(&self) -> Vec<(u32, u32)> {
         let frozen = &self.ctx.frozen;
@@ -1442,6 +1475,9 @@ impl<'a, I: Isa> Driver<'a, I> {
                 self.ctx.entry_depth.insert(rva, at);
             }
             self.settle();
+            if self.split_stub_targets() {
+                self.settle();
+            }
         }
     }
 
@@ -1723,7 +1759,7 @@ fn scan_gap<I: Isa>(
             let retry = explorer.probe(at + 2);
             out.explorations += 1;
             out.decoded += u64::from(explorer.decoded());
-            if retry.is_ok() {
+            if retry.is_ok() && !I::starts_like_data(&bytes[2..]) {
                 at += 2;
                 probe = retry;
             }
