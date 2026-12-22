@@ -66,4 +66,5 @@ vlink -bamigahunk -s -o zeropad zeropad.o
 vlink -bamigahunk -s -o zerodata zerodata.o
 vlink -bamigahunk -s -o stubtable stubtable.o
 vlink -bamigahunk -o roles roles.o
+vlink -bamigahunk -s -o rolesbare roles.o
 rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o indexjunk.o shiftentry.o zeropad.o zerodata.o stubtable.o roles.o cpumodel.o cpu68010.o

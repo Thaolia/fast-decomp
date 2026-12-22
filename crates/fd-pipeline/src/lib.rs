@@ -76,7 +76,8 @@ pub use project::{
 pub use recomp::{RecompOptions, Recompiled};
 pub use resident::{OpenStats, Rendered, Resident, Update};
 pub use roles::{
-    FunctionRole, GROUPS_FILE, RoleDef, RoleSink, RoleTable, classify_roles, remove_role_files, roles_apply,
+    FunctionRole, GROUPS_FILE, RoleDef, RoleSink, RoleTable, classify_roles, remove_role_files,
+    role_prefixes, roles_apply,
 };
 pub use run::RunOptions;
 pub use schedule::{Pass, Schedule};

@@ -215,6 +215,8 @@ pub struct Session {
     libsig: Option<crate::libsig::Recognition>,
     /// The classes the project's structures are named like (`user_classes`).
     user_classes: OnceLock<Vec<(u32, fd_project::ctype::RecordId)>>,
+    /// What the functions that have no name are named after, by entry address (`set_name_prefixes`).
+    name_prefixes: Vec<(u64, String)>,
     /// The schedules and outcomes the crate's tests force (`tests.rs`).
     #[cfg(test)]
     pub(crate) test: crate::tests::Hooks,
@@ -366,6 +368,7 @@ impl Session {
             funclets: OnceLock::new(),
             project,
             user_classes: OnceLock::new(),
+            name_prefixes: Vec::new(),
             libsig,
             #[cfg(test)]
             test: Default::default(),
@@ -467,6 +470,17 @@ impl Session {
         if types {
             self.user_classes.take();
         }
+    }
+
+    /// Gives the functions that have no name a prefix of their own (`screen_` for `sub_3f99a`:
+    /// `screen_sub_3f99a`), by entry address; replaces the prefixes of an earlier call (an empty
+    /// list removes them). A name the image, the debug information, the project or the derived
+    /// passes give is kept. What depends on names is forgotten, as for `set_project`.
+    pub fn set_name_prefixes(&mut self, mut prefixes: Vec<(u64, String)>) {
+        prefixes.sort_by_key(|p| p.0);
+        self.name_prefixes = prefixes;
+        self.name_table.take();
+        self.class_types.take();
     }
 
     /// The image's own names and the project's (see `base_names`).
@@ -691,6 +705,9 @@ impl Session {
                 table.add_strings(&self.program, self.string_names(), self.class_index());
             let from_tables = table.add_tables(&self.program, self.string_names());
             let _ = self.strings_named.set((from_sub, from_vtable, from_tables));
+            if !self.name_prefixes.is_empty() {
+                table.add_role_names(&self.program, &self.name_prefixes);
+            }
             table
         })
     }

@@ -305,7 +305,7 @@ threading (OPT.md section 5), for comparisons.
 | Field | Content |
 | --- | --- |
 | `address`, `name`, `c_name`, `demangled` | the function's entry, its name as printed, its C identifier, its demangled form (`null` without one) |
-| `name_source` | `user` (the project), `symbol`, `export`, `import`, `pdb`, `dwarf`, `string`, `table`, `vtable`, or `null` (`sub_<hex>`) |
+| `name_source` | `user` (the project), `symbol`, `export`, `import`, `pdb`, `dwarf`, `string`, `table`, `vtable`, `role` (`export --group-by device`: the role's prefix and `sub_<hex>`), or `null` (`sub_<hex>`) |
 | `replaces` | for a project's name: `{name, source}` of the name it replaces |
 | `state`, `size`, `instructions` | as in the header |
 | `signature` | `text` (the declaration line of the text), `source` (`project` when a `sig` gives it, else `analysis`), `params`: `[{name, location, status}]` (`location` a register or `stack+0x8`; `status` `asserted`, `proven` or `likely`), `result`: `{location, void, status}` or `null` |
@@ -430,7 +430,8 @@ written) with `--exact` or on images of at most 25,000 functions, else local, sa
   `groups.tsv` (`address name role file evidence confidence`) says each function's role and why
   (`registers:BPL1PTH,COLOR00`, `helper`, `mixed:screen=1,drive=1`, `engine-root:main-loop`, `none`; always
   `likely`). The role comes from the hardware registers the function accesses, not from its name
-  (docs/internals/M68K.md, *Roles*). Exporting into an earlier export replaces its role files too.
+  (docs/internals/M68K.md, *Roles*), and the functions that have no name are named after it
+  (`screen_sub_3f99a`; `index.tsv`'s `source` is `role`; a name the image or the project gives is kept). Exporting into an earlier export replaces its role files too.
 - `--single-file`: `PATH` is one `.c` file with every function in address order, starting with
   `#include "fd_prelude.h"`, `#include "globals.h"` (when every function is exported) and the
   structure declarations; `fd_prelude.h` and `globals.h` are written next to it.

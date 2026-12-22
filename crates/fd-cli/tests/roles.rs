@@ -136,3 +136,38 @@ fn group_by_is_refused_where_it_means_nothing() {
     );
     assert!(!dir.exists(), "nothing is written when the option is refused");
 }
+
+/// The functions of a program without symbols take the prefix of their role in their names: in
+/// the role files (the title, the calls), `groups.tsv` and `index.tsv`, whose `source` says `role`.
+/// Not without `--group-by`.
+#[test]
+fn the_unnamed_functions_are_named_after_their_role() {
+    let dir = scratch("prefix");
+    let program = fixture("rolesbare");
+    export(&[&program, "--out", dir.to_str().unwrap(), "--group-by", "device"]);
+
+    let groups = rows(&dir.join("groups.tsv"));
+    let names: Vec<(&str, &str)> = groups.iter().map(|r| (r[1].as_str(), r[2].as_str())).collect();
+    assert_eq!(names[0], ("core_sub_200008", "core"));
+    assert_eq!(names[2], ("screen_sub_20005e", "screen"));
+    assert_eq!(names[4], ("joystick_sub_200082", "joystick"));
+    assert_eq!(names[14], ("blitter_sub_200110", "blitter"));
+    let index = rows(&dir.join("index.tsv"));
+    let draw = index.iter().find(|r| r[0] == "0x20005e").expect("a row");
+    assert_eq!(
+        (draw[2].as_str(), draw[4].as_str(), draw[5].as_str()),
+        ("screen_sub_20005e", "screen.c", "screen_sub_20005e")
+    );
+    assert_eq!(draw[8], "role");
+    let screen = fs::read_to_string(dir.join("screen.c")).expect("screen.c");
+    assert!(screen.contains("/* screen_sub_20005e @ 0x20005e\n"), "{screen}");
+    assert!(screen.contains("screen_sub_20007c();"), "{screen}");
+    assert!(!screen.contains(" sub_20007c"), "{screen}");
+
+    // Without the option the names are the plain ones.
+    let plain = scratch("noprefix");
+    export(&[&program, "--out", plain.to_str().unwrap()]);
+    let plain_index = rows(&plain.join("index.tsv"));
+    assert_eq!(plain_index[2][5], "sub_20005e");
+    assert_eq!(plain_index[2][8], "-");
+}

@@ -181,7 +181,8 @@ debug names, before identifiers are assigned). Below it, and above the class mod
 `likely` sources from the program's own data (sections 5 and 6): the function's reporter calls (`string`: ` * name: Control::get_minimum_size
 (string, likely)`) and registration tables (`table`: ` * name: pairs (registration table,
 likely)`). The full order: `symbol`, `export`, `import`, `pdb`, `dwarf`, `library`, `string`,
-`table`, `vtable`. Why strings rank below debug information and above vtables: a symbol or a debug
+`table`, `vtable`, then `role`, which only names a function that has none (`export --group-by device`: the
+prefix of its role and `sub_<hex>`, docs/internals/M68K.md, *Roles*). Why strings rank below debug information and above vtables: a symbol or a debug
 name is what the compiler called the function (measured exact), a library signature's name is
 right for 99.5 % or more of the functions it names on every input measured (LIBID.md section 8),
 a string name for 93–98 % (section 5), and a slot name is no name, only a position. A

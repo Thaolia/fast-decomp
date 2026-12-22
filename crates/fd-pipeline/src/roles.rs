@@ -23,6 +23,8 @@ pub struct RoleDef {
     pub name: String,
     /// The file the functions of the role are written to (`screen.c`).
     pub file: String,
+    /// What the functions of the role that have no name are named after (`screen_`: `screen_sub_3f99a`).
+    pub prefix: String,
     /// The registers that vote for the role: a name, or a prefix followed by `*` (`BPL*`).
     pub registers: Vec<String>,
 }
@@ -51,6 +53,7 @@ impl Default for RoleTable {
         let def = |name: &str, file: &str, registers: &[&str]| RoleDef {
             name: name.to_string(),
             file: file.to_string(),
+            prefix: format!("{name}_"),
             registers: registers.iter().map(|r| r.to_string()).collect(),
         };
         RoleTable {
@@ -80,6 +83,14 @@ impl RoleTable {
             })
         })
     }
+}
+
+/// The prefix each function's name takes from its role, by address (`Session::set_name_prefixes`).
+pub fn role_prefixes(session: &Session, table: &RoleTable) -> Vec<(u64, String)> {
+    classify_roles(session, table)
+        .into_iter()
+        .map(|r| (r.entry, table.roles.get(r.role).unwrap_or(&table.core).prefix.clone()))
+        .collect()
 }
 
 /// Whether the image has roles to find: an Amiga one (m68k code; the registers are the Amiga's).

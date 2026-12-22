@@ -184,7 +184,8 @@ const COMMANDS: &[Command] = &[
                 --group-by device (an Amiga image) writes one .c file per role in PATH in place of functions/:\n\
                 screen.c, blitter.c, sound.c, joystick.c, mouse.c, keyboard.c, drive.c, serial.c and maincore.c\n\
                 (the engine), by the hardware registers each\n\
-                function accesses, and groups.tsv (the role of each function and why).\n\
+                function accesses, and groups.tsv (the role of each function and why). The functions\n\
+                that have no name are named after their role: screen_sub_3f99a.\n\
                 --name restricts to names containing SUBSTR: their texts are those of a full export with\n\
                 --exact (the whole program is analysed), or local ones (each function with its callees,\n\
                 said in its header) with --local; default exact up to 25000 functions. --no-demand skips\n\
@@ -1245,9 +1246,15 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
             )));
         }
     }
-    let session = open_session(args)?;
+    let mut session = open_session(args)?;
     if grouped && !fd_pipeline::roles_apply(&session) {
         return Err(usage_error("export: --group-by device is for an Amiga image (m68k code)"));
+    }
+    let roles = RoleTable::default();
+    if grouped {
+        // The functions that have no name take their role's prefix (`screen_sub_3f99a`).
+        let prefixes = fd_pipeline::role_prefixes(&session, &roles);
+        session.set_name_prefixes(prefixes);
     }
     if earlier {
         // An earlier export: replace its function files (and its role files) so that none is left stale.
@@ -1263,7 +1270,7 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
     let inner: Box<dyn Sink> = if single {
         Box::new(FileSink::new(target))
     } else if grouped {
-        Box::new(RoleSink::new(target, RoleTable::default()))
+        Box::new(RoleSink::new(target, roles))
     } else {
         Box::new(DirSink::new(target))
     };

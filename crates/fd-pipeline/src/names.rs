@@ -108,6 +108,9 @@ pub enum NameSource {
     /// The class model: a function only vtables know (`docs/internals/CLASSES.md`, "Names"). Trusted
     /// below every other source, above `sub_<hex>`.
     Vtable,
+    /// The function has no name: the prefix of its role (`screen_`) and `sub_<hex>`
+    /// (`export --group-by device`, `docs/internals/M68K.md`, *Roles*): `likely`.
+    Role,
 }
 
 impl NameSource {
@@ -123,6 +126,7 @@ impl NameSource {
             NameSource::String => "string",
             NameSource::Table => "table",
             NameSource::Vtable => "vtable",
+            NameSource::Role => "role",
         }
     }
 }
@@ -426,6 +430,42 @@ impl NameTable {
                 });
                 self.functions[id.index()] = (record, Some(NameSource::Vtable));
             }
+        }
+    }
+
+    /// Gives the functions that have no name the prefix of their role in front of `sub_<hex>`
+    /// (`prefixes`: entry address, prefix). An identifier already taken gets `_2`, `_3`, ….
+    pub(crate) fn add_role_names(&mut self, program: &Program, prefixes: &[(u64, String)]) {
+        for (entry, prefix) in prefixes {
+            let Some(id) = program.function_at(Va(*entry)) else { continue };
+            if self.functions.get(id.index()).is_none_or(|f| f.0 != NONE || f.1.is_some()) {
+                continue;
+            }
+            let name = format!("{prefix}sub_{entry:x}");
+            let mut candidate = unreserved(name.clone());
+            if !self.taken.insert(hash_str(&candidate)) {
+                let mut k = 2;
+                loop {
+                    let next = unreserved(format!("{candidate}_{k}"));
+                    if self.taken.insert(hash_str(&next)) {
+                        candidate = next;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            let raw = self.push_text(&name);
+            let ident = self.push_text(&candidate);
+            let record = self.records.len() as u32;
+            self.records.push(Record {
+                raw,
+                full: raw,
+                short: raw,
+                ident,
+                scheme: Scheme::Plain,
+                kind: Kind::FUNCTION,
+            });
+            self.functions[id.index()] = (record, Some(NameSource::Role));
         }
     }
 
@@ -991,7 +1031,10 @@ impl<'s> Names<'s> {
                     return FuncName::Import(ImportName::of(import));
                 }
             }
-            Some((record, Some(NameSource::Vtable | NameSource::String | NameSource::Table))) => {
+            Some((
+                record,
+                Some(NameSource::Vtable | NameSource::String | NameSource::Table | NameSource::Role),
+            )) => {
                 if let Some(forms) = self.table.forms(record) {
                     return FuncName::Derived(forms.raw);
                 }

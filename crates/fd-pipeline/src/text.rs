@@ -116,6 +116,7 @@ fn title(out: &mut String, session: &Session, id: FuncId, state: State) {
             match name.source {
                 Some(NameSource::String) => out.push_str(" (string, likely)"),
                 Some(NameSource::Table) => out.push_str(" (registration table, likely)"),
+                Some(NameSource::Role) => out.push_str(" (role prefix, likely)"),
                 Some(NameSource::Library) => {
                     out.push_str(" (library signature, likely");
                     if let Some(n) = session.library_name(id) {

@@ -1200,3 +1200,67 @@ fn the_functions_get_the_role_of_the_hardware_they_touch() {
     assert_eq!(role_of("_main"), ("core".into(), "engine-root:entry".into()));
     assert_eq!(role_of("_frame"), ("core".into(), "engine-root:main-loop".into()));
 }
+
+/// The functions that have no name take the prefix of their role (`rolesbare`: `roles` linked
+/// without symbols): in the title, in the header, and where another function calls them. The
+/// prefix is the role's name and an underscore; the engine's is `core_`. Without prefixes the
+/// names are `sub_<hex>`.
+#[test]
+fn the_unnamed_functions_take_the_prefix_of_their_role() {
+    let mut session = open("rolesbare");
+    let name_at = |session: &Session, entry: u64| {
+        let id = session.program().function_at(fd_core::Va(entry)).expect("a function");
+        session.names().function(id).to_string()
+    };
+    assert_eq!(name_at(&session, 0x20005e), "sub_20005e");
+    let table = fd_pipeline::RoleTable::default();
+    session.set_name_prefixes(fd_pipeline::role_prefixes(&session, &table));
+    let expected = [
+        (0x200008, "core_sub_200008"),
+        (0x20001a, "core_sub_20001a"),
+        (0x20005e, "screen_sub_20005e"),
+        (0x20007c, "screen_sub_20007c"),
+        (0x200082, "joystick_sub_200082"),
+        (0x20008a, "drive_sub_20008a"),
+        (0x2000a2, "screen_sub_2000a2"),
+        (0x2000ba, "core_sub_2000ba"),
+        (0x2000e0, "mouse_sub_2000e0"),
+        (0x2000e8, "keyboard_sub_2000e8"),
+        (0x2000f0, "sound_sub_2000f0"),
+        (0x200100, "serial_sub_200100"),
+        (0x200110, "blitter_sub_200110"),
+    ];
+    for (entry, name) in expected {
+        assert_eq!(name_at(&session, entry), name, "{entry:#x}");
+    }
+    // The role's name is a derived one, not a symbol of the image.
+    let id = session.program().function_at(fd_core::Va(0x20005e)).expect("a function");
+    assert!(matches!(session.names().function(id), fd_pipeline::FuncName::Derived("screen_sub_20005e")));
+    // The title, the header and the calls of another function use the new name.
+    let draw = text_at(&session, 0x20005e);
+    assert!(draw.starts_with("/* screen_sub_20005e @ 0x20005e\n"), "{draw}");
+    assert!(draw.contains(" * name: screen_sub_20005e (role prefix, likely)"), "{draw}");
+    assert!(draw.contains("uint32_t screen_sub_20005e("), "{draw}");
+    assert!(draw.contains("screen_sub_20007c();") && draw.contains("return core_sub_2000dc();"), "{draw}");
+    let frame = text_at(&session, 0x20001a);
+    assert!(frame.contains("screen_sub_20005e("), "{frame}");
+    assert!(frame.contains("mouse_sub_2000e0(") && frame.contains("blitter_sub_200110("), "{frame}");
+    // No prefixes: the names are what they were.
+    session.set_name_prefixes(Vec::new());
+    assert_eq!(name_at(&session, 0x20005e), "sub_20005e");
+}
+
+#[test]
+fn a_name_the_image_gives_is_kept_under_the_role_prefixes() {
+    let mut session = open("roles");
+    let name_at = |session: &Session, entry: u64| {
+        let id = session.program().function_at(fd_core::Va(entry)).expect("a function");
+        session.names().function(id).to_string()
+    };
+    let before: Vec<String> = [0x200008, 0x20005e, 0x200110].map(|e| name_at(&session, e)).to_vec();
+    assert!(before.iter().all(|n| !n.starts_with("sub_")), "{before:?}");
+    let table = fd_pipeline::RoleTable::default();
+    session.set_name_prefixes(fd_pipeline::role_prefixes(&session, &table));
+    let after: Vec<String> = [0x200008, 0x20005e, 0x200110].map(|e| name_at(&session, e)).to_vec();
+    assert_eq!(before, after);
+}
