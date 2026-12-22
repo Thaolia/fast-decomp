@@ -400,7 +400,7 @@ of the image is most of it; the class model is not built).
 
 ## export
 
-`export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses]
+`export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--group-by device] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses]
 [--no-unthread]`:
 every function (or those whose name contains `SUBSTR`, case-insensitive). A selection's texts
 follow `decompile`'s rule: the full export's (the whole program analysed, only the selection
@@ -423,6 +423,14 @@ written) with `--exact` or on images of at most 25,000 functions, else local, sa
   section 9), `index.tsv`'s `source` is `user` for the project's names, `globals.h` shows the
   project's types and comments of globals. Exporting into an earlier export
   replaces its `functions/` tree; a non-empty directory without `index.tsv` is refused.
+- `--group-by device` (an Amiga image, not with `--single-file`): `PATH` receives one `.c` file per role in
+  place of `functions/`: `screen.c`, `blitter.c`, `sound.c`, `joystick.c`, `mouse.c`, `keyboard.c`, `drive.c`,
+  `serial.c` and `maincore.c` (the functions that touch none of these parts of the machine: the engine), each with its functions' texts as the directory export has
+  them, address order, the structures declared once in `types.h`. `index.tsv`'s `file` is the role file and
+  `groups.tsv` (`address name role file evidence confidence`) says each function's role and why
+  (`registers:BPL1PTH,COLOR00`, `helper`, `mixed:screen=1,drive=1`, `engine-root:main-loop`, `none`; always
+  `likely`). The role comes from the hardware registers the function accesses, not from its name
+  (docs/internals/M68K.md, *Roles*). Exporting into an earlier export replaces its role files too.
 - `--single-file`: `PATH` is one `.c` file with every function in address order, starting with
   `#include "fd_prelude.h"`, `#include "globals.h"` (when every function is exported) and the
   structure declarations; `fd_prelude.h` and `globals.h` are written next to it.

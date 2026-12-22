@@ -387,30 +387,7 @@ impl Sink for DirSink {
         functions: &[Entry<'_>],
         diagnostics: &[(FuncId, Diagnostic)],
     ) -> io::Result<u64> {
-        let mut index = BufWriter::new(File::create(self.root.join("index.tsv"))?);
-        writeln!(
-            index,
-            "address\tsize\tname\tstate\tfile\tc_name\tdemangled\tshort\tsource\tsource_file\tsource_lines\tother_files"
-        )?;
-        let mut files = String::new();
-        for f in functions {
-            let (full, short) = f.names.forms.map_or(("-", "-"), |n| (n.full, n.short));
-            crate::strnames::index_columns(session, f.id, &mut files);
-            writeln!(
-                index,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{files}",
-                f.entry,
-                f.size,
-                tsv(&f.name.to_string()),
-                f.state.name(),
-                function_file(f.entry, f.c_name()),
-                tsv(&f.c_name().to_string()),
-                tsv(full),
-                tsv(short),
-                f.names.source.map_or("-", crate::names::NameSource::name)
-            )?;
-        }
-        index.flush()?;
+        write_index(&self.root, session, functions, |f| function_file(f.entry, f.c_name()))?;
         fs::write(self.root.join(PRELUDE_FILE), fd_emit::PRELUDE)?;
         let mut diag = BufWriter::new(File::create(self.root.join("diagnostics.tsv"))?);
         write_diagnostics(&mut diag, session, diagnostics)?;
@@ -419,9 +396,43 @@ impl Sink for DirSink {
     }
 }
 
+/// `index.tsv`: one row per function, by address; `file` is where the function's text is, relative
+/// to `root` (`file_of`).
+pub(crate) fn write_index(
+    root: &Path,
+    session: &Session,
+    functions: &[Entry<'_>],
+    file_of: impl Fn(&Entry<'_>) -> String,
+) -> io::Result<()> {
+    let mut index = BufWriter::new(File::create(root.join("index.tsv"))?);
+    writeln!(
+        index,
+        "address\tsize\tname\tstate\tfile\tc_name\tdemangled\tshort\tsource\tsource_file\tsource_lines\tother_files"
+    )?;
+    let mut files = String::new();
+    for f in functions {
+        let (full, short) = f.names.forms.map_or(("-", "-"), |n| (n.full, n.short));
+        crate::strnames::index_columns(session, f.id, &mut files);
+        writeln!(
+            index,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{files}",
+            f.entry,
+            f.size,
+            tsv(&f.name.to_string()),
+            f.state.name(),
+            file_of(f),
+            tsv(&f.c_name().to_string()),
+            tsv(full),
+            tsv(short),
+            f.names.source.map_or("-", crate::names::NameSource::name)
+        )?;
+    }
+    index.flush()
+}
+
 /// `function`, `address`, `severity`, `code`, `message` rows: discovery's first (function
 /// `-`), then the run's per function.
-fn write_diagnostics(
+pub(crate) fn write_diagnostics(
     out: &mut impl Write,
     session: &Session,
     diagnostics: &[(FuncId, Diagnostic)],
@@ -441,7 +452,7 @@ fn write_diagnostics(
 }
 
 /// A TSV field: tabs and line breaks become spaces.
-fn tsv(text: &str) -> String {
+pub(crate) fn tsv(text: &str) -> String {
     text.replace(['\t', '\n', '\r'], " ")
 }
 

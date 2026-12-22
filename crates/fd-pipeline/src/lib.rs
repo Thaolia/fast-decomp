@@ -31,6 +31,7 @@ mod recomp;
 mod rerun;
 mod resident;
 mod resolver;
+mod roles;
 mod run;
 mod schedule;
 mod session;
@@ -74,6 +75,9 @@ pub use project::{
 };
 pub use recomp::{RecompOptions, Recompiled};
 pub use resident::{OpenStats, Rendered, Resident, Update};
+pub use roles::{
+    FunctionRole, GROUPS_FILE, RoleDef, RoleSink, RoleTable, classify_roles, remove_role_files, roles_apply,
+};
 pub use run::RunOptions;
 pub use schedule::{Pass, Schedule};
 pub use session::{Error, FuncInfo, FuncOptions, Options, SelectError, Selector, Session, load_image, open};

@@ -1165,3 +1165,38 @@ fn the_functions_that_read_and_write_each_hardware_register_are_found() {
     // A program that never touches the hardware has none.
     assert!(fd_pipeline::hardware_registers(&open("calc")).is_empty());
 }
+
+/// The role of each function of a program, from the hardware registers it accesses (`roles.s`):
+/// the display (BPL1PTH, COLOR00), the joystick (JOY1DAT), the mouse (JOY0DAT), the keyboard
+/// (CIAA_SDR), the sound (AUD0LCH), the serial port (SERDAT), the blitter (BLTSIZE), the disk drive
+/// (CIAB_PRB, DSKLEN), and the engine, which touches none. A function with more registers of one role than of any other
+/// has it (`blend`); a tie goes to the engine (`tie`). A leaf that no function but one of a role
+/// calls works for it (`plot`); one that functions of two roles call does not (`shared`). The
+/// entry and the first call of its loop are the engine and say so.
+#[test]
+fn the_functions_get_the_role_of_the_hardware_they_touch() {
+    let session = open("roles");
+    let table = fd_pipeline::RoleTable::default();
+    let roles = fd_pipeline::classify_roles(&session, &table);
+    let role_of = |name: &str| {
+        let entry = session.program().function(id(&session, name)).entry().0;
+        let r = roles.iter().find(|r| r.entry == entry).unwrap_or_else(|| panic!("{name}: no role"));
+        let role = table.roles.get(r.role).unwrap_or(&table.core).name.as_str();
+        (role.to_string(), r.evidence.clone())
+    };
+    assert_eq!(role_of("_draw"), ("screen".into(), "registers:BPL1PTH,BPL1PTL,COLOR00".into()));
+    assert_eq!(role_of("_plot"), ("screen".into(), "helper".into()));
+    assert_eq!(role_of("_stick"), ("joystick".into(), "registers:JOY1DAT".into()));
+    assert_eq!(role_of("_motor"), ("drive".into(), "registers:CIAB_PRB,DSKLEN".into()));
+    assert_eq!(role_of("_blend"), ("screen".into(), "registers:BPL1PTH,BPL1PTL,COLOR01".into()));
+    assert_eq!(role_of("_tie"), ("core".into(), "mixed:screen=1,drive=1".into()));
+    assert_eq!(role_of("_pointer"), ("mouse".into(), "registers:JOY0DAT".into()));
+    assert_eq!(role_of("_typing"), ("keyboard".into(), "registers:CIAA_SDR".into()));
+    assert_eq!(role_of("_voice"), ("sound".into(), "registers:AUD0LCH,AUD0LCL,AUD0VOL".into()));
+    assert_eq!(role_of("_comm"), ("serial".into(), "registers:SERDAT,SERPER".into()));
+    assert_eq!(role_of("_fill"), ("blitter".into(), "registers:BLTCON0,BLTSIZE".into()));
+    assert_eq!(role_of("_step"), ("core".into(), "none".into()));
+    assert_eq!(role_of("_shared"), ("core".into(), "none".into()));
+    assert_eq!(role_of("_main"), ("core".into(), "engine-root:entry".into()));
+    assert_eq!(role_of("_frame"), ("core".into(), "engine-root:main-loop".into()));
+}

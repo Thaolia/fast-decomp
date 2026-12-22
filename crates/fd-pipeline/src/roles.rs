@@ -1,0 +1,384 @@
+//! The role of each function of an Amiga program: which part of the machine it works with
+//! (the display, the joystick, the disk drive) or none (the engine). The roles come from the
+//! hardware registers the function accesses (`hardware_registers`), never from names.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use fd_core::{Diagnostic, FuncGraph, FuncGraphBuilder, Va};
+use fd_discover::FuncId;
+
+use crate::hwregs::hardware_registers;
+use crate::session::Session;
+use crate::sink::{
+    Entry, GLOBALS_FILE, PRELUDE_FILE, STRUCTS_FILE, Sink, TYPES_FILE, tsv, with_header_lines,
+};
+
+/// A role: the file its functions go to and the registers that vote for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleDef {
+    pub name: String,
+    /// The file the functions of the role are written to (`screen.c`).
+    pub file: String,
+    /// The registers that vote for the role: a name, or a prefix followed by `*` (`BPL*`).
+    pub registers: Vec<String>,
+}
+
+/// The roles of an export, and the one the functions that none claims go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleTable {
+    pub roles: Vec<RoleDef>,
+    /// The role of what touches no register of any other role (the engine).
+    pub core: RoleDef,
+}
+
+/// Why a function has the role it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionRole {
+    pub entry: u64,
+    /// Index into [`RoleTable::roles`]; `roles.len()` is the core.
+    pub role: usize,
+    /// `registers:BPL1PTH,COLOR00`, `helper`, `mixed:screen=1,drive=1`, `engine-root:entry`,
+    /// `engine-root:main-loop` or `none`.
+    pub evidence: String,
+}
+
+impl Default for RoleTable {
+    fn default() -> RoleTable {
+        let def = |name: &str, file: &str, registers: &[&str]| RoleDef {
+            name: name.to_string(),
+            file: file.to_string(),
+            registers: registers.iter().map(|r| r.to_string()).collect(),
+        };
+        RoleTable {
+            roles: vec![
+                def("screen", "screen.c", &["BPL*", "COP*", "DIW*", "DDF*", "COLOR*", "SPR*", "CLX*"]),
+                def("blitter", "blitter.c", &["BLT*"]),
+                def("sound", "sound.c", &["AUD*"]),
+                // The first port is the mouse's, the second the joystick's, as on the machine.
+                def("joystick", "joystick.c", &["JOY1DAT", "JOYTEST", "POT1DAT", "POTGO", "POTGOR"]),
+                def("mouse", "mouse.c", &["JOY0DAT", "POT0DAT"]),
+                def("keyboard", "keyboard.c", &["CIAA_SDR"]),
+                def("drive", "drive.c", &["DSK*", "CIAB_PRB"]),
+                def("serial", "serial.c", &["SER*"]),
+            ],
+            core: def("core", "maincore.c", &[]),
+        }
+    }
+}
+
+impl RoleTable {
+    /// The index of the role that `register` votes for, if one does.
+    fn role_of_register(&self, register: &str) -> Option<usize> {
+        self.roles.iter().position(|role| {
+            role.registers.iter().any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => register.starts_with(prefix),
+                None => register == pattern,
+            })
+        })
+    }
+}
+
+/// Whether the image has roles to find: an Amiga one (m68k code; the registers are the Amiga's).
+pub fn roles_apply(session: &Session) -> bool {
+    session.image().arch() == fd_image::Arch::M68k
+}
+
+/// The most registers of a role a function is listed with in its evidence.
+const MAX_LISTED: usize = 6;
+
+/// The role of every function of the program, by address. Empty on an image that is not an
+/// Amiga one.
+///
+/// A function votes with each hardware register it accesses (`hardware_registers`) for the role
+/// that names the register: the role with the most registers wins, a tie (or no role) goes to the
+/// core. A function that touches no register and calls no function (a leaf) takes the role of its
+/// callers when they all have the same one, which is not the core's. The entry of the image and
+/// the first function called inside the loop of the entry are the engine's roots: they keep the
+/// core's role unless they touch a register themselves, and say so. Nothing else is inherited
+/// through calls: an engine that calls the display is the engine.
+pub fn classify_roles(session: &Session, table: &RoleTable) -> Vec<FunctionRole> {
+    let program = session.program();
+    let core = table.roles.len();
+    // The registers each function accesses, per role: (address, name), sorted.
+    let mut votes: BTreeMap<u64, Vec<BTreeSet<(u32, &'static str)>>> = BTreeMap::new();
+    for register in hardware_registers(session) {
+        let Some(role) = table.role_of_register(register.name) else { continue };
+        for &entry in register.readers.iter().chain(&register.writers) {
+            let row = votes.entry(entry).or_insert_with(|| vec![BTreeSet::new(); core]);
+            row[role].insert((register.address, register.name));
+        }
+    }
+    let roots = engine_roots(session);
+    let mut out: Vec<FunctionRole> = Vec::with_capacity(program.num_functions());
+    let mut leaves: Vec<usize> = Vec::new();
+    for f in program.functions() {
+        let entry = f.entry().0;
+        let (role, evidence) = match votes.get(&entry) {
+            Some(row) => vote(table, row),
+            None => match roots.iter().find(|(root, _)| *root == entry) {
+                Some((_, why)) => (core, format!("engine-root:{why}")),
+                None => {
+                    if program.callees(f.id()).is_empty() {
+                        leaves.push(out.len());
+                    }
+                    (core, "none".to_string())
+                }
+            },
+        };
+        out.push(FunctionRole { entry, role, evidence });
+    }
+    // A leaf's callers' roles are the ones the votes gave: a helper does not make another.
+    let direct: Vec<usize> = out.iter().map(|r| r.role).collect();
+    let ids: Vec<_> = program.functions().map(|f| f.id()).collect();
+    for i in leaves {
+        let id = ids[i];
+        let mut role = None;
+        let mut agree = true;
+        for edge in program.callers(id) {
+            let caller = edge.function();
+            if caller == id {
+                continue;
+            }
+            let caller_role = direct[caller.index()];
+            if role.is_some_and(|r| r != caller_role) {
+                agree = false;
+                break;
+            }
+            role = Some(caller_role);
+        }
+        if let (true, Some(role)) = (agree, role)
+            && role != core
+        {
+            out[i].role = role;
+            out[i].evidence = "helper".to_string();
+        }
+    }
+    out.sort_by_key(|r| r.entry);
+    out
+}
+
+/// The winning role of a function from the registers of each role it accesses, and why.
+fn vote(table: &RoleTable, row: &[BTreeSet<(u32, &'static str)>]) -> (usize, String) {
+    let best = row.iter().map(BTreeSet::len).max().unwrap_or(0);
+    let winners: Vec<usize> = (0..row.len()).filter(|&r| row[r].len() == best && best > 0).collect();
+    match winners[..] {
+        [role] => {
+            let names: Vec<&str> = row[role].iter().map(|&(_, name)| name).collect();
+            let mut text = format!("registers:{}", names[..names.len().min(MAX_LISTED)].join(","));
+            if names.len() > MAX_LISTED {
+                text.push_str(&format!(",+{}", names.len() - MAX_LISTED));
+            }
+            (role, text)
+        }
+        _ => {
+            let counts: Vec<String> = (0..row.len())
+                .filter(|&r| !row[r].is_empty())
+                .map(|r| format!("{}={}", table.roles[r].name, row[r].len()))
+                .collect();
+            (table.roles.len(), format!("mixed:{}", counts.join(",")))
+        }
+    }
+}
+
+/// The engine's roots: the entry of the image (`entry`) and the first function its loop calls
+/// (`main-loop`; the loop is the outermost backward jump of the entry function, its body the blocks
+/// between the target and the jump).
+fn engine_roots(session: &Session) -> Vec<(u64, &'static str)> {
+    let program = session.program();
+    let mut roots = Vec::new();
+    let Some(entry) = session.image().entry().and_then(|e| program.function_at(Va(e))) else {
+        return roots;
+    };
+    let entry_va = program.function(entry).entry().0;
+    roots.push((entry_va, "entry"));
+    let (mut builder, mut graph) = (FuncGraphBuilder::new(), FuncGraph::new());
+    if program.function(entry).graph(&mut builder, &mut graph).is_err() {
+        return roots;
+    }
+    let mut loop_body: Option<(Va, Va)> = None;
+    for (block, data) in graph.blocks().iter_enumerated() {
+        for edge in graph.succs(block) {
+            let target = graph.block(edge.target);
+            if target.start <= data.start && loop_body.is_none_or(|(start, _)| target.start < start) {
+                loop_body = Some((target.start, data.end));
+            }
+        }
+    }
+    if let Some((start, end)) = loop_body {
+        let first = graph
+            .all_calls()
+            .iter()
+            .filter(|c| c.va >= start && c.va < end)
+            .filter_map(|c| c.target.map(|t| (c.va, t)))
+            .min_by_key(|&(site, _)| site);
+        if let Some(callee) = first.and_then(|(_, target)| program.function_at(target)) {
+            let callee_va = program.function(callee).entry().0;
+            if callee_va != entry_va {
+                roots.push((callee_va, "main-loop"));
+            }
+        }
+    }
+    roots
+}
+
+/// The file of the roles of an export: what [`RoleSink`] writes next to `index.tsv`.
+pub const GROUPS_FILE: &str = "groups.tsv";
+
+/// The files an earlier role export wrote that a new export of the directory replaces: the role
+/// files `groups.tsv` lists, and `groups.tsv`. A directory export's `functions/` tree is the
+/// caller's.
+pub fn remove_role_files(root: &Path) -> io::Result<()> {
+    let groups = root.join(GROUPS_FILE);
+    let Ok(text) = fs::read_to_string(&groups) else { return Ok(()) };
+    for file in text.lines().skip(1).filter_map(|l| l.split('\t').nth(3)) {
+        // A file name of the table, never a path that leaves the directory.
+        if !file.is_empty() && !file.contains(['/', '\\']) && file != ".." && file != "." {
+            let _ = fs::remove_file(root.join(file));
+        }
+    }
+    fs::remove_file(groups)
+}
+
+/// A directory export whose functions are grouped by role: one `.c` file per role (`screen.c`,
+/// `joystick.c`, `drive.c`, `maincore.c`), each function's text as the directory export has it,
+/// the structures declared once in `types.h`; `index.tsv` says which file each function is in and
+/// `groups.tsv` its role and why. Holds the texts in memory: an Amiga program is small.
+pub struct RoleSink {
+    root: PathBuf,
+    table: RoleTable,
+    texts: Vec<Mutex<Option<String>>>,
+    annotations: Vec<(FuncId, String)>,
+    bytes: u64,
+}
+
+impl RoleSink {
+    pub fn new(root: impl Into<PathBuf>, table: RoleTable) -> RoleSink {
+        RoleSink { root: root.into(), table, texts: Vec::new(), annotations: Vec::new(), bytes: 0 }
+    }
+
+    fn set(&self, entry: &Entry<'_>, text: &str) {
+        *self.texts[entry.id.index()].lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
+    }
+}
+
+impl Sink for RoleSink {
+    fn start(&mut self, session: &Session, _: &[FuncId], _: usize) -> io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        self.texts = (0..session.program().num_functions()).map(|_| Mutex::new(None)).collect();
+        Ok(())
+    }
+
+    fn function(&self, _: usize, entry: &Entry<'_>, text: &str) -> io::Result<()> {
+        self.set(entry, text);
+        Ok(())
+    }
+
+    fn replace(&self, _: usize, entry: &Entry<'_>, text: &str, _: u64) -> io::Result<()> {
+        self.set(entry, text);
+        Ok(())
+    }
+
+    fn inline_declarations(&self) -> bool {
+        false
+    }
+
+    fn annotate(&mut self, _: &Session, entry: &Entry<'_>, lines: &str) -> io::Result<()> {
+        self.annotations.push((entry.id, lines.to_string()));
+        Ok(())
+    }
+
+    fn structures(&mut self, _: &Session, index: &str) -> io::Result<()> {
+        fs::write(self.root.join(STRUCTS_FILE), index)?;
+        self.bytes += index.len() as u64;
+        Ok(())
+    }
+
+    fn data(&mut self, session: &Session, index: &fd_data::DataIndex) -> io::Result<u64> {
+        let written = crate::data::write_files(&self.root, session, index)?;
+        self.bytes += written;
+        Ok(written)
+    }
+
+    fn types(&mut self, _: &Session, declarations: &str) -> io::Result<()> {
+        let mut text = String::from("#pragma once\n#include \"fd_prelude.h\"\n\n");
+        text.push_str(declarations);
+        fs::write(self.root.join(TYPES_FILE), &text)?;
+        self.bytes += text.len() as u64;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        session: &Session,
+        functions: &[Entry<'_>],
+        diagnostics: &[(FuncId, Diagnostic)],
+    ) -> io::Result<u64> {
+        let roles = classify_roles(session, &self.table);
+        let role_of = |entry: u64| roles.binary_search_by_key(&entry, |r| r.entry).ok().map(|i| &roles[i]);
+        let core = self.table.roles.len();
+        let def = |role: usize| self.table.roles.get(role).unwrap_or(&self.table.core);
+        let file_of = |f: &Entry<'_>| def(role_of(f.entry.0).map_or(core, |r| r.role)).file.clone();
+        crate::sink::write_index(&self.root, session, functions, file_of)?;
+        // The prelude and what the texts include.
+        fs::write(self.root.join(PRELUDE_FILE), fd_emit::PRELUDE)?;
+        let mut includes = format!("#include \"{PRELUDE_FILE}\"\n");
+        for header in [TYPES_FILE, GLOBALS_FILE] {
+            if self.root.join(header).is_file() {
+                includes.push_str(&format!("#include \"{header}\"\n"));
+            }
+        }
+        self.annotations.sort_unstable_by_key(|a| a.0);
+        let mut files: Vec<String> = vec![String::new(); core + 1];
+        let mut counts = vec![0usize; core + 1];
+        let mut groups = String::from("address\tname\trole\tfile\tevidence\tconfidence\n");
+        for f in functions {
+            let Some(text) = self.texts[f.id.index()].get_mut().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            let text = match self.annotations.binary_search_by_key(&f.id, |a| a.0) {
+                Ok(i) => with_header_lines(&text, &self.annotations[i].1),
+                Err(_) => text,
+            };
+            let (role, evidence) =
+                role_of(f.entry.0).map_or((core, "none"), |r| (r.role, r.evidence.as_str()));
+            files[role].push_str(&text);
+            files[role].push('\n');
+            counts[role] += 1;
+            groups.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\tlikely\n",
+                f.entry,
+                tsv(&f.c_name().to_string()),
+                def(role).name,
+                def(role).file,
+                evidence
+            ));
+        }
+        let mut written = self.bytes;
+        for role in 0..=core {
+            if counts[role] == 0 {
+                continue;
+            }
+            let head = format!(
+                "/* fast-decomp: the {} functions of role {} of a {:?} {:?} image, in address order; the roles\n * are likely (groups.tsv) */\n{includes}\n",
+                counts[role],
+                def(role).name,
+                session.image().format(),
+                session.image().arch()
+            );
+            let mut out = fs::File::create(self.root.join(&def(role).file))?;
+            out.write_all(head.as_bytes())?;
+            out.write_all(files[role].as_bytes())?;
+            written += (head.len() + files[role].len()) as u64;
+        }
+        fs::write(self.root.join(GROUPS_FILE), &groups)?;
+        let mut diag = io::BufWriter::new(fs::File::create(self.root.join("diagnostics.tsv"))?);
+        crate::sink::write_diagnostics(&mut diag, session, diagnostics)?;
+        diag.flush()?;
+        Ok(written + groups.len() as u64)
+    }
+}

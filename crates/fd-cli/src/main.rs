@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use fd_pipeline::{
     Diagnostic, DirSink, Entry, FileSink, FuncId, FuncOptions, IrStage, JsonWriter, NullSink, Options,
-    RunOptions, RunStats, SelectError, Selector, Session, Sink, State, TextOptions, Va, VerifyOptions,
+    RoleSink, RoleTable, RunOptions, RunStats, SelectError, Selector, Session, Sink, State, TextOptions, Va,
+    VerifyOptions,
 };
 
 /// The command ran and found problems (internal errors, verification failures).
@@ -176,10 +177,14 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export",
-        usage: "export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
+        usage: "export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--group-by device] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
         about: "Decompiles every function. PATH is a directory receiving functions/<bucket>/<address>_<name>.c,\n\
                 index.tsv, diagnostics.tsv and fd_prelude.h; with --single-file PATH is one .c file\n\
                 holding every function in address order (fd_prelude.h is written next to it).\n\
+                --group-by device (an Amiga image) writes one .c file per role in PATH in place of functions/:\n\
+                screen.c, blitter.c, sound.c, joystick.c, mouse.c, keyboard.c, drive.c, serial.c and maincore.c\n\
+                (the engine), by the hardware registers each\n\
+                function accesses, and groups.tsv (the role of each function and why).\n\
                 --name restricts to names containing SUBSTR: their texts are those of a full export with\n\
                 --exact (the whole program is analysed), or local ones (each function with its callees,\n\
                 said in its header) with --local; default exact up to 25000 functions. --no-demand skips\n\
@@ -188,6 +193,7 @@ const COMMANDS: &[Command] = &[
         flags: &[
             ("--out", true),
             ("--single-file", false),
+            ("--group-by", true),
             ("--name", true),
             ("--exact", false),
             ("--local", false),
@@ -1215,15 +1221,23 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
     let Some(target) = args.value("--out") else { return Err(usage_error("export: --out PATH is required")) };
     let target = Path::new(target);
     let single = args.has("--single-file");
+    let grouped = match args.value("--group-by") {
+        None => false,
+        Some("device") => true,
+        Some(other) => {
+            return Err(usage_error(format!("export: --group-by takes `device`, not `{other}`")));
+        }
+    };
+    if grouped && single {
+        return Err(usage_error(
+            "export: --group-by writes several files: it does not go with --single-file",
+        ));
+    }
+    let mut earlier = false;
     if !single && target.exists() {
         let empty = fs::read_dir(target).map(|mut d| d.next().is_none()).unwrap_or(false);
         if fd_pipeline::looks_like_export(target) {
-            // An earlier export: replace its function files so that none is left stale.
-            let functions = target.join("functions");
-            if functions.exists() {
-                fs::remove_dir_all(&functions)
-                    .map_err(|e| usage_error(format!("cannot remove {}: {e}", functions.display())))?;
-            }
+            earlier = true;
         } else if !empty {
             return Err(usage_error(format!(
                 "{} exists and is not an earlier export (no index.tsv): refusing to write into it",
@@ -1232,9 +1246,27 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
         }
     }
     let session = open_session(args)?;
+    if grouped && !fd_pipeline::roles_apply(&session) {
+        return Err(usage_error("export: --group-by device is for an Amiga image (m68k code)"));
+    }
+    if earlier {
+        // An earlier export: replace its function files (and its role files) so that none is left stale.
+        let functions = target.join("functions");
+        if functions.exists() {
+            fs::remove_dir_all(&functions)
+                .map_err(|e| usage_error(format!("cannot remove {}: {e}", functions.display())))?;
+        }
+        fd_pipeline::remove_role_files(target)
+            .map_err(|e| usage_error(format!("cannot remove the role files of {}: {e}", target.display())))?;
+    }
     let select = selection(&session, args);
-    let inner: Box<dyn Sink> =
-        if single { Box::new(FileSink::new(target)) } else { Box::new(DirSink::new(target)) };
+    let inner: Box<dyn Sink> = if single {
+        Box::new(FileSink::new(target))
+    } else if grouped {
+        Box::new(RoleSink::new(target, RoleTable::default()))
+    } else {
+        Box::new(DirSink::new(target))
+    };
     // A selection is printed from a run over every function (the export's texts) or from its
     // callees only (local texts, said in each header).
     let (options, mut sink): (RunOptions, Box<dyn Sink>) = match select {

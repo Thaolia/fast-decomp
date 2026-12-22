@@ -1,0 +1,138 @@
+//! `export --group-by device`: the functions of an Amiga program in one file per role.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn fast_decomp(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fast-decomp")).args(args).output().expect("run fast-decomp")
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/../fd-image/tests/fixtures/amiga/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// An empty directory of this test, under the target directory.
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("roles-{name}"));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn export(args: &[&str]) -> Output {
+    let out = fast_decomp(&[&["export"], args].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+fn rows(path: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').map(str::to_string).collect())
+        .collect()
+}
+
+/// The text of a function in a file: from its header comment (`/* name @ address`) to the next
+/// function's.
+fn text_of<'a>(file: &'a str, name: &str) -> &'a str {
+    let start = file.find(&format!("/* {name} @ ")).unwrap_or_else(|| panic!("{name} not in the file"));
+    let end = file[start + 1..].find("\n/* ").map_or(file.len(), |at| start + 1 + at + 1);
+    &file[start..end]
+}
+
+#[test]
+fn the_functions_are_written_one_file_per_role_with_the_text_a_directory_export_gives() {
+    let (grouped, plain) = (scratch("grouped"), scratch("plain"));
+    let program = fixture("roles");
+    export(&[&program, "--out", grouped.to_str().unwrap(), "--group-by", "device"]);
+    export(&[&program, "--out", plain.to_str().unwrap()]);
+
+    assert!(!grouped.join("functions").exists(), "no function files next to the role files");
+    let groups = rows(&grouped.join("groups.tsv"));
+    let role_of: Vec<(&str, &str, &str)> =
+        groups.iter().map(|r| (r[1].as_str(), r[2].as_str(), r[3].as_str())).collect();
+    assert_eq!(
+        role_of,
+        [
+            ("_main", "core", "maincore.c"),
+            ("_frame", "core", "maincore.c"),
+            ("_draw", "screen", "screen.c"),
+            ("_plot", "screen", "screen.c"),
+            ("_stick", "joystick", "joystick.c"),
+            ("_motor", "drive", "drive.c"),
+            ("_blend", "screen", "screen.c"),
+            ("_tie", "core", "maincore.c"),
+            ("_step", "core", "maincore.c"),
+            ("_shared", "core", "maincore.c"),
+            ("_pointer", "mouse", "mouse.c"),
+            ("_typing", "keyboard", "keyboard.c"),
+            ("_voice", "sound", "sound.c"),
+            ("_comm", "serial", "serial.c"),
+            ("_fill", "blitter", "blitter.c"),
+        ]
+    );
+    assert!(groups.iter().all(|r| r[5] == "likely"), "{groups:?}");
+
+    // `index.tsv` says where each function is; each text is the directory export's.
+    let index = rows(&grouped.join("index.tsv"));
+    let plain_index = rows(&plain.join("index.tsv"));
+    assert_eq!(index.len(), 15);
+    for (row, plain_row) in index.iter().zip(&plain_index) {
+        let name = &row[2];
+        let file = fs::read_to_string(grouped.join(&row[4])).expect("role file");
+        let alone = fs::read_to_string(plain.join(&plain_row[4])).expect("function file");
+        assert_eq!(text_of(&file, name).trim_end(), alone.trim_end(), "{name}");
+        assert!(file.contains("#include \"fd_prelude.h\""), "{file}");
+    }
+
+    // Each file holds its role's functions, by address.
+    let screen = fs::read_to_string(grouped.join("screen.c")).expect("screen.c");
+    let at = |name: &str| screen.find(&format!("/* {name} @ ")).expect(name);
+    assert!(at("_draw") < at("_plot") && at("_plot") < at("_blend"));
+    assert!(!screen.contains("/* _stick @ ") && !screen.contains("/* _main @ "));
+    assert!(screen.starts_with("/* fast-decomp: the 3 functions of role screen"), "{screen}");
+}
+
+/// An export of the same directory without `--group-by` leaves no role file behind, and the
+/// other way round.
+#[test]
+fn a_new_export_replaces_the_files_of_the_earlier_one() {
+    let dir = scratch("replace");
+    let program = fixture("roles");
+    let out = dir.to_str().unwrap();
+    export(&[&program, "--out", out, "--group-by", "device"]);
+    assert!(dir.join("screen.c").is_file() && dir.join("groups.tsv").is_file());
+    export(&[&program, "--out", out]);
+    assert!(
+        !dir.join("screen.c").exists()
+            && !dir.join("groups.tsv").exists()
+            && !dir.join("maincore.c").exists()
+    );
+    assert!(dir.join("functions").is_dir());
+    export(&[&program, "--out", out, "--group-by", "device"]);
+    assert!(!dir.join("functions").exists());
+    assert!(dir.join("drive.c").is_file());
+}
+
+#[test]
+fn group_by_is_refused_where_it_means_nothing() {
+    let dir = scratch("refused");
+    let out = dir.to_str().unwrap();
+    let program = fixture("roles");
+    let word = fast_decomp(&["export", &program, "--out", out, "--group-by", "files"]);
+    assert_eq!(word.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&word.stderr).contains("--group-by takes `device`"));
+    let single = fast_decomp(&["export", &program, "--out", out, "--single-file", "--group-by", "device"]);
+    assert_eq!(single.status.code(), Some(2));
+    let x86 = format!("{}/../fd-image/tests/fixtures/pe-gnu.exe", env!("CARGO_MANIFEST_DIR"));
+    let other = fast_decomp(&["export", &x86, "--out", out, "--group-by", "device"]);
+    assert_eq!(other.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&other.stderr).contains("Amiga image"),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    assert!(!dir.exists(), "nothing is written when the option is refused");
+}
