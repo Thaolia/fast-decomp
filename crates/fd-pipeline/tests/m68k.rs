@@ -1287,6 +1287,69 @@ fn the_functions_get_the_role_of_the_hardware_they_touch() {
     assert_eq!(role_of("_frame"), ("core".into(), "engine-root:main-loop".into()));
 }
 
+/// An entry with no loop of its own does not hide the main loop: the loops that call something
+/// that reads the raster position (`mainloop.s`) are the program's, and the outermost of them
+/// names its first call, whatever register it reads (VHPOSR, INTREQR, VPOSR) and whether it calls
+/// what reads it or reads it itself. A counted loop that waits for nothing, in a function that waits
+/// elsewhere (`setup`), and a loop inside a loop (`level` calls `tick`), are not.
+#[test]
+fn the_main_loop_is_found_by_what_it_waits_for_when_the_entry_has_no_loop() {
+    let session = open("mainloop");
+    let table = fd_pipeline::RoleTable::default();
+    let roles = fd_pipeline::classify_roles(&session, &table);
+    let evidence = |name: &str| {
+        let entry = session.program().function(id(&session, name)).entry().0;
+        roles.iter().find(|r| r.entry == entry).unwrap_or_else(|| panic!("{name}: no role")).evidence.clone()
+    };
+    assert_eq!(evidence("_start"), "engine-root:entry");
+    assert_eq!(evidence("_level"), "engine-root:main-loop");
+    assert_eq!(evidence("_pulse"), "engine-root:main-loop", "the loop reads INTREQR itself");
+    assert_eq!(evidence("_ping"), "engine-root:main-loop", "the loop reads VPOSR itself");
+    assert_eq!(evidence("_clear"), "none", "setup waits, but not in its loop");
+    assert_eq!(evidence("_tick"), "none", "inside the loop of game");
+    assert_eq!(evidence("_game"), "none");
+    let marked = roles.iter().filter(|r| r.evidence == "engine-root:main-loop").count();
+    assert_eq!(marked, 3);
+    // The loop of the entry comes first: a loop that waits elsewhere is not looked for then.
+    let entry_loop = open("mainentry");
+    let roles = fd_pipeline::classify_roles(&entry_loop, &table);
+    let evidence = |name: &str| {
+        let entry = entry_loop.program().function(id(&entry_loop, name)).entry().0;
+        roles.iter().find(|r| r.entry == entry).unwrap_or_else(|| panic!("{name}: no role")).evidence.clone()
+    };
+    assert_eq!(evidence("_frame"), "engine-root:main-loop");
+    assert_eq!(evidence("_beat"), "none");
+    // No wait for the raster anywhere: no main loop is invented.
+    let calc = open("calc");
+    let calc_roles = fd_pipeline::classify_roles(&calc, &table);
+    assert!(calc_roles.iter().all(|r| r.evidence != "engine-root:main-loop"));
+}
+
+/// Firmware has no main loop to find by what it waits for: the same code as a program of its own
+/// (a loop that calls and waits for the raster, below an entry with no loop) is marked in a program
+/// and not in a ROM image (`romwait.bin`, padded to the size and address of a ROM).
+#[test]
+fn a_rom_image_gets_no_main_loop_from_what_it_waits_for() {
+    let code =
+        std::fs::read(format!("{}/../fd-image/tests/fixtures/amiga/romwait.bin", env!("CARGO_MANIFEST_DIR")))
+            .expect("the code of the image");
+    let mut rom = vec![0u8; 512 << 10];
+    rom[0..4].copy_from_slice(&0x8000u32.to_be_bytes());
+    rom[4..8].copy_from_slice(&0xf8_0010u32.to_be_bytes());
+    rom[0x10..0x10 + code.len()].copy_from_slice(&code);
+    let path = std::env::temp_dir().join(format!("fd-romwait-{}.rom", std::process::id()));
+    std::fs::write(&path, &rom).expect("a temporary image");
+    let session = fd_pipeline::open(&path, &Options { jobs: 2, ..Options::default() });
+    let _ = std::fs::remove_file(&path);
+    let session = session.expect("the image opens");
+    assert_eq!(session.image().format(), fd_image::Format::AmigaRom);
+    let roles = fd_pipeline::classify_roles(&session, &fd_pipeline::RoleTable::default());
+    let evidence = |entry: u64| roles.iter().find(|r| r.entry == entry).map(|r| r.evidence.as_str());
+    assert_eq!(evidence(0xf8_0010), Some("engine-root:entry"));
+    assert_eq!(evidence(0xf8_0026), Some("none"), "the call of the loop, which no register names");
+    assert!(roles.iter().all(|r| r.evidence != "engine-root:main-loop"));
+}
+
 /// The functions that have no name take the prefix of their role (`rolesbare`: `roles` linked
 /// without symbols): in the title, in the header, and where another function calls them. The
 /// prefix is the role's name and an underscore; the engine's is `core_`. Without prefixes the

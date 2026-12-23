@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use fd_core::{Diagnostic, FuncGraph, FuncGraphBuilder, Va};
 use fd_discover::FuncId;
+use fd_image::Format;
 
 use crate::amiga_hw;
 use crate::hwregs::register_uses;
@@ -117,7 +118,8 @@ pub fn classify_roles(session: &Session, table: &RoleTable) -> Vec<FunctionRole>
     let core = table.roles.len();
     // The registers each function accesses, per role: (address, name), sorted.
     let mut votes: BTreeMap<u64, Vec<BTreeSet<Vote>>> = BTreeMap::new();
-    for register in register_uses(session) {
+    let uses = register_uses(session);
+    for register in &uses {
         let Some(role) = table.role_of_register(register.name) else { continue };
         let direct = register.readers.iter().chain(&register.writers).map(|&e| (e, false));
         for (entry, indexed) in direct.chain(register.indexed.iter().map(|&e| (e, true))) {
@@ -135,7 +137,12 @@ pub fn classify_roles(session: &Session, table: &RoleTable) -> Vec<FunctionRole>
             }
         }
     }
-    let roots = engine_roots(session);
+    let waiters: Vec<u64> = uses
+        .iter()
+        .filter(|r| WAIT_REGISTERS.contains(&r.name))
+        .flat_map(|r| r.readers.iter().copied())
+        .collect();
+    let roots = engine_roots(session, &waiters);
     let mut out: Vec<FunctionRole> = Vec::with_capacity(program.num_functions());
     let mut leaves: Vec<usize> = Vec::new();
     for f in program.functions() {
@@ -213,10 +220,17 @@ fn vote(table: &RoleTable, row: &[BTreeSet<Vote>]) -> (usize, String) {
     }
 }
 
-/// The engine's roots: the entry of the image (`entry`) and the first function its loop calls
-/// (`main-loop`; the loop is the outermost backward jump of the entry function, its body the blocks
-/// between the target and the jump).
-fn engine_roots(session: &Session) -> Vec<(u64, &'static str)> {
+/// The registers whose reading waits for the display: the raster position and the interrupt
+/// requests (the frame's end is one of them).
+const WAIT_REGISTERS: [&str; 3] = ["VPOSR", "VHPOSR", "INTREQR"];
+
+/// The engine's roots: the entry of the image (`entry`) and the first function a loop calls
+/// (`main-loop`). The loop is the outermost backward jump of a function, its body the blocks
+/// between the target and the jump. The loop of the entry comes first; when the entry has none
+/// (the entry of a run that stopped far from the top of the program), the loops that wait for the
+/// display are the program's (not a ROM's): a function whose loop calls a function that reads one of
+/// `WAIT_REGISTERS` (or that reads one itself), the outermost of them.
+fn engine_roots(session: &Session, waiters: &[u64]) -> Vec<(u64, &'static str)> {
     let program = session.program();
     let mut roots = Vec::new();
     let Some(entry) = session.image().entry().and_then(|e| program.function_at(Va(e))) else {
@@ -225,8 +239,60 @@ fn engine_roots(session: &Session) -> Vec<(u64, &'static str)> {
     let entry_va = program.function(entry).entry().0;
     roots.push((entry_va, "entry"));
     let (mut builder, mut graph) = (FuncGraphBuilder::new(), FuncGraph::new());
-    if program.function(entry).graph(&mut builder, &mut graph).is_err() {
+    let calls = loop_calls(session, entry, &mut builder, &mut graph);
+    if let Some(callee) = calls.first().and_then(|&target| program.function_at(target)) {
+        let callee_va = program.function(callee).entry().0;
+        if callee_va != entry_va {
+            roots.push((callee_va, "main-loop"));
+        }
         return roots;
+    }
+    // Firmware has no main loop: what waits in a ROM is its boot and its libraries.
+    if session.image().format() == Format::AmigaRom {
+        return roots;
+    }
+    // The functions that read a register that waits, and the ones that reach one through calls.
+    let mut waiting = vec![false; program.num_functions()];
+    let mut work: Vec<FuncId> = waiters.iter().filter_map(|&w| program.function_at(Va(w))).collect();
+    let reads: BTreeSet<FuncId> = work.iter().copied().collect();
+    while let Some(f) = work.pop() {
+        if !std::mem::replace(&mut waiting[f.index()], true) {
+            work.extend(program.callers(f).iter().map(|e| e.function()));
+        }
+    }
+    // The functions whose loop calls what waits: with the first function the loop calls.
+    let mut candidates: Vec<(FuncId, FuncId)> = Vec::new();
+    for f in program.functions().map(|f| f.id()).filter(|f| waiting[f.index()]) {
+        let calls: Vec<FuncId> = loop_calls(session, f, &mut builder, &mut graph)
+            .into_iter()
+            .filter_map(|t| program.function_at(t))
+            .collect();
+        if let Some(&first) = calls.iter().find(|&&c| c != f)
+            && (reads.contains(&f) || calls.iter().any(|c| waiting[c.index()]))
+        {
+            candidates.push((f, first));
+        }
+    }
+    // The outermost: none of the others calls it.
+    let reach: Vec<BTreeSet<FuncId>> = candidates.iter().map(|&(f, _)| reachable(session, f)).collect();
+    for (i, &(f, first)) in candidates.iter().enumerate() {
+        if !(0..candidates.len()).any(|j| j != i && reach[j].contains(&f)) {
+            roots.push((program.function(first).entry().0, "main-loop"));
+        }
+    }
+    roots
+}
+
+/// The direct calls inside the outermost loop of `function`, by address (the targets; a call
+/// that is not direct has none). Empty when the function has no loop.
+fn loop_calls(
+    session: &Session,
+    function: FuncId,
+    builder: &mut FuncGraphBuilder,
+    graph: &mut FuncGraph,
+) -> Vec<Va> {
+    if session.program().function(function).graph(builder, graph).is_err() {
+        return Vec::new();
     }
     let mut loop_body: Option<(Va, Va)> = None;
     for (block, data) in graph.blocks().iter_enumerated() {
@@ -237,21 +303,28 @@ fn engine_roots(session: &Session) -> Vec<(u64, &'static str)> {
             }
         }
     }
-    if let Some((start, end)) = loop_body {
-        let first = graph
-            .all_calls()
-            .iter()
-            .filter(|c| c.va >= start && c.va < end)
-            .filter_map(|c| c.target.map(|t| (c.va, t)))
-            .min_by_key(|&(site, _)| site);
-        if let Some(callee) = first.and_then(|(_, target)| program.function_at(target)) {
-            let callee_va = program.function(callee).entry().0;
-            if callee_va != entry_va {
-                roots.push((callee_va, "main-loop"));
-            }
+    let Some((start, end)) = loop_body else { return Vec::new() };
+    let mut sites: Vec<(Va, Va)> = graph
+        .all_calls()
+        .iter()
+        .filter(|c| c.va >= start && c.va < end)
+        .filter_map(|c| c.target.map(|t| (c.va, t)))
+        .collect();
+    sites.sort();
+    sites.into_iter().map(|(_, target)| target).collect()
+}
+
+/// The functions `function` reaches through direct calls and tail jumps, itself included.
+fn reachable(session: &Session, function: FuncId) -> BTreeSet<FuncId> {
+    let program = session.program();
+    let mut seen = BTreeSet::new();
+    let mut work = vec![function];
+    while let Some(f) = work.pop() {
+        if seen.insert(f) {
+            work.extend(program.callees(f).iter().map(|e| e.function()));
         }
     }
-    roots
+    seen
 }
 
 /// The file of the roles of an export: what [`RoleSink`] writes next to `index.tsv`.

@@ -428,8 +428,10 @@ written) with `--exact` or on images of at most 25,000 functions, else local, sa
   `serial.c` and `maincore.c` (the functions that touch none of these parts of the machine: the engine), each with its functions' texts as the directory export has
   them, address order, the structures declared once in `types.h`. `index.tsv`'s `file` is the role file and
   `groups.tsv` (`address name role file evidence confidence`) says each function's role and why
-  (`registers:BPL1PTH,COLOR00`, `registers:AUD0VOL[idx]` for a register reached through an index, `helper`, `mixed:screen=1,drive=1`, `engine-root:main-loop`, `none`; always
-  `likely`). The role comes from the hardware registers the function accesses, not from its name
+  (`registers:BPL1PTH,COLOR00`, `registers:AUD0VOL[idx]` for a register reached through an index, `helper`, `mixed:screen=1,drive=1`, `engine-root:entry`, `engine-root:main-loop`, `none`; always
+  `likely`). `engine-root:main-loop` is the first function the entry's loop calls, or, when the entry has no loop
+  (the entry of a snapshot is where the run stopped), the first function called by a loop that waits for the
+  raster or an interrupt request (not looked for in a ROM). The role comes from the hardware registers the function accesses, not from its name
   (docs/internals/M68K.md, *Roles*), and the functions that have no name are named after it
   (`screen_sub_3f99a`; `index.tsv`'s `source` is `role`; a name the image or the project gives is kept). Exporting into an earlier export replaces its role files too.
 - `--single-file`: `PATH` is one `.c` file with every function in address order, starting with
