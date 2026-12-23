@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use fd_core::{Diagnostic, FuncGraph, FuncGraphBuilder, Va};
 use fd_discover::FuncId;
 
-use crate::hwregs::hardware_registers;
+use crate::amiga_hw;
+use crate::hwregs::register_uses;
 use crate::session::Session;
 use crate::sink::{
     Entry, GLOBALS_FILE, PRELUDE_FILE, STRUCTS_FILE, Sink, TYPES_FILE, tsv, with_header_lines,
@@ -115,12 +116,23 @@ pub fn classify_roles(session: &Session, table: &RoleTable) -> Vec<FunctionRole>
     let program = session.program();
     let core = table.roles.len();
     // The registers each function accesses, per role: (address, name), sorted.
-    let mut votes: BTreeMap<u64, Vec<BTreeSet<(u32, &'static str)>>> = BTreeMap::new();
-    for register in hardware_registers(session) {
+    let mut votes: BTreeMap<u64, Vec<BTreeSet<Vote>>> = BTreeMap::new();
+    for register in register_uses(session) {
         let Some(role) = table.role_of_register(register.name) else { continue };
-        for &entry in register.readers.iter().chain(&register.writers) {
+        let direct = register.readers.iter().chain(&register.writers).map(|&e| (e, false));
+        for (entry, indexed) in direct.chain(register.indexed.iter().map(|&e| (e, true))) {
             let row = votes.entry(entry).or_insert_with(|| vec![BTreeSet::new(); core]);
-            row[role].insert((register.address, register.name));
+            row[role].insert((register.address, register.name, indexed));
+            // An index that picks the register may as well pick the next one: when that one is another
+            // role's (JOY0DAT, the mouse's, and JOY1DAT, the joystick's), the access is both, a tie.
+            if indexed
+                && (0xdff000..0xe00000).contains(&register.address)
+                && let Some(name) = amiga_hw::register(u64::from(register.address) + 2)
+                && let Some(other) = table.role_of_register(name)
+                && other != role
+            {
+                row[other].insert((register.address + 2, name, true));
+            }
         }
     }
     let roots = engine_roots(session);
@@ -172,13 +184,19 @@ pub fn classify_roles(session: &Session, table: &RoleTable) -> Vec<FunctionRole>
     out
 }
 
+/// A register a function accesses: its address, its name, and whether only through an index.
+type Vote = (u32, &'static str, bool);
+
 /// The winning role of a function from the registers of each role it accesses, and why.
-fn vote(table: &RoleTable, row: &[BTreeSet<(u32, &'static str)>]) -> (usize, String) {
+fn vote(table: &RoleTable, row: &[BTreeSet<Vote>]) -> (usize, String) {
     let best = row.iter().map(BTreeSet::len).max().unwrap_or(0);
     let winners: Vec<usize> = (0..row.len()).filter(|&r| row[r].len() == best && best > 0).collect();
     match winners[..] {
         [role] => {
-            let names: Vec<&str> = row[role].iter().map(|&(_, name)| name).collect();
+            let names: Vec<String> = row[role]
+                .iter()
+                .map(|&(_, name, indexed)| if indexed { format!("{name}[idx]") } else { name.to_string() })
+                .collect();
             let mut text = format!("registers:{}", names[..names.len().min(MAX_LISTED)].join(","));
             if names.len() > MAX_LISTED {
                 text.push_str(&format!(",+{}", names.len() - MAX_LISTED));

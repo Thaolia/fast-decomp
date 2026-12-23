@@ -3,11 +3,13 @@
 # (http://sun.hasenbraten.de/vasm/, http://sun.hasenbraten.de/vlink/).
 set -e
 cd "$(dirname "$0")"
-for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf pairs2 wide word voids noret tailfn regtable codevar hwregs irq fragweb retcall regjump signedtab offtab patchself hwaccess patchstep hwflow oddtext indexjunk shiftentry zeropad zerodata stubtable roles callkeep; do
+for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf pairs2 wide word voids noret tailfn regtable codevar hwregs irq fragweb retcall regjump signedtab offtab patchself hwaccess patchstep hwflow oddtext indexjunk shiftentry zeropad zerodata stubtable roles callkeep indexed; do
     vasmm68k_mot -quiet -no-opt -Fhunk -o "$name.o" "$name.s"
 done
 # The 68020 form (d32,a4) of a small-data access needs the full extension word.
 vasmm68k_mot -quiet -no-opt -m68020 -Fhunk -o smalldata.o smalldata.s
+# A memory indirection with an index (indexed020.s).
+vasmm68k_mot -quiet -no-opt -m68020 -Fhunk -o indexed020.o indexed020.s
 # Words of the 68020 inside functions: the 68000 model reads them as the 68000 does (cpumodel.s).
 vasmm68k_mot -quiet -no-opt -m68020 -m68881 -Fhunk -o cpumodel.o cpumodel.s
 # Words of the 68010, and the 68020's it lacks (the 68010 model, cpu68010.s).
@@ -58,6 +60,8 @@ vlink -bamigahunk -o hwaccess hwaccess.o
 vlink -bamigahunk -o patchstep patchstep.o
 vlink -bamigahunk -o hwflow hwflow.o
 vlink -bamigahunk -o callkeep callkeep.o
+vlink -bamigahunk -o indexed indexed.o
+vlink -bamigahunk -o indexed020 indexed020.o
 vlink -bamigahunk -o cpumodel cpumodel.o
 vlink -bamigahunk -o cpu68010 cpu68010.o
 vlink -bamigahunk -s -o oddtext oddtext.o
@@ -68,4 +72,4 @@ vlink -bamigahunk -s -o zerodata zerodata.o
 vlink -bamigahunk -s -o stubtable stubtable.o
 vlink -bamigahunk -o roles roles.o
 vlink -bamigahunk -s -o rolesbare roles.o
-rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o indexjunk.o shiftentry.o zeropad.o zerodata.o stubtable.o roles.o callkeep.o cpumodel.o cpu68010.o
+rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o indexjunk.o shiftentry.o zeropad.o zerodata.o stubtable.o roles.o callkeep.o indexed.o indexed020.o cpumodel.o cpu68010.o

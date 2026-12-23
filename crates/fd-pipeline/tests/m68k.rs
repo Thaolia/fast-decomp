@@ -1166,6 +1166,57 @@ fn an_address_register_keeps_its_constant_across_a_call_that_leaves_it_alone() {
     );
 }
 
+/// An access through an index names the register its base and displacement give, for the role of the
+/// function and for nothing else (`indexed.s`): the index is not known, so the register is the first
+/// of those it walks, and the lists of who accesses what and the stores into the code stay the exact
+/// ones. `voices` picks a voice by a number and is the sound's (AUD0VOL, marked `[idx]`); `mixed` has
+/// COLOR00 by address and AUD0LCH by index, a tie that goes to the core; `table` adds a register
+/// number to the start of the chip, which is no register, `memory` indexes plain memory and `selfmod`
+/// its own code; `both` writes AUD0VOL by its address and by an index: one register, one vote;
+/// `ports` reads the game port an index picks, JOY0DAT or JOY1DAT, the mouse's or the joystick's: a
+/// tie, so the core's.
+#[test]
+fn an_indexed_access_names_the_first_register_it_walks_for_the_roles_only() {
+    let session = open("indexed");
+    let entry = |name: &str| session.program().function(id(&session, name)).entry().0;
+    let (mixed, both) = (entry("mixed"), entry("both"));
+    let found: Vec<_> = fd_pipeline::hardware_registers(&session)
+        .into_iter()
+        .map(|r| (r.name, r.readers, r.writers))
+        .collect();
+    assert_eq!(found, [("AUD0VOL", vec![], vec![both]), ("COLOR00", vec![], vec![mixed])]);
+    assert!(fd_pipeline::patched_code(&session).is_empty());
+    let table = fd_pipeline::RoleTable::default();
+    let roles = fd_pipeline::classify_roles(&session, &table);
+    let role_of = |name: &str| {
+        let entry = session.program().function(id(&session, name)).entry().0;
+        let r = roles.iter().find(|r| r.entry == entry).unwrap_or_else(|| panic!("{name}: no role"));
+        let role = table.roles.get(r.role).unwrap_or(&table.core).name.as_str();
+        (role.to_string(), r.evidence.clone())
+    };
+    assert_eq!(role_of("voices"), ("sound".into(), "registers:AUD0VOL[idx]".into()));
+    assert_eq!(role_of("mixed"), ("core".into(), "mixed:screen=1,sound=1".into()));
+    assert_eq!(role_of("table"), ("core".into(), "none".into()));
+    assert_eq!(role_of("memory"), ("core".into(), "none".into()));
+    assert_eq!(role_of("selfmod"), ("core".into(), "none".into()));
+    assert_eq!(role_of("both"), ("sound".into(), "registers:AUD0VOL".into()));
+    // An index that can pick the next register too: JOY0DAT or JOY1DAT, the mouse's or the joystick's.
+    assert_eq!(role_of("ports"), ("core".into(), "mixed:joystick=1,mouse=1".into()));
+}
+
+/// A memory indirection with an index (`move.w d0,([8,a1],d1.w)`, 68020, `indexed020.s`) goes to the
+/// address stored in memory: a1 and the displacement name nothing, so no register is voted for.
+#[test]
+fn a_memory_indirection_with_an_index_names_no_register() {
+    let session = open("indexed020");
+    assert!(fd_pipeline::hardware_registers(&session).is_empty());
+    let table = fd_pipeline::RoleTable::default();
+    let roles = fd_pipeline::classify_roles(&session, &table);
+    let entry = session.program().function(id(&session, "through")).entry().0;
+    let r = roles.iter().find(|r| r.entry == entry).expect("a role");
+    assert_eq!((table.roles.get(r.role).is_none(), r.evidence.as_str()), (true, "none"));
+}
+
 /// A register stepped by the source of a move (`move.w (a0)+,(a1)+`, `patchstep.s`) is stepped for
 /// the store through it that follows: the word rewritten is the second of `patch`, not the first.
 #[test]

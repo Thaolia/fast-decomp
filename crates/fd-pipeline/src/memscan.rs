@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use fd_image::{Arch, Bytes};
-use fd_m68k::{Ea, Flow, Insn, Op, Operand, Size};
+use fd_m68k::{Base, Ea, Flow, Insn, Op, Operand, Size};
 
 use crate::session::Session;
 
@@ -16,6 +16,9 @@ pub(crate) struct Access {
     pub size: u32,
     pub read: bool,
     pub write: bool,
+    /// Through an index (`8(a1,d1.w)`) whose value is not known: `address` is where the index 0 goes,
+    /// the first of the places the access can reach. Only [`scan_indexed`] gives these.
+    pub indexed: bool,
 }
 
 /// The address registers' constants: `Some` where every path to the point holds the same one.
@@ -39,12 +42,23 @@ struct Block {
 /// register keeps it only when every path brings the same one. A call of a function that changes the
 /// register, `movem`, `exg`, `link` and any other write forget it; so does the entry of the function
 /// and of a block that the scan does not reach by a direct jump, and every block of a function that
-/// jumps through a register (its targets are not known). An access through any other register, or through an index, is not found.
+/// jumps through a register (its targets are not known). An access through any other register is not
+/// found, nor one through an index (unless the caller asks, [`scan_indexed`]).
 ///
 /// A call keeps the constant of the registers that the function it calls does not change (`Clobbers`):
 /// `lea $dff000,a2`, `bsr` of a function that leaves a2 alone, `move.w d0,$40(a2)`. A call through a
 /// register forgets them all; a call of a library (`jsr -552(a6)`) keeps all but a0 and a1.
-pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access])) {
+pub(crate) fn scan(session: &Session, visit: impl FnMut(u64, &Insn, &[Access])) {
+    scan_with(session, false, visit);
+}
+
+/// [`scan`], with the accesses through an index too (`move.w d0,8(a1,d1.w)` with a constant in a1):
+/// the index is not known, so the access is given at the address of index 0, and flagged `indexed`.
+pub(crate) fn scan_indexed(session: &Session, visit: impl FnMut(u64, &Insn, &[Access])) {
+    scan_with(session, true, visit);
+}
+
+fn scan_with(session: &Session, indexed: bool, mut visit: impl FnMut(u64, &Insn, &[Access])) {
     let image = session.image();
     if image.arch() != Arch::M68k {
         return;
@@ -79,7 +93,7 @@ pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access
         let entering = entry_states(blocks, *entry, &clobbers);
         for (block, mut known) in blocks.iter().zip(entering) {
             for insn in &block.insns {
-                let accesses = accesses(insn, &mut known);
+                let accesses = accesses(insn, &mut known, indexed);
                 visit(*entry, insn, &accesses);
                 track(insn, &mut known, &clobbers);
             }
@@ -213,7 +227,7 @@ fn effect(blocks: &[Block]) -> Effect {
 /// What `block` does to the constants: the state after its last instruction.
 fn through(block: &Block, mut known: Known, clobbers: &Clobbers) -> Known {
     for insn in &block.insns {
-        accesses(insn, &mut known);
+        accesses(insn, &mut known, false);
         track(insn, &mut known, clobbers);
     }
     known
@@ -314,7 +328,7 @@ fn reads_what_it_writes(op: Op) -> bool {
 
 /// The accesses of `insn`, in operand order, with `known` the address registers that hold a
 /// constant; the register of a `(an)+` or `-(an)` is stepped, whichever operand it is in.
-fn accesses(insn: &Insn, known: &mut Known) -> Vec<Access> {
+fn accesses(insn: &Insn, known: &mut Known, indexed: bool) -> Vec<Access> {
     // These name an address without reading it, or transfer control or registers.
     if matches!(insn.op, Op::Lea | Op::Pea | Op::Jmp | Op::Jsr | Op::Movem) {
         return Vec::new();
@@ -329,8 +343,16 @@ fn accesses(insn: &Insn, known: &mut Known) -> Vec<Access> {
             _ if insn.op == Op::Btst => 1,
             _ => insn.size.bytes().max(1),
         };
+        let mut by_index = false;
         let address = match ea {
             Ea::AbsL(a) | Ea::AbsW(a) | Ea::PcDisp(a) => Some(a),
+            Ea::Indexed(x) if indexed && x.index.is_some() && x.mem.is_none() => match x.base {
+                Base::A(r) => {
+                    by_index = true;
+                    known[usize::from(r)].map(|a| a.wrapping_add(x.disp as u32))
+                }
+                _ => None,
+            },
             Ea::Ind(r) => known[usize::from(r)],
             Ea::Disp(r, d) => known[usize::from(r)].map(|a| a.wrapping_add(d as i32 as u32)),
             Ea::PostInc(r) => {
@@ -347,7 +369,7 @@ fn accesses(insn: &Insn, known: &mut Known) -> Vec<Access> {
         };
         if let Some(address) = address {
             let read = !is_write || reads_what_it_writes(insn.op);
-            found.push(Access { address, size, read, write: is_write });
+            found.push(Access { address, size, read, write: is_write, indexed: by_index });
         }
     }
     found
