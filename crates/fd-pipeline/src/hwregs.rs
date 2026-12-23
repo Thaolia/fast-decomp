@@ -20,7 +20,8 @@ pub struct HardwareRegister {
 
 /// The hardware registers (the custom chip's and the two CIAs') that the program's instructions
 /// access at an address the instruction or an address register that holds a constant there names
-/// (see `memscan::scan`: the constant follows the function's blocks, not calls), with
+/// (see `memscan::scan`: the constant follows the function's blocks and the calls that leave the
+/// register alone), with
 /// the functions that read and write them, by address. A word or long access covers every register
 /// it spans. A read-modify-write (`bset`, `add` to memory) is both. Empty on an image that is not
 /// an Amiga one.

@@ -1,8 +1,9 @@
 ; The constant of an address register across blocks, for the scan of hardware registers.
 ; `_main` loads a6 in its first block and writes through it in the next two, one of them after a
 ; join of two paths that both carry it. `looping` writes through a register in a loop (a back
-; edge). `diverge` joins two paths that load different constants, `callreset` writes after a call:
-; neither access is found, the absolute read next to it is.
+; edge). `diverge` joins two paths that load different constants, `callreset` writes after a call that
+; changes the register (callkeep.s has the calls that do not): neither access is found, the absolute
+; read next to it is.
 
         section code,code
 
@@ -35,8 +36,8 @@ diverge:
         rts
 
 callreset:
-        lea     $dff000,a4
+        lea     $dff000,a6
         move.w  $dff008,d2          ; DSKDATR, absolute
-        bsr.s   looping
-        move.w  d1,$9c(a4)          ; after a call: not followed
+        bsr.s   looping             ; which loads a6 again
+        move.w  d1,$9c(a6)          ; after a call that changes a6: not followed
         rts

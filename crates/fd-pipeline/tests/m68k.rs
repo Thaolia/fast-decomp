@@ -1131,6 +1131,41 @@ fn an_address_register_keeps_its_constant_across_the_blocks_that_agree_on_it() {
     );
 }
 
+/// What a call does to the constant of an address register (`callkeep.s`). Kept across a function
+/// that does not change the register (`keeps`), that only reads it (`compared`), whose `movem` puts
+/// it back (`saved`), whose `link` and `unlk` do (`linked`), that ends in a jump to one that does not
+/// change it (`stubbed`) and across a call of a library (`library`, through a6). Lost when the
+/// function changes it (`clobbered`), two calls down (`deep`), by a jump into the one that does
+/// (`thrown`), by a postincrement (`stepped`) and by a call through a register (`indirect`). Those
+/// five have the absolute read next to them.
+#[test]
+fn an_address_register_keeps_its_constant_across_a_call_that_leaves_it_alone() {
+    let session = open("callkeep");
+    let (keeps, clobbered, saved, deep, library) = (0x200032, 0x20004a, 0x200070, 0x200082, 0x200096);
+    let (indirect, linked, stubbed, thrown) = (0x2000a6, 0x2000c4, 0x2000d6, 0x2000e8);
+    let (compared, stepped) = (0x200100, 0x200112);
+    let found: Vec<_> = fd_pipeline::hardware_registers(&session)
+        .into_iter()
+        .map(|r| (r.name, r.readers, r.writers))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("VHPOSR", vec![clobbered], vec![]),
+            ("DSKDATR", vec![deep], vec![]),
+            ("JOY0DAT", vec![indirect], vec![]),
+            ("JOY1DAT", vec![thrown], vec![]),
+            ("CLXDAT", vec![stepped], vec![]),
+            ("BLTCON0", vec![], vec![keeps]),
+            ("BLTAFWM", vec![], vec![saved]),
+            ("BLTCPTH", vec![], vec![library]),
+            ("BLTBPTH", vec![], vec![linked]),
+            ("BLTBPTL", vec![], vec![stubbed]),
+            ("BLTAPTL", vec![], vec![compared]),
+        ]
+    );
+}
+
 /// A register stepped by the source of a move (`move.w (a0)+,(a1)+`, `patchstep.s`) is stepped for
 /// the store through it that follows: the word rewritten is the second of `patch`, not the first.
 #[test]

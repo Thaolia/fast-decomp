@@ -2,6 +2,8 @@
 //! address registers names, found without running the program: the scan behind `patched_code` and
 //! `hardware_registers`.
 
+use std::collections::HashMap;
+
 use fd_image::{Arch, Bytes};
 use fd_m68k::{Ea, Flow, Insn, Op, Operand, Size};
 
@@ -34,10 +36,14 @@ struct Block {
 /// holds a constant where the instruction runs: loaded by `lea $3f7a0,a0`, `movea.l #$3f7a0,a0`,
 /// `lea d(an),am` or a copy of a register that holds one, then used by `move.b d0,(a0)`,
 /// `move.b d0,(a0)+`, `move.b d0,2(a0)`. The constant follows the function's blocks: at a join, a
-/// register keeps it only when every path brings the same one. A call, `movem`, `exg`, `link` and
-/// any other write forget it; so does the entry of the function and of a block that the scan does
-/// not reach by a direct jump, and every block of a function that jumps through a register (its
-/// targets are not known). An access through any other register, or through an index, is not found.
+/// register keeps it only when every path brings the same one. A call of a function that changes the
+/// register, `movem`, `exg`, `link` and any other write forget it; so does the entry of the function
+/// and of a block that the scan does not reach by a direct jump, and every block of a function that
+/// jumps through a register (its targets are not known). An access through any other register, or through an index, is not found.
+///
+/// A call keeps the constant of the registers that the function it calls does not change (`Clobbers`):
+/// `lea $dff000,a2`, `bsr` of a function that leaves a2 alone, `move.w d0,$40(a2)`. A call through a
+/// register forgets them all; a call of a library (`jsr -552(a6)`) keeps all but a0 and a1.
 pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access])) {
     let image = session.image();
     if image.arch() != Arch::M68k {
@@ -45,6 +51,7 @@ pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access
     }
     let program = session.program();
     let model = session.cpu_model();
+    let mut decoded: Vec<(u64, Vec<Block>)> = Vec::new();
     for f in session.functions() {
         let mut ranges: Vec<(u64, u64)> =
             program.function(f.id).block_ranges().map(|(start, end)| (start.0, end.0)).collect();
@@ -65,22 +72,149 @@ pub(crate) fn scan(session: &Session, mut visit: impl FnMut(u64, &Insn, &[Access
                 Some(Block { start, end, insns })
             })
             .collect();
-        let entering = entry_states(&blocks, f.entry.0);
+        decoded.push((f.entry.0, blocks));
+    }
+    let clobbers = Clobbers::of(&decoded);
+    for (entry, blocks) in &decoded {
+        let entering = entry_states(blocks, *entry, &clobbers);
         for (block, mut known) in blocks.iter().zip(entering) {
             for insn in &block.insns {
                 let accesses = accesses(insn, &mut known);
-                visit(f.entry.0, insn, &accesses);
-                track(insn, &mut known);
+                visit(*entry, insn, &accesses);
+                track(insn, &mut known, &clobbers);
             }
         }
     }
 }
 
+/// The address registers that a call changes when it is of a library: the scratch ones of the
+/// AmigaOS convention (a0, a1) and the stack pointer. Bit `n` of a mask is register `an`.
+const LIBRARY_CALL: u8 = 0x83;
+/// The stack pointer, which every call moves.
+const STACK_POINTER: u8 = 0x80;
+
+/// The address registers each function may change, by entry address: what it writes, and what the
+/// functions it calls or jumps to write, but not what it saves (`movem`, `move.l an,-(a7)`, `link`)
+/// and puts back (`movem`, `move.l (a7)+,an`, `unlk`). The registers a function that is not known
+/// changes, the target of a call through a register, are all of them.
+struct Clobbers(HashMap<u64, u8>);
+
+/// What one function does to the address registers by itself.
+struct Effect {
+    changed: u8,
+    calls: Vec<u64>,
+    unknown: bool,
+}
+
+impl Clobbers {
+    fn of(functions: &[(u64, Vec<Block>)]) -> Clobbers {
+        let effects: Vec<Effect> = functions.iter().map(|(_, blocks)| effect(blocks)).collect();
+        let index: HashMap<u64, usize> = functions.iter().enumerate().map(|(i, f)| (f.0, i)).collect();
+        let mut masks: Vec<u8> = effects.iter().map(|e| if e.unknown { 0xff } else { e.changed }).collect();
+        // The masks only grow: the loop ends when a round changes none.
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (i, e) in effects.iter().enumerate() {
+                let mut mask = masks[i];
+                for call in &e.calls {
+                    mask |= index.get(call).map_or(0xff, |&j| masks[j]);
+                }
+                if mask != masks[i] {
+                    masks[i] = mask;
+                    grew = true;
+                }
+            }
+        }
+        Clobbers(functions.iter().zip(masks).map(|(f, m)| (f.0, m)).collect())
+    }
+
+    /// The registers the call `insn` changes, `None` when `insn` is no call.
+    fn call(&self, insn: &Insn) -> Option<u8> {
+        match insn.flow {
+            Flow::Call(target) => Some(self.0.get(&u64::from(target)).map_or(0xff, |m| m | STACK_POINTER)),
+            Flow::CallIndirect => Some(if library_vector(insn) { LIBRARY_CALL } else { 0xff }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `insn` goes through a library vector: `jsr -552(a6)`, a negative offset from a base.
+fn library_vector(insn: &Insn) -> bool {
+    matches!(insn.ops[0], Operand::Ea(Ea::Disp(_, d)) if d < 0)
+}
+
+/// The register `an` as a mask bit (none for another register).
+fn bit(register: u8) -> u8 {
+    if register >= 8 { 1 << (register & 7) } else { 0 }
+}
+
+/// What the blocks of one function do to the address registers, apart from the calls.
+fn effect(blocks: &[Block]) -> Effect {
+    let inside = |t: u32| blocks.iter().any(|b| (b.start..b.end).contains(&u64::from(t)));
+    let (mut changed, mut pushed, mut restored) = (0u8, 0u8, 0u8);
+    let (mut calls, mut unknown) = (Vec::new(), false);
+    for insn in blocks.iter().flat_map(|b| &b.insns) {
+        match (insn.op, insn.ops[0], insn.ops[1]) {
+            (Op::Movem, Operand::RegList(list), Operand::Ea(Ea::PreDec(15))) => pushed |= (list >> 8) as u8,
+            (Op::Movem, Operand::Ea(source), Operand::RegList(list)) => {
+                changed |= (list >> 8) as u8;
+                if source == Ea::PostInc(15) {
+                    restored |= (list >> 8) as u8;
+                }
+            }
+            (Op::Link, Operand::Ea(Ea::A(r)), _) => {
+                pushed |= bit(r);
+                changed |= bit(r);
+            }
+            (Op::Unlk, Operand::Ea(Ea::A(r)), _) => {
+                restored |= bit(r);
+                changed |= bit(r);
+            }
+            (Op::Move | Op::Movea, Operand::Ea(Ea::A(r)), Operand::Ea(Ea::PreDec(15))) => pushed |= bit(r),
+            (Op::Move | Op::Movea, Operand::Ea(Ea::PostInc(15)), Operand::Ea(Ea::A(r))) => {
+                restored |= bit(r);
+                changed |= bit(r);
+            }
+            // Read, not written, whatever its operands are.
+            (Op::Cmp | Op::Cmpa | Op::Btst | Op::Tst, ..) => {}
+            (Op::Exg, ..) => {
+                for op in insn.operands() {
+                    if let Operand::Ea(Ea::A(r)) = *op {
+                        changed |= bit(r);
+                    }
+                }
+            }
+            // The destination of every other instruction is its last operand.
+            _ => {
+                let last = if matches!(insn.ops[1], Operand::None) { insn.ops[0] } else { insn.ops[1] };
+                if let Operand::Ea(Ea::A(r)) = last {
+                    changed |= bit(r);
+                }
+            }
+        }
+        // A register stepped by a postincrement or a predecrement is changed.
+        for op in insn.operands() {
+            if let Operand::Ea(Ea::PostInc(r) | Ea::PreDec(r)) = *op {
+                changed |= bit(r);
+            }
+        }
+        match insn.flow {
+            Flow::Call(target) => calls.push(u64::from(target)),
+            Flow::Jump(target) if !inside(target) => calls.push(u64::from(target)),
+            Flow::CallIndirect | Flow::JumpIndirect if library_vector(insn) => changed |= LIBRARY_CALL,
+            Flow::CallIndirect | Flow::JumpIndirect => unknown = true,
+            _ => {}
+        }
+    }
+    Effect { changed: changed & !(pushed & restored), calls, unknown }
+}
+
 /// What `block` does to the constants: the state after its last instruction.
-fn through(block: &Block, mut known: Known) -> Known {
+fn through(block: &Block, mut known: Known, clobbers: &Clobbers) -> Known {
     for insn in &block.insns {
         accesses(insn, &mut known);
-        track(insn, &mut known);
+        track(insn, &mut known, clobbers);
     }
     known
 }
@@ -88,7 +222,7 @@ fn through(block: &Block, mut known: Known) -> Known {
 /// The constants at the start of each block, by the order of `blocks`: the meet over the direct
 /// jumps and fall-throughs that enter it. The entry of the function, a block no such edge enters and
 /// every block of a function that jumps through a register start with none.
-fn entry_states(blocks: &[Block], entry: u64) -> Vec<Known> {
+fn entry_states(blocks: &[Block], entry: u64, clobbers: &Clobbers) -> Vec<Known> {
     let none = [None; 16];
     let mut states: Vec<Option<Known>> = vec![None; blocks.len()];
     let index_of = |va: u64| blocks.binary_search_by_key(&va, |b| b.start).ok();
@@ -115,7 +249,7 @@ fn entry_states(blocks: &[Block], entry: u64) -> Vec<Known> {
     }
     while let Some(i) = work.pop() {
         let Some(state) = states[i] else { continue };
-        let out = through(&blocks[i], state);
+        let out = through(&blocks[i], state, clobbers);
         for j in successors(&blocks[i]) {
             let merged = match states[j] {
                 None => out,
@@ -220,9 +354,10 @@ fn accesses(insn: &Insn, known: &mut Known) -> Vec<Access> {
 }
 
 /// What `insn` does to the constants the address registers hold: `lea` of an address, `movea.l
-/// #imm` and a copy of a register set one; anything else that can change a register forgets it.
+/// #imm` and a copy of a register set one; a call forgets what the function it calls changes, anything
+/// else that can change a register forgets it.
 /// The steps of `(an)+` and `-(an)` were made by `accesses`.
-fn track(insn: &Insn, known: &mut Known) {
+fn track(insn: &Insn, known: &mut Known, clobbers: &Clobbers) {
     match (insn.op, insn.ops[0], insn.ops[1]) {
         (Op::Lea, Operand::Ea(Ea::AbsL(a) | Ea::AbsW(a) | Ea::PcDisp(a)), Operand::Ea(Ea::A(r))) => {
             known[usize::from(r)] = Some(a);
@@ -246,10 +381,17 @@ fn track(insn: &Insn, known: &mut Known) {
         }
         _ => {}
     }
-    // A call may change any register; a load of registers (`movem`) or an exchange names none.
-    if matches!(insn.flow, Flow::Call(_) | Flow::CallIndirect)
-        || matches!(insn.op, Op::Movem | Op::Exg | Op::Link | Op::Unlk)
-    {
+    // A call changes the registers of the function it calls; a load of registers (`movem`) or an
+    // exchange names none.
+    if let Some(changed) = clobbers.call(insn) {
+        for n in 0..8 {
+            if changed & (1 << n) != 0 {
+                known[8 + n] = None;
+            }
+        }
+        return;
+    }
+    if matches!(insn.op, Op::Movem | Op::Exg | Op::Link | Op::Unlk) {
         *known = [None; 16];
         return;
     }
