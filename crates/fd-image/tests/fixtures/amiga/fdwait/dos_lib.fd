@@ -1,0 +1,9 @@
+* A hand-written subset for the tests: the vector that waits for a number of ticks, and one named
+* like a wait of another library, which is not one here.
+##base _DOSBase
+##bias 30
+##public
+WaitTOF(name)(d1)
+##bias 198
+Delay(timeout)(d1)
+##end

@@ -210,6 +210,15 @@ impl ImportSpecs {
         Some((library, self.lvo_specs[at].name, *lvo))
     }
 
+    /// Every library call (or jump) the `.fd` files name: the instruction, the library (`dos.library`,
+    /// lower case) and the function.
+    pub(crate) fn library_calls(&self) -> impl Iterator<Item = (Va, &str, &'static str)> + '_ {
+        self.lvo_sites.iter().map(|&(site, _, index)| {
+            let index = index as usize;
+            (Va(site), self.lvo_libs[index].0.as_str(), self.lvo_specs[index].name)
+        })
+    }
+
     /// The name of the library function called at `site`, for the text.
     pub(crate) fn lvo_name_at(&self, site: Va) -> Option<&'static str> {
         let at = self.lvo_at(site, false).or_else(|| self.lvo_at(site, true))?;

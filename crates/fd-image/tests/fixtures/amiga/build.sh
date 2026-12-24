@@ -3,7 +3,7 @@
 # (http://sun.hasenbraten.de/vasm/, http://sun.hasenbraten.de/vlink/).
 set -e
 cd "$(dirname "$0")"
-for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf pairs2 wide word voids noret tailfn regtable codevar hwregs irq fragweb retcall regjump signedtab offtab patchself hwaccess patchstep hwflow oddtext indexjunk shiftentry zeropad zerodata stubtable roles callkeep indexed mainloop mainentry waitsite; do
+for name in prog lib calc switch filler skip tail bits libjmp pair strcode shared junk goto tailshare condout jmp strfn index libcall pairs strbuf pairs2 wide word voids noret tailfn regtable codevar hwregs irq fragweb retcall regjump signedtab offtab patchself hwaccess patchstep hwflow oddtext indexjunk shiftentry zeropad zerodata stubtable roles callkeep indexed mainloop mainentry waitsite libwait; do
     vasmm68k_mot -quiet -no-opt -Fhunk -o "$name.o" "$name.s"
 done
 # The 68020 form (d32,a4) of a small-data access needs the full extension word.
@@ -65,6 +65,7 @@ vlink -bamigahunk -o indexed020 indexed020.o
 vlink -bamigahunk -o mainloop mainloop.o
 vlink -bamigahunk -o mainentry mainentry.o
 vlink -bamigahunk -o waitsite waitsite.o
+vlink -bamigahunk -o libwait libwait.o
 # The code of a firmware image (romwait.s), without a header: the test pads it to a ROM.
 vasmm68k_mot -quiet -no-opt -Fbin -o romwait.bin romwait.s
 vlink -bamigahunk -o cpumodel cpumodel.o
@@ -77,4 +78,4 @@ vlink -bamigahunk -s -o zerodata zerodata.o
 vlink -bamigahunk -s -o stubtable stubtable.o
 vlink -bamigahunk -o roles roles.o
 vlink -bamigahunk -s -o rolesbare roles.o
-rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o indexjunk.o shiftentry.o zeropad.o zerodata.o stubtable.o roles.o callkeep.o indexed.o mainloop.o mainentry.o waitsite.o indexed020.o cpumodel.o cpu68010.o
+rm -f prog.o lib.o calc.o switch.o filler.o skip.o tail.o bits.o libjmp.o pair.o strcode.o shared.o junk.o goto.o tailshare.o condout.o jmp.o strfn.o index.o libcall.o pairs.o strbuf.o smalldata.o pairs2.o wide.o word.o voids.o noret.o tailfn.o regtable.o codevar.o hwregs.o irq.o fragweb.o retcall.o regjump.o signedtab.o offtab.o patchself.o hwaccess.o patchstep.o hwflow.o oddtext.o indexjunk.o shiftentry.o zeropad.o zerodata.o stubtable.o roles.o callkeep.o indexed.o mainloop.o mainentry.o waitsite.o libwait.o indexed020.o cpumodel.o cpu68010.o

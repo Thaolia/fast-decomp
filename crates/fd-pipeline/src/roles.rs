@@ -142,11 +142,18 @@ pub fn classify_roles(session: &Session, table: &RoleTable) -> Vec<FunctionRole>
             }
         }
     }
-    let waiters: Vec<u64> = uses
+    let mut waiters: Vec<u64> = uses
         .iter()
         .filter(|r| WAIT_REGISTERS.contains(&r.name))
         .flat_map(|r| r.readers.iter().copied())
         .collect();
+    let calls: Vec<u64> = session
+        .imports
+        .library_calls()
+        .filter(|&(_, library, name)| WAIT_CALLS.contains(&(library, name)))
+        .map(|(site, ..)| site.0)
+        .collect();
+    waiters.extend(functions_holding(session, &calls).into_iter().map(|f| program.function(f).entry().0));
     let roots = engine_roots(session, &waiters, &table.wait_sites);
     let mut out: Vec<FunctionRole> = Vec::with_capacity(program.num_functions());
     let mut leaves: Vec<usize> = Vec::new();
@@ -229,14 +236,25 @@ fn vote(table: &RoleTable, row: &[BTreeSet<Vote>]) -> (usize, String) {
 /// requests (the frame's end is one of them).
 const WAIT_REGISTERS: [&str; 3] = ["VPOSR", "VHPOSR", "INTREQR"];
 
+/// The library functions whose call waits, with the library the `.fd` file of the call names: the
+/// end of a frame, the beam position, a message, a number of ticks.
+const WAIT_CALLS: [(&str, &str); 6] = [
+    ("graphics.library", "WaitTOF"),
+    ("graphics.library", "WaitBOVP"),
+    ("graphics.library", "VBeamPos"),
+    ("exec.library", "Wait"),
+    ("exec.library", "WaitPort"),
+    ("dos.library", "Delay"),
+];
+
 /// The engine's roots: the entry of the image (`entry`) and the first function a loop calls
 /// (`main-loop`). The loop is the outermost backward jump of a function, its body the blocks
 /// between the target and the jump. Where the caller says the program waits for a frame
 /// (`sites`), the loops that hold or call such a place are the program's. Without them, or when
 /// none holds one, the loop of the entry comes first; when the entry has none (the entry of a run
 /// that stopped far from the top of the program), the loops that wait for the display are the
-/// program's (not a ROM's): those that hold or call a read of `WAIT_REGISTERS` (`waiters`). Of
-/// these loops the outermost count.
+/// program's (not a ROM's): those that hold or call a read of `WAIT_REGISTERS` or a call of
+/// `WAIT_CALLS` (`waiters`). Of these loops the outermost count.
 fn engine_roots(session: &Session, waiters: &[u64], sites: &[u64]) -> Vec<(u64, &'static str)> {
     let program = session.program();
     let mut roots = Vec::new();

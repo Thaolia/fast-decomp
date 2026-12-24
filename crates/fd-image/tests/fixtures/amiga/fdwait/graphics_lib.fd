@@ -1,0 +1,12 @@
+* A hand-written subset for the tests: the vectors that wait for the display and one that does not.
+##base _GfxBase
+##bias 30
+##public
+BltBitMap(source,dest)(a0/a1)
+##bias 270
+WaitTOF()()
+##bias 384
+VBeamPos()()
+##bias 402
+WaitBOVP(vp)(a0)
+##end

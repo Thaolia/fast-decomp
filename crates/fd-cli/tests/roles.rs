@@ -202,6 +202,30 @@ fn the_places_where_the_program_waits_name_its_main_loop() {
     let _ = fs::remove_file(&file);
 }
 
+/// A program that waits through library calls names its main loop when the `.fd` files (`--fd-dir`)
+/// say which library the calls go to (`libwait`): six loops wait, the seventh calls a function that
+/// only has a wait's name. Without the files nothing is named.
+#[test]
+fn library_calls_that_wait_name_the_main_loop_with_fd_files() {
+    let program = fixture("libwait");
+    let fd_dir = fixture("fdwait");
+    let evidence_of = |name: &str, extra: &[&str]| -> Vec<(String, String)> {
+        let dir = scratch(name);
+        export(
+            &[&[program.as_str(), "--out", dir.to_str().unwrap(), "--group-by", "device"], extra].concat(),
+        );
+        rows(&dir.join("groups.tsv")).into_iter().map(|r| (r[1].clone(), r[4].clone())).collect()
+    };
+    let without = evidence_of("libwait-plain", &[]);
+    assert!(without.iter().all(|r| r.1 != "engine-root:main-loop"), "{without:?}");
+
+    let with = evidence_of("libwait-fd", &["--fd-dir", &fd_dir]);
+    let mut marked: Vec<&str> =
+        with.iter().filter(|r| r.1 == "engine-root:main-loop").map(|r| r.0.as_str()).collect();
+    marked.sort();
+    assert_eq!(marked, ["_bmark", "_bstep", "_nod", "_poll", "_snore", "_tick"]);
+}
+
 /// The functions of a program without symbols take the prefix of their role in their names: in
 /// the role files (the title, the calls), `groups.tsv` and `index.tsv`, whose `source` says `role`.
 /// Not without `--group-by`.

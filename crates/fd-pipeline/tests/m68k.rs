@@ -1408,6 +1408,42 @@ fn addresses_given_for_the_wait_name_the_main_loop() {
     assert_eq!(marks(&rom, vec![0xf8_002a]), [0xf8_0026]);
 }
 
+/// A program that waits through the system names its main loop too: a call of `WaitTOF`, `WaitBOVP`
+/// or `VBeamPos` (graphics.library), `Wait` or `WaitPort` (exec.library) or `Delay` (dos.library),
+/// once the `.fd` files say which library the call goes to, counts like a read of a register that
+/// waits. A jump counts as a call, and a function of another library that is named like a wait is
+/// not one (`libwait.s`: six loops each wait through one of them, the seventh calls what is named
+/// `WaitTOF` in dos.library). Without `.fd` files the calls are indirect and nothing is named.
+#[test]
+fn library_calls_that_wait_name_the_main_loop() {
+    let marks = |session: &Session| -> Vec<u64> {
+        let mut found: Vec<u64> = fd_pipeline::classify_roles(session, &fd_pipeline::RoleTable::default())
+            .iter()
+            .filter(|r| r.evidence == "engine-root:main-loop")
+            .map(|r| r.entry)
+            .collect();
+        found.sort();
+        found
+    };
+    let entry = |session: &Session, name: &str| session.program().function(id(session, name)).entry().0;
+
+    let plain = open("libwait");
+    assert_eq!(marks(&plain), Vec::<u64>::new(), "no .fd file: the calls are indirect");
+
+    let fixtures = format!("{}/../fd-image/tests/fixtures/amiga", env!("CARGO_MANIFEST_DIR"));
+    let options =
+        Options { jobs: 2, fd_dir: Some(format!("{fixtures}/fdwait").into()), ..Options::default() };
+    let session = fd_pipeline::open(format!("{fixtures}/libwait"), &options).expect("the fixture opens");
+    let mut expected: Vec<u64> =
+        ["_tick", "_bstep", "_bmark", "_snore", "_poll", "_nod"].iter().map(|n| entry(&session, n)).collect();
+    expected.sort();
+    assert_eq!(
+        marks(&session),
+        expected,
+        "the first call of each loop that waits, whatever the library, a jump too; not `_step`'s"
+    );
+}
+
 /// The functions that have no name take the prefix of their role (`rolesbare`: `roles` linked
 /// without symbols): in the title, in the header, and where another function calls them. The
 /// prefix is the role's name and an underscore; the engine's is `core_`. Without prefixes the

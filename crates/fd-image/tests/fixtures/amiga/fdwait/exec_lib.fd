@@ -1,0 +1,8 @@
+* A hand-written subset for the tests: the vectors that wait for a signal or a message.
+##base _SysBase
+##bias 318
+##public
+Wait(signalSet)(d0)
+##bias 384
+WaitPort(port)(a0)
+##end
