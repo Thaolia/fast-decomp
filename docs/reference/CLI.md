@@ -436,7 +436,8 @@ written) with `--exact` or on images of at most 25,000 functions, else local, sa
   looked for in a ROM. `--wait-sites FILE` (with
   `--group-by device`) lists addresses where the program waits for a frame (one per line, `#` starts a
   comment; an address inside a function is fine): the loop that holds or calls one is then the main loop,
-  in place of the registers and in a ROM image too; an address in no function is ignored. The role comes from the hardware registers the function accesses, not from its name
+  in place of the registers and in a ROM image too; an address in no function is ignored. A line goes to standard error
+  to say what the addresses reached: `wait-sites: given N, in a function M, in a loop L, main loops named K`. The role comes from the hardware registers the function accesses, not from its name
   (docs/internals/M68K.md, *Roles*), and the functions that have no name are named after it
   (`screen_sub_3f99a`; `index.tsv`'s `source` is `role`; a name the image or the project gives is kept). Exporting into an earlier export replaces its role files too.
 - `--single-file`: `PATH` is one `.c` file with every function in address order, starting with

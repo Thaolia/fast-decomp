@@ -1263,6 +1263,13 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
         return Err(usage_error("export: --group-by device is for an Amiga image (m68k code)"));
     }
     let roles = RoleTable { wait_sites, ..RoleTable::default() };
+    if args.value("--wait-sites").is_some() {
+        let r = fd_pipeline::wait_site_report(&session, &roles.wait_sites);
+        eprintln!(
+            "wait-sites: given {}, in a function {}, in a loop {}, main loops named {}",
+            r.given, r.in_function, r.in_loop, r.named
+        );
+    }
     if grouped {
         // The functions that have no name take their role's prefix (`screen_sub_3f99a`).
         let prefixes = fd_pipeline::role_prefixes(&session, &roles);

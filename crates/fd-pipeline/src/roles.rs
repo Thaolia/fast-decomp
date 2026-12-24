@@ -264,13 +264,10 @@ fn engine_roots(session: &Session, waiters: &[u64], sites: &[u64]) -> Vec<(u64, 
     let entry_va = program.function(entry).entry().0;
     roots.push((entry_va, "entry"));
     let (mut builder, mut graph) = (FuncGraphBuilder::new(), FuncGraph::new());
-    if !sites.is_empty() {
-        let holders = functions_holding(session, sites);
-        let found = wait_loops(session, &holders, sites, &mut builder, &mut graph);
-        if !found.is_empty() {
-            roots.extend(found.into_iter().map(|va| (va, "main-loop")));
-            return roots;
-        }
+    let found = named_by_sites(session, sites, &mut builder, &mut graph);
+    if !found.is_empty() {
+        roots.extend(found.into_iter().map(|va| (va, "main-loop")));
+        return roots;
     }
     let calls = loop_calls(session, entry, &mut builder, &mut graph).calls;
     if let Some(callee) = calls.first().and_then(|&target| program.function_at(target)) {
@@ -289,6 +286,53 @@ fn engine_roots(session: &Session, waiters: &[u64], sites: &[u64]) -> Vec<(u64, 
         wait_loops(session, &readers, &[], &mut builder, &mut graph).into_iter().map(|va| (va, "main-loop")),
     );
     roots
+}
+
+/// What the addresses given for the waits reach (`RoleTable::wait_sites`), to read a result that
+/// names nothing: how many distinct addresses there are, how many fall in a function, how many in
+/// the loop of a function, and how many main loops they name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WaitSiteReport {
+    pub given: usize,
+    pub in_function: usize,
+    pub in_loop: usize,
+    pub named: usize,
+}
+
+/// The report of `sites` on this program.
+pub fn wait_site_report(session: &Session, sites: &[u64]) -> WaitSiteReport {
+    let sites: Vec<u64> = sites.iter().copied().collect::<BTreeSet<u64>>().into_iter().collect();
+    let (mut builder, mut graph) = (FuncGraphBuilder::new(), FuncGraph::new());
+    let mut report = WaitSiteReport { given: sites.len(), ..WaitSiteReport::default() };
+    for &site in &sites {
+        let holding = functions_holding(session, &[site]);
+        if holding.is_empty() {
+            continue;
+        }
+        report.in_function += 1;
+        let in_loop = holding.iter().any(|&f| {
+            let found = loop_calls(session, f, &mut builder, &mut graph);
+            found.start.0 <= site && site < found.end.0
+        });
+        report.in_loop += usize::from(in_loop);
+    }
+    report.named = named_by_sites(session, &sites, &mut builder, &mut graph).len();
+    report
+}
+
+/// The first function the loop calls, for each outermost loop that holds one of the addresses or
+/// calls a function that does (`wait_loops`); none without addresses.
+fn named_by_sites(
+    session: &Session,
+    sites: &[u64],
+    builder: &mut FuncGraphBuilder,
+    graph: &mut FuncGraph,
+) -> Vec<u64> {
+    if sites.is_empty() {
+        return Vec::new();
+    }
+    let holders = functions_holding(session, sites);
+    wait_loops(session, &holders, sites, builder, graph)
 }
 
 /// The functions that hold one of the addresses (inside one of their blocks).

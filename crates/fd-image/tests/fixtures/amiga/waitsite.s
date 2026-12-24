@@ -7,6 +7,7 @@
 ;   tick     the first call of run's loop
 ;   sync     tests a bit of an interface adapter until it is set; the branch is at 8 bytes
 ;   finish   arithmetic only
+;   spin     tests another bit of the same adapter in a loop of its own that no loop calls
 
         section code,code
 
@@ -15,6 +16,7 @@
         xdef    _tick
         xdef    _sync
         xdef    _finish
+        xdef    _spin
 
 _start: jsr     _run
         jsr     _finish
@@ -34,6 +36,10 @@ _sync:  btst    #0,$bfe001
         rts
 
 _finish: moveq  #1,d0
+        rts
+
+_spin:  btst    #1,$bfe001
+        bne.s   _spin
         rts
 
         section data,data

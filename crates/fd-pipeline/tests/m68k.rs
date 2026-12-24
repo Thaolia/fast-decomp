@@ -1408,6 +1408,32 @@ fn addresses_given_for_the_wait_name_the_main_loop() {
     assert_eq!(marks(&rom, vec![0xf8_002a]), [0xf8_0026]);
 }
 
+/// What the addresses given for the waits reach is counted: the distinct addresses, those in a
+/// function, those in the loop of their function (its outermost backward jump) and the main loops
+/// they name. An address in a function but outside its loop (`mainloop.s`, `_setup`) and a loop that
+/// no loop calls and that calls nothing (`waitsite.s`, `_spin`) are told from one that names its
+/// caller's loop.
+#[test]
+fn the_report_of_the_wait_addresses_counts_what_they_reach() {
+    let report = |session: &Session, sites: Vec<u64>| fd_pipeline::wait_site_report(session, &sites);
+    let counts = |r: fd_pipeline::WaitSiteReport| (r.given, r.in_function, r.in_loop, r.named);
+    let entry = |session: &Session, name: &str| session.program().function(id(session, name)).entry().0;
+
+    let wait = open("waitsite");
+    let sync = entry(&wait, "_sync") + 8;
+    let spin = entry(&wait, "_spin") + 8;
+    assert_eq!(counts(report(&wait, vec![])), (0, 0, 0, 0));
+    assert_eq!(counts(report(&wait, vec![sync])), (1, 1, 1, 1), "the loop of run calls sync");
+    assert_eq!(counts(report(&wait, vec![0x1234])), (1, 0, 0, 0), "in no function");
+    assert_eq!(counts(report(&wait, vec![sync, 0x1234, sync])), (2, 1, 1, 1), "distinct addresses");
+    assert_eq!(counts(report(&wait, vec![spin])), (1, 1, 1, 0), "a loop that nothing makes the program's");
+    assert_eq!(counts(report(&wait, vec![sync, spin, 0x1234])), (3, 2, 2, 1));
+
+    let program = open("mainloop");
+    assert_eq!(counts(report(&program, vec![entry(&program, "_setup")])), (1, 1, 0, 0), "outside its loop");
+    assert_eq!(counts(report(&program, vec![entry(&program, "_vwait")])), (1, 1, 1, 1));
+}
+
 /// A program that waits through the system names its main loop too: a call of `WaitTOF`, `WaitBOVP`
 /// or `VBeamPos` (graphics.library), `Wait` or `WaitPort` (exec.library) or `Delay` (dos.library),
 /// once the `.fd` files say which library the call goes to, counts like a read of a register that

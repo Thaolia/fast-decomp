@@ -153,14 +153,22 @@ fn the_places_where_the_program_waits_name_its_main_loop() {
             .collect()
     };
     let before = rows_of(&plain);
-    let sync = before.iter().find(|r| r.1 == "_sync").expect("a row").0.clone();
-    let site = format!("{:#x}", u64::from_str_radix(sync.trim_start_matches("0x"), 16).unwrap() + 8);
+    let address_of = |name: &str| {
+        let row = before.iter().find(|r| r.1 == name).expect("a row");
+        u64::from_str_radix(row.0.trim_start_matches("0x"), 16).unwrap()
+    };
+    let site = format!("{:#x}", address_of("_sync") + 8);
+    let (spin, finish) = (format!("{:#x}", address_of("_spin") + 8), format!("{:#x}", address_of("_finish")));
     assert!(before.iter().all(|r| r.2 != "engine-root:main-loop"));
 
     let file = scratch("waits-file").with_extension("txt");
-    fs::write(&file, format!("# where the frame ends\n{site}  # the branch of sync\n\n0x1234\n")).unwrap();
+    fs::write(
+        &file,
+        format!("# where the frame ends\n{site}  # the branch of sync\n\n0x1234\n{spin}\n{finish}\n"),
+    )
+    .unwrap();
     let marked = scratch("waits-marked");
-    export(&[
+    let out = export(&[
         &program,
         "--out",
         marked.to_str().unwrap(),
@@ -169,6 +177,15 @@ fn the_places_where_the_program_waits_name_its_main_loop() {
         "--wait-sites",
         file.to_str().unwrap(),
     ]);
+    // The counts of what the addresses reached go to standard error, only when they are given.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("wait-sites: given 4, in a function 3, in a loop 2, main loops named 1\n"),
+        "{stderr}"
+    );
+    let plain_out =
+        export(&[&program, "--out", scratch("waits-plain2").to_str().unwrap(), "--group-by", "device"]);
+    assert!(!String::from_utf8_lossy(&plain_out.stderr).contains("wait-sites"));
     let after = rows_of(&marked);
     let evidence = |name: &str| after.iter().find(|r| r.1 == name).expect("a row").2.clone();
     assert_eq!(evidence("_tick"), "engine-root:main-loop");
