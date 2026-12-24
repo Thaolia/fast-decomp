@@ -177,7 +177,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "export",
-        usage: "export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--group-by device] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
+        usage: "export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--group-by device [--wait-sites FILE]] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses] [--no-demand] [--no-unthread] [--jobs N]",
         about: "Decompiles every function. PATH is a directory receiving functions/<bucket>/<address>_<name>.c,\n\
                 index.tsv, diagnostics.tsv and fd_prelude.h; with --single-file PATH is one .c file\n\
                 holding every function in address order (fd_prelude.h is written next to it).\n\
@@ -186,6 +186,10 @@ const COMMANDS: &[Command] = &[
                 (the engine), by the hardware registers each\n\
                 function accesses, and groups.tsv (the role of each function and why). The functions\n\
                 that have no name are named after their role: screen_sub_3f99a.\n\
+                --wait-sites FILE (with --group-by device) lists addresses where the program waits for a frame\n\
+                (one per line, # starts a comment): the loop that holds or calls one is its main loop\n\
+                (`engine-root:main-loop` in groups.tsv); without it the loops that read VPOSR, VHPOSR or\n\
+                INTREQR are looked for when the entry has no loop.\n\
                 --name restricts to names containing SUBSTR: their texts are those of a full export with\n\
                 --exact (the whole program is analysed), or local ones (each function with its callees,\n\
                 said in its header) with --local; default exact up to 25000 functions. --no-demand skips\n\
@@ -195,6 +199,7 @@ const COMMANDS: &[Command] = &[
             ("--out", true),
             ("--single-file", false),
             ("--group-by", true),
+            ("--wait-sites", true),
             ("--name", true),
             ("--exact", false),
             ("--local", false),
@@ -1234,6 +1239,13 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
             "export: --group-by writes several files: it does not go with --single-file",
         ));
     }
+    let wait_sites = match args.value("--wait-sites") {
+        None => Vec::new(),
+        Some(_) if !grouped => {
+            return Err(usage_error("export: --wait-sites goes with --group-by device"));
+        }
+        Some(path) => address_list(path)?,
+    };
     let mut earlier = false;
     if !single && target.exists() {
         let empty = fs::read_dir(target).map(|mut d| d.next().is_none()).unwrap_or(false);
@@ -1250,7 +1262,7 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
     if grouped && !fd_pipeline::roles_apply(&session) {
         return Err(usage_error("export: --group-by device is for an Amiga image (m68k code)"));
     }
-    let roles = RoleTable::default();
+    let roles = RoleTable { wait_sites, ..RoleTable::default() };
     if grouped {
         // The functions that have no name take their role's prefix (`screen_sub_3f99a`).
         let prefixes = fd_pipeline::role_prefixes(&session, &roles);

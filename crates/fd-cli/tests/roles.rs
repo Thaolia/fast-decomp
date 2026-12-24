@@ -137,6 +137,71 @@ fn group_by_is_refused_where_it_means_nothing() {
     assert!(!dir.exists(), "nothing is written when the option is refused");
 }
 
+/// `--wait-sites FILE` (one address per line, `#` starts a comment) gives the places where the
+/// program waits for a frame: the loop that holds or calls one is the main loop, here a wait on an
+/// interface adapter's bit that no register names (`waitsite`). It goes with `--group-by device`,
+/// and its addresses must be addresses.
+#[test]
+fn the_places_where_the_program_waits_name_its_main_loop() {
+    let program = fixture("waitsite");
+    let plain = scratch("waits-plain");
+    export(&[&program, "--out", plain.to_str().unwrap(), "--group-by", "device"]);
+    let rows_of = |dir: &Path| -> Vec<(String, String, String)> {
+        rows(&dir.join("groups.tsv"))
+            .into_iter()
+            .map(|r| (r[0].clone(), r[1].clone(), r[4].clone()))
+            .collect()
+    };
+    let before = rows_of(&plain);
+    let sync = before.iter().find(|r| r.1 == "_sync").expect("a row").0.clone();
+    let site = format!("{:#x}", u64::from_str_radix(sync.trim_start_matches("0x"), 16).unwrap() + 8);
+    assert!(before.iter().all(|r| r.2 != "engine-root:main-loop"));
+
+    let file = scratch("waits-file").with_extension("txt");
+    fs::write(&file, format!("# where the frame ends\n{site}  # the branch of sync\n\n0x1234\n")).unwrap();
+    let marked = scratch("waits-marked");
+    export(&[
+        &program,
+        "--out",
+        marked.to_str().unwrap(),
+        "--group-by",
+        "device",
+        "--wait-sites",
+        file.to_str().unwrap(),
+    ]);
+    let after = rows_of(&marked);
+    let evidence = |name: &str| after.iter().find(|r| r.1 == name).expect("a row").2.clone();
+    assert_eq!(evidence("_tick"), "engine-root:main-loop");
+    assert_eq!(evidence("_start"), "engine-root:entry");
+    assert_eq!(after.iter().filter(|r| r.2 == "engine-root:main-loop").count(), 1);
+
+    // Not without the grouping, and not with something that is no address; nothing is written.
+    let refused = scratch("waits-refused");
+    let out = refused.to_str().unwrap();
+    let alone = fast_decomp(&["export", &program, "--out", out, "--wait-sites", file.to_str().unwrap()]);
+    assert_eq!(alone.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&alone.stderr).contains("--wait-sites goes with --group-by device"));
+    fs::write(&file, "0x200010\nnot an address\n").unwrap();
+    let bad = fast_decomp(&[
+        "export",
+        &program,
+        "--out",
+        out,
+        "--group-by",
+        "device",
+        "--wait-sites",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("not an address"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(!refused.exists(), "nothing is written when the option is refused");
+    let _ = fs::remove_file(&file);
+}
+
 /// The functions of a program without symbols take the prefix of their role in their names: in
 /// the role files (the title, the calls), `groups.tsv` and `index.tsv`, whose `source` says `role`.
 /// Not without `--group-by`.

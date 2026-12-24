@@ -400,7 +400,7 @@ of the image is most of it; the class model is not built).
 
 ## export
 
-`export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--group-by device] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses]
+`export FILE --out PATH [--cpu 68000|68010|68020] [--single-file] [--group-by device [--wait-sites FILE]] [--name SUBSTR [--exact | --local]] [--verify] [--seeds N] [--addresses]
 [--no-unthread]`:
 every function (or those whose name contains `SUBSTR`, case-insensitive). A selection's texts
 follow `decompile`'s rule: the full export's (the whole program analysed, only the selection
@@ -431,7 +431,10 @@ written) with `--exact` or on images of at most 25,000 functions, else local, sa
   (`registers:BPL1PTH,COLOR00`, `registers:AUD0VOL[idx]` for a register reached through an index, `helper`, `mixed:screen=1,drive=1`, `engine-root:entry`, `engine-root:main-loop`, `none`; always
   `likely`). `engine-root:main-loop` is the first function the entry's loop calls, or, when the entry has no loop
   (the entry of a snapshot is where the run stopped), the first function called by a loop that waits for the
-  raster or an interrupt request (not looked for in a ROM). The role comes from the hardware registers the function accesses, not from its name
+  raster or an interrupt request (not looked for in a ROM). `--wait-sites FILE` (with
+  `--group-by device`) lists addresses where the program waits for a frame (one per line, `#` starts a
+  comment; an address inside a function is fine): the loop that holds or calls one is then the main loop,
+  in place of the registers and in a ROM image too; an address in no function is ignored. The role comes from the hardware registers the function accesses, not from its name
   (docs/internals/M68K.md, *Roles*), and the functions that have no name are named after it
   (`screen_sub_3f99a`; `index.tsv`'s `source` is `role`; a name the image or the project gives is kept). Exporting into an earlier export replaces its role files too.
 - `--single-file`: `PATH` is one `.c` file with every function in address order, starting with

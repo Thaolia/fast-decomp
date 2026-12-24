@@ -1325,20 +1325,26 @@ fn the_main_loop_is_found_by_what_it_waits_for_when_the_entry_has_no_loop() {
     assert!(calc_roles.iter().all(|r| r.evidence != "engine-root:main-loop"));
 }
 
-/// Firmware has no main loop to find by what it waits for: the same code as a program of its own
-/// (a loop that calls and waits for the raster, below an entry with no loop) is marked in a program
-/// and not in a ROM image (`romwait.bin`, padded to the size and address of a ROM).
-#[test]
-fn a_rom_image_gets_no_main_loop_from_what_it_waits_for() {
+/// A 512 KiB firmware image that starts with the reset vectors (the entry at the start of the
+/// code) and holds the code of a fixture at its entry.
+fn rom_with_code(name: &str) -> Vec<u8> {
     let code =
-        std::fs::read(format!("{}/../fd-image/tests/fixtures/amiga/romwait.bin", env!("CARGO_MANIFEST_DIR")))
+        std::fs::read(format!("{}/../fd-image/tests/fixtures/amiga/{name}", env!("CARGO_MANIFEST_DIR")))
             .expect("the code of the image");
     let mut rom = vec![0u8; 512 << 10];
     rom[0..4].copy_from_slice(&0x8000u32.to_be_bytes());
     rom[4..8].copy_from_slice(&0xf8_0010u32.to_be_bytes());
     rom[0x10..0x10 + code.len()].copy_from_slice(&code);
+    rom
+}
+
+/// Firmware has no main loop to find by what it waits for: the same code as a program of its own
+/// (a loop that calls and waits for the raster, below an entry with no loop) is marked in a program
+/// and not in a ROM image (`romwait.bin`, padded to the size and address of a ROM).
+#[test]
+fn a_rom_image_gets_no_main_loop_from_what_it_waits_for() {
     let path = std::env::temp_dir().join(format!("fd-romwait-{}.rom", std::process::id()));
-    std::fs::write(&path, &rom).expect("a temporary image");
+    std::fs::write(&path, rom_with_code("romwait.bin")).expect("a temporary image");
     let session = fd_pipeline::open(&path, &Options { jobs: 2, ..Options::default() });
     let _ = std::fs::remove_file(&path);
     let session = session.expect("the image opens");
@@ -1348,6 +1354,58 @@ fn a_rom_image_gets_no_main_loop_from_what_it_waits_for() {
     assert_eq!(evidence(0xf8_0010), Some("engine-root:entry"));
     assert_eq!(evidence(0xf8_0026), Some("none"), "the call of the loop, which no register names");
     assert!(roles.iter().all(|r| r.evidence != "engine-root:main-loop"));
+}
+
+/// Addresses where the program waits for a frame, given by the caller (`RoleTable::wait_sites`),
+/// name the main loop where no register that waits does (`waitsite.s`: the wait is a bit of an
+/// interface adapter): the loop that calls the function holding an address, or holds it itself,
+/// the outermost, names its first call. They replace the registers (`mainloop.s`: only the loop
+/// they reach is marked), come before the loop of the entry (`mainentry.s`), apply to a ROM image,
+/// and an address in no function, or outside the loop of its function, names nothing: with only
+/// those the rest is looked at as before.
+#[test]
+fn addresses_given_for_the_wait_name_the_main_loop() {
+    let marks = |session: &Session, sites: Vec<u64>| -> Vec<u64> {
+        let table = fd_pipeline::RoleTable { wait_sites: sites, ..fd_pipeline::RoleTable::default() };
+        let mut found: Vec<u64> = fd_pipeline::classify_roles(session, &table)
+            .iter()
+            .filter(|r| r.evidence == "engine-root:main-loop")
+            .map(|r| r.entry)
+            .collect();
+        found.sort();
+        found
+    };
+    let entry = |session: &Session, name: &str| session.program().function(id(session, name)).entry().0;
+
+    let wait = open("waitsite");
+    assert_eq!(marks(&wait, vec![]), Vec::<u64>::new(), "no register that waits");
+    let site = entry(&wait, "_sync") + 8;
+    assert_eq!(marks(&wait, vec![site]), [entry(&wait, "_tick")], "an address inside the function");
+    assert_eq!(marks(&wait, vec![0x1234, site]), [entry(&wait, "_tick")], "one in no function is ignored");
+    assert_eq!(marks(&wait, vec![0x1234]), Vec::<u64>::new(), "and with only that nothing is invented");
+
+    // The registers are replaced: the loops of `pump` and `beam` are not marked.
+    let program = open("mainloop");
+    assert_eq!(marks(&program, vec![entry(&program, "_vwait")]), [entry(&program, "_level")]);
+    // An address in a function but outside its loop does not make the loop the program's; nothing
+    // is named by the addresses, and the registers are looked at as without them.
+    let by_registers = marks(&program, vec![]);
+    assert_eq!(by_registers.len(), 3);
+    assert_eq!(marks(&program, vec![entry(&program, "_setup")]), by_registers);
+
+    // The loop the addresses name comes before the loop of the entry.
+    let entry_loop = open("mainentry");
+    assert_eq!(marks(&entry_loop, vec![entry(&entry_loop, "_aux") + 6]), [entry(&entry_loop, "_beat")]);
+    assert_eq!(marks(&entry_loop, vec![]), [entry(&entry_loop, "_frame")]);
+
+    // A ROM image: the registers are not looked at, an address given is.
+    let path = std::env::temp_dir().join(format!("fd-romsite-{}.rom", std::process::id()));
+    std::fs::write(&path, rom_with_code("romwait.bin")).expect("a temporary image");
+    let rom = fd_pipeline::open(&path, &Options { jobs: 2, ..Options::default() });
+    let _ = std::fs::remove_file(&path);
+    let rom = rom.expect("the image opens");
+    assert_eq!(marks(&rom, vec![]), Vec::<u64>::new());
+    assert_eq!(marks(&rom, vec![0xf8_002a]), [0xf8_0026]);
 }
 
 /// The functions that have no name take the prefix of their role (`rolesbare`: `roles` linked
