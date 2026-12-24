@@ -1269,6 +1269,10 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
             "wait-sites: given {}, in a function {}, in a loop {}, main loops named {}",
             r.given, r.in_function, r.in_loop, r.named
         );
+        eprintln!(
+            "wait-sites: functions that wait {}, with a loop {}, calling a function from it {}, candidates {}",
+            r.waiting, r.with_loop, r.with_call, r.candidates
+        );
     }
     if grouped {
         // The functions that have no name take their role's prefix (`screen_sub_3f99a`).

@@ -1434,6 +1434,66 @@ fn the_report_of_the_wait_addresses_counts_what_they_reach() {
     assert_eq!(counts(report(&program, vec![entry(&program, "_vwait")])), (1, 1, 1, 1));
 }
 
+/// What the functions that wait come to is counted by reason, to read a result that names nothing:
+/// those that hold an address or reach one through calls, those with a loop, those whose loop calls
+/// another function, the candidates (their loop holds an address or calls what waits) and the
+/// outermost of these, which are the loops named. A loop that waits and calls nothing
+/// (`waitsite.s`, `_sync`) falls out at the third step, a function whose loop calls what waits is a
+/// candidate, and two that call each other from their loops (`loopshape.s`, `_ping`, `_pong`) are
+/// candidates that no one is the outermost of.
+#[test]
+fn the_report_counts_the_functions_that_wait_by_reason() {
+    let funnel = |session: &Session, sites: Vec<u64>| {
+        let r = fd_pipeline::wait_site_report(session, &sites);
+        (r.waiting, r.with_loop, r.with_call, r.candidates, r.named)
+    };
+    let entry = |session: &Session, name: &str| session.program().function(id(session, name)).entry().0;
+
+    let wait = open("waitsite");
+    let sync = entry(&wait, "_sync") + 8;
+    let spin = entry(&wait, "_spin") + 8;
+    assert_eq!(funnel(&wait, vec![]), (0, 0, 0, 0, 0), "no address");
+    assert_eq!(funnel(&wait, vec![0x1234]), (0, 0, 0, 0, 0), "in no function");
+    // sync, run (calls it from its loop), start (no loop): two loops, one that calls.
+    assert_eq!(funnel(&wait, vec![sync]), (3, 2, 1, 1, 1));
+    // spin is called by no one and calls nothing.
+    assert_eq!(funnel(&wait, vec![spin]), (1, 1, 0, 0, 0));
+    assert_eq!(funnel(&wait, vec![sync, spin]), (4, 3, 1, 1, 1));
+
+    let shapes = open("loopshape");
+    let sync = entry(&shapes, "_sync") + 8;
+    // start, frame, sync, ping, pong, mix, twin and gate wait; all but start have a loop; sync calls
+    // nothing from it; mix calls, but not what waits (sync comes after its loop); twin has two
+    // loops one after the other and the first is the one taken (it calls tick, not what waits);
+    // gate jumps forward to a point before its loop, which is not a loop of its own, and calls
+    // what waits from the loop; frame, ping, pong and gate are candidates; only frame is not
+    // called from another candidate.
+    assert_eq!(funnel(&shapes, vec![sync]), (8, 7, 6, 4, 1));
+}
+
+/// The loop of a function reaches as far as its last jump back to the top, not the first one: a
+/// loop that jumps back to its top early (a test right at the top) and again at its end still
+/// calls what comes between (`loopshape.s`, `_frame`: the calls come after the first jump back).
+#[test]
+fn a_loop_with_several_jumps_back_keeps_all_its_calls() {
+    let entry = |session: &Session, name: &str| session.program().function(id(session, name)).entry().0;
+    let session = open("loopshape");
+    let sync = entry(&session, "_sync") + 8;
+    let table = fd_pipeline::RoleTable { wait_sites: vec![sync], ..fd_pipeline::RoleTable::default() };
+    let mut marks: Vec<u64> = fd_pipeline::classify_roles(&session, &table)
+        .iter()
+        .filter(|r| r.evidence == "engine-root:main-loop")
+        .map(|r| r.entry)
+        .collect();
+    marks.sort();
+    assert_eq!(
+        marks,
+        [entry(&session, "_tick")],
+        "the first call of the loop, which comes after a jump back"
+    );
+    assert_eq!(fd_pipeline::wait_site_report(&session, &[sync]).named, 1);
+}
+
 /// A program that waits through the system names its main loop too: a call of `WaitTOF`, `WaitBOVP`
 /// or `VBeamPos` (graphics.library), `Wait` or `WaitPort` (exec.library) or `Delay` (dos.library),
 /// once the `.fd` files say which library the call goes to, counts like a read of a register that

@@ -290,13 +290,20 @@ fn engine_roots(session: &Session, waiters: &[u64], sites: &[u64]) -> Vec<(u64, 
 
 /// What the addresses given for the waits reach (`RoleTable::wait_sites`), to read a result that
 /// names nothing: how many distinct addresses there are, how many fall in a function, how many in
-/// the loop of a function, and how many main loops they name.
+/// the loop of a function, and how many main loops they name. Then the functions that wait (hold
+/// an address or reach one through calls) by what they come to: those with a loop, those whose loop
+/// calls another function, the candidates (their loop holds an address or calls what waits); the
+/// loops named are the outermost of the candidates.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct WaitSiteReport {
     pub given: usize,
     pub in_function: usize,
     pub in_loop: usize,
     pub named: usize,
+    pub waiting: usize,
+    pub with_loop: usize,
+    pub with_call: usize,
+    pub candidates: usize,
 }
 
 /// The report of `sites` on this program.
@@ -316,7 +323,12 @@ pub fn wait_site_report(session: &Session, sites: &[u64]) -> WaitSiteReport {
         });
         report.in_loop += usize::from(in_loop);
     }
-    report.named = named_by_sites(session, &sites, &mut builder, &mut graph).len();
+    let (named, counts) = named_by_sites_counted(session, &sites, &mut builder, &mut graph);
+    report.named = named.len();
+    report.waiting = counts.waiting;
+    report.with_loop = counts.with_loop;
+    report.with_call = counts.with_call;
+    report.candidates = counts.candidates;
     report
 }
 
@@ -328,11 +340,21 @@ fn named_by_sites(
     builder: &mut FuncGraphBuilder,
     graph: &mut FuncGraph,
 ) -> Vec<u64> {
+    named_by_sites_counted(session, sites, builder, graph).0
+}
+
+/// `named_by_sites`, with the counts of what falls out at each step.
+fn named_by_sites_counted(
+    session: &Session,
+    sites: &[u64],
+    builder: &mut FuncGraphBuilder,
+    graph: &mut FuncGraph,
+) -> (Vec<u64>, WaitCounts) {
     if sites.is_empty() {
-        return Vec::new();
+        return (Vec::new(), WaitCounts::default());
     }
     let holders = functions_holding(session, sites);
-    wait_loops(session, &holders, sites, builder, graph)
+    wait_loops_counted(session, &holders, sites, builder, graph)
 }
 
 /// The functions that hold one of the addresses (inside one of their blocks).
@@ -356,6 +378,26 @@ fn wait_loops(
     builder: &mut FuncGraphBuilder,
     graph: &mut FuncGraph,
 ) -> Vec<u64> {
+    wait_loops_counted(session, holders, sites, builder, graph).0
+}
+
+/// How the functions that wait come to the loops `wait_loops` names: each count includes the next.
+#[derive(Default)]
+struct WaitCounts {
+    waiting: usize,
+    with_loop: usize,
+    with_call: usize,
+    candidates: usize,
+}
+
+/// `wait_loops`, with the counts of what falls out at each step.
+fn wait_loops_counted(
+    session: &Session,
+    holders: &BTreeSet<FuncId>,
+    sites: &[u64],
+    builder: &mut FuncGraphBuilder,
+    graph: &mut FuncGraph,
+) -> (Vec<u64>, WaitCounts) {
     let program = session.program();
     // The functions that hold a wait, and the ones that reach one through calls.
     let mut waiting = vec![false; program.num_functions()];
@@ -367,20 +409,25 @@ fn wait_loops(
     }
     // The functions whose loop calls what waits: with the first function the loop calls.
     let mut candidates: Vec<(FuncId, FuncId)> = Vec::new();
+    let mut counts = WaitCounts::default();
     for f in program.functions().map(|f| f.id()).filter(|f| waiting[f.index()]) {
+        counts.waiting += 1;
         let found = loop_calls(session, f, builder, graph);
+        counts.with_loop += usize::from(found.end.0 > found.start.0);
         let calls: Vec<FuncId> = found.calls.iter().filter_map(|&t| program.function_at(t)).collect();
         let inside = if sites.is_empty() {
             holders.contains(&f)
         } else {
             sites.iter().any(|&s| found.start.0 <= s && s < found.end.0)
         };
-        if let Some(&first) = calls.iter().find(|&&c| c != f)
-            && (inside || calls.iter().any(|c| waiting[c.index()]))
-        {
-            candidates.push((f, first));
+        if let Some(&first) = calls.iter().find(|&&c| c != f) {
+            counts.with_call += 1;
+            if inside || calls.iter().any(|c| waiting[c.index()]) {
+                candidates.push((f, first));
+            }
         }
     }
+    counts.candidates = candidates.len();
     // The outermost: none of the others calls it.
     let reach: Vec<BTreeSet<FuncId>> = candidates.iter().map(|&(f, _)| reachable(session, f)).collect();
     let mut out = Vec::new();
@@ -389,10 +436,11 @@ fn wait_loops(
             out.push(program.function(first).entry().0);
         }
     }
-    out
+    (out, counts)
 }
 
-/// The outermost loop of a function: where its body is, and the direct calls inside it, by
+/// The outermost loop of a function (from the lowest top jumped back to, to the last jump back to
+/// it): where its body is, and the direct calls inside it, by
 /// address (the targets; a call that is not direct has none). `calls` is empty (and the body
 /// empty) when the function has no loop.
 struct LoopCalls {
@@ -415,9 +463,15 @@ fn loop_calls(
     for (block, data) in graph.blocks().iter_enumerated() {
         for edge in graph.succs(block) {
             let target = graph.block(edge.target);
-            if target.start <= data.start && loop_body.is_none_or(|(start, _)| target.start < start) {
-                loop_body = Some((target.start, data.end));
+            if target.start > data.start {
+                continue;
             }
+            // The top is the lowest one jumped back to, the end the last jump back to it.
+            loop_body = match loop_body {
+                Some((start, end)) if target.start == start => Some((start, end.max(data.end))),
+                Some((start, _)) if target.start > start => loop_body,
+                _ => Some((target.start, data.end)),
+            };
         }
     }
     let Some((start, end)) = loop_body else { return none };

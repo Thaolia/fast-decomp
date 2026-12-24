@@ -219,6 +219,49 @@ fn the_places_where_the_program_waits_name_its_main_loop() {
     let _ = fs::remove_file(&file);
 }
 
+/// The second line of the counts tells where the functions that wait fall out (`loopshape`): eight
+/// wait, seven have a loop, six call a function from it, four are candidates; the first line
+/// says one loop is named. Nothing is printed without the option.
+#[test]
+fn the_functions_that_wait_are_counted_by_reason_on_standard_error() {
+    let program = fixture("loopshape");
+    let plain = scratch("shapes-plain");
+    export(&[&program, "--out", plain.to_str().unwrap(), "--group-by", "device"]);
+    let sync = rows(&plain.join("groups.tsv"))
+        .into_iter()
+        .find(|r| r[1] == "_sync")
+        .map(|r| u64::from_str_radix(r[0].trim_start_matches("0x"), 16).unwrap())
+        .expect("a row for sync");
+    let file = scratch("shapes-file").with_extension("txt");
+    fs::write(&file, format!("{:#x}\n", sync + 8)).unwrap();
+    let out = export(&[
+        &program,
+        "--out",
+        scratch("shapes-marked").to_str().unwrap(),
+        "--group-by",
+        "device",
+        "--wait-sites",
+        file.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("wait-sites: given 1, in a function 1, in a loop 1, main loops named 1\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "wait-sites: functions that wait 8, with a loop 7, calling a function from it 6, candidates 4\n"
+        ),
+        "{stderr}"
+    );
+    let _ = fs::remove_file(&file);
+    let none = String::from_utf8_lossy(
+        &export(&[&program, "--out", plain.to_str().unwrap(), "--group-by", "device"]).stderr,
+    )
+    .to_string();
+    assert!(!none.contains("wait-sites"), "{none}");
+}
+
 /// A program that waits through library calls names its main loop when the `.fd` files (`--fd-dir`)
 /// say which library the calls go to (`libwait`): six loops wait, the seventh calls a function that
 /// only has a wait's name. Without the files nothing is named.
