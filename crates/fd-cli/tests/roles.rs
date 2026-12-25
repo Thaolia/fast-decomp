@@ -220,41 +220,72 @@ fn the_places_where_the_program_waits_name_its_main_loop() {
 }
 
 /// The second line of the counts tells where the functions that wait fall out (`loopshape`): eight
-/// wait, seven have a loop, six call a function from it, four are candidates; the first line
-/// says one loop is named. Nothing is printed without the option.
+/// wait, seven have a loop, six call a function from it, four are candidates, of which one group is
+/// the outermost, of one; the first line says one loop is named. In `loopcycle` two groups are, of
+/// two and of one, and three loops are named. Nothing is printed without the option.
 #[test]
 fn the_functions_that_wait_are_counted_by_reason_on_standard_error() {
-    let program = fixture("loopshape");
-    let plain = scratch("shapes-plain");
-    export(&[&program, "--out", plain.to_str().unwrap(), "--group-by", "device"]);
-    let sync = rows(&plain.join("groups.tsv"))
-        .into_iter()
-        .find(|r| r[1] == "_sync")
-        .map(|r| u64::from_str_radix(r[0].trim_start_matches("0x"), 16).unwrap())
-        .expect("a row for sync");
-    let file = scratch("shapes-file").with_extension("txt");
-    fs::write(&file, format!("{:#x}\n", sync + 8)).unwrap();
-    let out = export(&[
-        &program,
-        "--out",
-        scratch("shapes-marked").to_str().unwrap(),
-        "--group-by",
-        "device",
-        "--wait-sites",
-        file.to_str().unwrap(),
-    ]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The standard error of an export of `name` with these addresses (`None`: the one of `_sync`'s
+    // branch, 8 bytes in).
+    let stderr_of = |name: &str, sites: Option<&str>| -> String {
+        let program = fixture(name);
+        let plain = scratch(&format!("{name}-plain"));
+        export(&[&program, "--out", plain.to_str().unwrap(), "--group-by", "device"]);
+        let sync = rows(&plain.join("groups.tsv"))
+            .into_iter()
+            .find(|r| r[1] == "_sync")
+            .map(|r| u64::from_str_radix(r[0].trim_start_matches("0x"), 16).unwrap())
+            .expect("a row for sync");
+        let file = scratch(&format!("{name}-file")).with_extension("txt");
+        fs::write(&file, sites.map_or_else(|| format!("{:#x}\n", sync + 8), |s| format!("{s}\n"))).unwrap();
+        let out = export(&[
+            &program,
+            "--out",
+            scratch(&format!("{name}-marked")).to_str().unwrap(),
+            "--group-by",
+            "device",
+            "--wait-sites",
+            file.to_str().unwrap(),
+        ]);
+        let _ = fs::remove_file(&file);
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+
+    let shapes = stderr_of("loopshape", None);
     assert!(
-        stderr.contains("wait-sites: given 1, in a function 1, in a loop 1, main loops named 1\n"),
-        "{stderr}"
+        shapes.contains("wait-sites: given 1, in a function 1, in a loop 1, main loops named 1\n"),
+        "{shapes}"
     );
     assert!(
-        stderr.contains(
-            "wait-sites: functions that wait 8, with a loop 7, calling a function from it 6, candidates 4\n"
+        shapes.contains(
+            "wait-sites: functions that wait 8, with a loop 7, calling a function from it 6, candidates 4, \
+             root groups 1 of sizes 1\n"
         ),
-        "{stderr}"
+        "{shapes}"
     );
-    let _ = fs::remove_file(&file);
+    let cycle = stderr_of("loopcycle", None);
+    assert!(
+        cycle.contains("wait-sites: given 1, in a function 1, in a loop 1, main loops named 3\n"),
+        "{cycle}"
+    );
+    assert!(
+        cycle.contains(
+            "wait-sites: functions that wait 6, with a loop 5, calling a function from it 4, candidates 4, \
+             root groups 2 of sizes 2, 1\n"
+        ),
+        "{cycle}"
+    );
+    let nothing = stderr_of("loopshape", Some("0x1234"));
+    assert!(
+        nothing.contains(
+            "wait-sites: functions that wait 0, with a loop 0, calling a function from it 0, candidates 0, \
+             root groups 0\n"
+        ),
+        "{nothing}"
+    );
+
+    let program = fixture("loopshape");
+    let plain = scratch("loopshape-plain");
     let none = String::from_utf8_lossy(
         &export(&[&program, "--out", plain.to_str().unwrap(), "--group-by", "device"]).stderr,
     )

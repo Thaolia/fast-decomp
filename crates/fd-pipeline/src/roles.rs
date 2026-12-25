@@ -293,7 +293,9 @@ fn engine_roots(session: &Session, waiters: &[u64], sites: &[u64]) -> Vec<(u64, 
 /// the loop of a function, and how many main loops they name. Then the functions that wait (hold
 /// an address or reach one through calls) by what they come to: those with a loop, those whose loop
 /// calls another function, the candidates (their loop holds an address or calls what waits); the
-/// loops named are the outermost of the candidates.
+/// loops named are the outermost of the candidates: those that no other candidate reaches, and
+/// those that reach each other when no other does. `root_groups` is the size of each such group,
+/// the largest first.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct WaitSiteReport {
     pub given: usize,
@@ -304,6 +306,7 @@ pub struct WaitSiteReport {
     pub with_loop: usize,
     pub with_call: usize,
     pub candidates: usize,
+    pub root_groups: Vec<usize>,
 }
 
 /// The report of `sites` on this program.
@@ -329,6 +332,7 @@ pub fn wait_site_report(session: &Session, sites: &[u64]) -> WaitSiteReport {
     report.with_loop = counts.with_loop;
     report.with_call = counts.with_call;
     report.candidates = counts.candidates;
+    report.root_groups = counts.root_groups;
     report
 }
 
@@ -370,7 +374,8 @@ fn functions_holding(session: &Session, sites: &[u64]) -> BTreeSet<FuncId> {
 /// The first function the loop calls, for each outermost loop of the program that waits: one of
 /// `holders` (functions that hold a wait: a read of a register, or an address given) is called
 /// inside the loop, or is the function itself and holds it inside the loop when addresses are
-/// given (`sites`). Only the outermost of these loops count: none of the others calls its function.
+/// given (`sites`). Only the outermost of these loops count: none of the others calls its function,
+/// except those that call each other (they are the outermost together).
 fn wait_loops(
     session: &Session,
     holders: &BTreeSet<FuncId>,
@@ -388,6 +393,7 @@ struct WaitCounts {
     with_loop: usize,
     with_call: usize,
     candidates: usize,
+    root_groups: Vec<usize>,
 }
 
 /// `wait_loops`, with the counts of what falls out at each step.
@@ -428,14 +434,21 @@ fn wait_loops_counted(
         }
     }
     counts.candidates = candidates.len();
-    // The outermost: none of the others calls it.
+    // The outermost: no other loop reaches it, but the ones that reach each other (they call one
+    // another from their loops) are the outermost together, a group, if nothing else reaches them.
     let reach: Vec<BTreeSet<FuncId>> = candidates.iter().map(|&(f, _)| reachable(session, f)).collect();
+    let together =
+        |i: usize, j: usize| reach[i].contains(&candidates[j].0) && reach[j].contains(&candidates[i].0);
     let mut out = Vec::new();
     for (i, &(f, first)) in candidates.iter().enumerate() {
-        if !(0..candidates.len()).any(|j| j != i && reach[j].contains(&f)) {
+        if (0..candidates.len()).all(|j| j == i || !reach[j].contains(&f) || together(i, j)) {
             out.push(program.function(first).entry().0);
+            if !(0..i).any(|j| together(i, j)) {
+                counts.root_groups.push((0..candidates.len()).filter(|&j| j == i || together(i, j)).count());
+            }
         }
     }
+    counts.root_groups.sort_by(|a, b| b.cmp(a));
     (out, counts)
 }
 

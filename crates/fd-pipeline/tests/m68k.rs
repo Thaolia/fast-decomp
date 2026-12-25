@@ -1437,10 +1437,10 @@ fn the_report_of_the_wait_addresses_counts_what_they_reach() {
 /// What the functions that wait come to is counted by reason, to read a result that names nothing:
 /// those that hold an address or reach one through calls, those with a loop, those whose loop calls
 /// another function, the candidates (their loop holds an address or calls what waits) and the
-/// outermost of these, which are the loops named. A loop that waits and calls nothing
-/// (`waitsite.s`, `_sync`) falls out at the third step, a function whose loop calls what waits is a
-/// candidate, and two that call each other from their loops (`loopshape.s`, `_ping`, `_pong`) are
-/// candidates that no one is the outermost of.
+/// outermost of these (the root groups, with their sizes), whose loops are the ones named. A loop
+/// that waits and calls nothing (`waitsite.s`, `_sync`) falls out at the third step, a function
+/// whose loop calls what waits is a candidate, and two that call each other from their loops
+/// (`loopshape.s`, `_ping`, `_pong`) are candidates that the loop of a third (`_frame`) reaches.
 #[test]
 fn the_report_counts_the_functions_that_wait_by_reason() {
     let funnel = |session: &Session, sites: Vec<u64>| {
@@ -1459,6 +1459,10 @@ fn the_report_counts_the_functions_that_wait_by_reason() {
     // spin is called by no one and calls nothing.
     assert_eq!(funnel(&wait, vec![spin]), (1, 1, 0, 0, 0));
     assert_eq!(funnel(&wait, vec![sync, spin]), (4, 3, 1, 1, 1));
+    let groups =
+        |session: &Session, sites: Vec<u64>| fd_pipeline::wait_site_report(session, &sites).root_groups;
+    assert_eq!(groups(&wait, vec![sync]), [1], "run's loop is a group of one");
+    assert_eq!(groups(&wait, vec![spin]), Vec::<usize>::new(), "no candidate, no group");
 
     let shapes = open("loopshape");
     let sync = entry(&shapes, "_sync") + 8;
@@ -1469,6 +1473,31 @@ fn the_report_counts_the_functions_that_wait_by_reason() {
     // what waits from the loop; frame, ping, pong and gate are candidates; only frame is not
     // called from another candidate.
     assert_eq!(funnel(&shapes, vec![sync]), (8, 7, 6, 4, 1));
+    assert_eq!(groups(&shapes, vec![sync]), [1], "ping and pong are reached from the loop of frame");
+}
+
+/// Functions whose loops call each other and that no other loop that waits reaches are the roots
+/// together: the first call of the loop of each is named (`loopcycle.s`: `_alpha` and `_beta` call
+/// each other, `_solo` stands alone, `_leaf` is called from the loop of `_alpha` and is not a
+/// root). Two groups, of two and of one.
+#[test]
+fn loops_that_call_each_other_are_the_roots_together() {
+    let entry = |session: &Session, name: &str| session.program().function(id(session, name)).entry().0;
+    let session = open("loopcycle");
+    let sync = entry(&session, "_sync") + 8;
+    let table = fd_pipeline::RoleTable { wait_sites: vec![sync], ..fd_pipeline::RoleTable::default() };
+    let mut marks: Vec<u64> = fd_pipeline::classify_roles(&session, &table)
+        .iter()
+        .filter(|r| r.evidence == "engine-root:main-loop")
+        .map(|r| r.entry)
+        .collect();
+    marks.sort();
+    let mut expected = vec![entry(&session, "_beta"), entry(&session, "_alpha"), entry(&session, "_sync")];
+    expected.sort();
+    assert_eq!(marks, expected, "alpha names beta, beta names alpha, solo names sync; leaf is not a root");
+    let report = fd_pipeline::wait_site_report(&session, &[sync]);
+    assert_eq!((report.waiting, report.with_loop, report.with_call, report.candidates), (6, 5, 4, 4));
+    assert_eq!((report.named, report.root_groups), (3, vec![2, 1]));
 }
 
 /// The loop of a function reaches as far as its last jump back to the top, not the first one: a

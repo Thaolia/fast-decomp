@@ -1,13 +1,14 @@
 ; Shapes of loops that wait, for the main-loop search. Written for tests; the values are
 ; arbitrary. Linked with its symbols.
 ;
-;   start    the entry: four calls and no loop
+;   start    the entry: three calls and no loop
 ;   frame    a loop with two jumps back to its top: the first one is right at the top, the calls
-;            come after it; the loop calls tick, then sync
+;            come after it; the loop calls tick, sync, then ping
 ;   tick     the first call of frame's loop
 ;   sync     tests a bit of an interface adapter until it is set; the branch is at 8 bytes
-;   ping     a loop that calls pong
+;   ping     a loop that calls pong, then gate
 ;   pong     a loop that calls ping, then sync: each of the two is called from the loop of the other
+;            and both from the loop of frame
 ;   mix      a loop that calls tick, which does not wait; sync is called after the loop
 ;   twin     two loops one after the other: the first calls tick, the second calls sync
 ;   gate     a jump forward to a point before its loop, which calls sync; ping calls it
@@ -25,7 +26,6 @@
         xdef    _gate
 
 _start: jsr     _frame
-        jsr     _ping
         jsr     _mix
         jsr     _twin
         rts
@@ -34,6 +34,7 @@ _frame: tst.w   flag
         bne.s   _frame
         jsr     _tick
         jsr     _sync
+        jsr     _ping
         tst.w   quit
         beq.s   _frame
         rts

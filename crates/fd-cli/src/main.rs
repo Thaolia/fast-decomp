@@ -1269,8 +1269,14 @@ fn cmd_export(args: &Args) -> Result<ExitCode, Failure> {
             "wait-sites: given {}, in a function {}, in a loop {}, main loops named {}",
             r.given, r.in_function, r.in_loop, r.named
         );
+        let sizes: Vec<String> = r.root_groups.iter().map(usize::to_string).collect();
+        let groups = if sizes.is_empty() {
+            "root groups 0".to_string()
+        } else {
+            format!("root groups {} of sizes {}", sizes.len(), sizes.join(", "))
+        };
         eprintln!(
-            "wait-sites: functions that wait {}, with a loop {}, calling a function from it {}, candidates {}",
+            "wait-sites: functions that wait {}, with a loop {}, calling a function from it {}, candidates {}, {groups}",
             r.waiting, r.with_loop, r.with_call, r.candidates
         );
     }
